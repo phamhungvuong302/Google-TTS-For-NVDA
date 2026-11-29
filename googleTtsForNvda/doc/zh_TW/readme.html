@@ -92,6 +92,11 @@
 				<li><strong>檢查更新...：</strong>手動檢查最新的穩定版附加元件。</li>
 			</ul>
 		</li>
+		<li><strong>支持本附加元件：</strong>包含下方的贊助按鈕。
+			<ul>
+				<li><strong>贊助...：</strong>開啟<strong>贊助 Google TTS For NVDA</strong>對話方塊。對話方塊會說明贊助完全出於自願，附上建議的匯款備註（<code>Thanks for Google TTS For NVDA</code>），並提供按鈕，可在瀏覽器中開啟維護者的 PayPal 連結，或在 GitHub 上檢視所有付款方式（越南銀行轉帳、PayPal、美國 ACH/Fedwire 及國際 SWIFT）。若 Windows 無法自動開啟連結，附加元件會在唯讀欄位中顯示網址，並提供<strong>複製連結</strong>按鈕，方便您手動開啟。</li>
+			</ul>
+		</li>
 	</ul>
 	<p>Google TTS For NVDA 設定分類也可以透過自訂輸入手勢開啟。預設未指派快速鍵；您可以在 <strong>NVDA 選單 &rarr; 偏好設定 &rarr; 輸入手勢</strong> 的 <strong>Google TTS For NVDA</strong> 分類下自行指派。</p>
 
@@ -122,7 +127,7 @@
 
 	<h2>疑難排解 Edge 執行階段無聲問題</h2>
 	<p>若您選擇 <strong>Microsoft Edge</strong> 作為 Chromium 瀏覽器執行階段，Google TTS For NVDA 也會檢查 Microsoft Edge WebView2 執行階段是否可用。Edge 可能已安裝，但 WebView2 卻遺失或損壞，此時附加元件將無法使用 Edge 來朗讀語音。Google Chrome 與 Brave 不依賴 WebView2。</p>
-	<p>WebView2 是原生 Windows 應用程式用來承載網頁內容的 Microsoft Edge 執行階段。它與 Microsoft Edge 相關，但擁有一般的 Edge 瀏覽器並不代表 WebView2 執行階段已針對應用程式情境安裝妥當且運作正常。Microsoft 建議應用程式使用 Evergreen 版 WebView2 執行階段，因為它是共用的、會自動更新，且小型的 Evergreen 安裝小幫手會下載符合裝置架構的執行階段。</p>
+	<p>WebView2 是原生 Windows 應用程式用來承載網頁內容的 Microsoft Edge 執行階段。它與 Microsoft Edge 相關，但擁有一般的 Edge 瀏覽器並不代表 WebView2 執行階段已針對應用程式情境安裝妥當且運作正常。Microsoft 建議應用程式使用 Evergreen 版 WebView2 執行階段，因為它是共用的且會自動更新，而小型的 Evergreen 安裝小幫手會下載符合裝置架構的執行階段。</p>
 	<p>當需要 WebView2 時，Google TTS For NVDA 會提供按鈕，讓您下載 Microsoft 的線上 Evergreen 安裝小幫手、開啟 Microsoft 的 WebView2 頁面以取得離線安裝程式或固定版本套件，或是先擱置此變更。在 WebView2 可用之前，NVDA 會繼續使用先前的合成器。</p>
 	<p>若 Windows 無法開啟下載頁面，附加元件會在已標示標籤的唯讀欄位中顯示下載位址，並提供<strong>複製連結</strong>按鈕，方便您手動將該位址貼到瀏覽器中。</p>
 	<p>若電腦已連線至網際網路，請於此處下載 Microsoft Edge WebView2 的 Evergreen 安裝小幫手：<a href="https://go.microsoft.com/fwlink/p/?LinkId=2124703">下載 Microsoft Edge WebView2 執行階段</a>。</p>
@@ -138,19 +143,57 @@
 	<p>我們重視來自社群的提取請求（pull request）。當程式碼能穩定執行、符合附加元件現有的邏輯與介面、不會為其他附加元件功能帶來回歸問題、不會干擾其他 NVDA 附加元件或 NVDA 本身、不會削弱附加元件的安全性，且未經許可不會收集使用者資料時，貢獻即可被接受。</p>
 
 	<h2>支援與聯絡方式</h2>
-	<p>若您有任何問題、意見回饋，或需要協助，歡迎與開發團隊聯絡：</p>
+	<p>若您有任何問題、意見回饋，或需要協助，歡迎與目前的維護者聯絡：</p>
+	<ul>
+		<li><strong>Pham Hung Vuong</strong> <em>（維護者暨主要開發者）</em>：<a href="mailto:hungvuong106206@gmail.com">hungvuong106206@gmail.com</a> | <a href="https://t.me/phamhungvuong302">t.me/phamhungvuong302</a></li>
+	</ul>
+	<p>原共同作者（已不再參與開發）：</p>
 	<ul>
 		<li><strong>Nguyen Anh Duc：</strong><a href="mailto:ducna1803@gmail.com">ducna1803@gmail.com</a> | <a href="https://t.me/anhduc1803">t.me/anhduc1803</a></li>
 		<li><strong>Dao Duc Trung：</strong><a href="mailto:trung@ddt.one">trung@ddt.one</a> | <a href="https://t.me/Daoductrung">t.me/Daoductrung</a></li>
-		<li><strong>Pham Hung Vuong：</strong><a href="mailto:hungvuong106206@gmail.com">hungvuong106206@gmail.com</a> | <a href="https://t.me/phamhungvuong302">t.me/phamhungvuong302</a></li>
 	</ul>
+	<p>Google TTS For NVDA 是免費的開放原始碼軟體，贊助完全出於自願。若您想支持後續開發，請參閱 <a href="https://github.com/phamhungvuong302/Google-TTS-For-NVDA/blob/main/DONATE.md">GitHub 上的付款方式頁面</a>，或在 <strong>NVDA 選單 &rarr; 偏好設定 &rarr; 設定 &rarr; Google TTS For NVDA</strong> 中選擇<strong>贊助...</strong>。</p>
 
 	<h2>變更紀錄</h2>
-	<h3>版本 1.1（2026-10-20）</h3>
+	<h3>版本 1.1（2026-11-28）</h3>
 	<ul>
-		<li><strong>安全性更新：</strong>拒絕來自外部網頁來源的連線，保護與 Chromium 瀏覽器執行階段之間的內部通訊。</li>
-		<li><strong>NVDA 相容性：</strong>更新對 NVDA 2027.1 的相容性。</li>
-		<li><strong>引擎更新：</strong>將內建的 WASM TTS 引擎更新至 2027xxxx.1 版。</li>
+		<li><strong>更準確的朗讀進度與更流暢的停頓：</strong>
+			<ul>
+				<li>朗讀進度標記現在與實際音訊播放同步，因此在讀出全部或中斷長篇文字時，NVDA 能更準確地追蹤朗讀位置。</li>
+				<li>連續的子句與句子現在會更流暢地一併處理，減少句子之間不自然的延遲，同時保留自然的間隔。</li>
+				<li>改善<strong>停頓</strong>設定（特別是<strong>縮短所有停頓</strong>與<strong>僅在文字結尾縮短</strong>），停頓時間更乾淨，會依語速調整比例、裁掉開頭的靜音，並濾除結尾微弱的雜音。也針對 SeaNet 與 Lemonbalm 語音調整了靜音偵測，避免短暫的子音停頓被截斷。</li>
+			</ul>
+		</li>
+		<li><strong>更好的語音品質、更多語音及更完善的多語處理：</strong>
+			<ul>
+				<li>升級 SeaNet 與 Lemonbalm 語音的音調變換與速度處理，避免語音悶糊、減少音訊瑕疵，並在使用<strong>速度</strong>與<strong>加快語速</strong>時讓高速朗讀更清晰。</li>
+				<li>新增啟用 8 個 Lemonbalm 語音套件，並正確追蹤基礎套件相依性（涵蓋德文、英文、西班牙文、法文、印地文及巴西葡萄牙文），目錄中的可用套件達到 168 個。</li>
+				<li>在語音設定、Google TTS 語音管理員與自動語言設定檔中統一當地化的語言名稱與依語言排序的方式，讓所有清單以一致的名稱和順序顯示。</li>
+				<li>將標點符號、表情符號、字素與書寫系統規則更新至官方 Unicode 18.0 與 CLDR 49 資料，改善新指派字元、表情符號旗幟序列、半形片假名濁音符號，以及更多字詞間距有限之文字的斷句與自動語言設定檔偵測。</li>
+			</ul>
+		</li>
+		<li><strong>更強的安全性：</strong>
+			<ul>
+				<li>拒絕來自外部網頁來源的 WebSocket 連線，保護與 Chromium 瀏覽器執行階段之間的內部通訊。</li>
+				<li>語音套件下載強制僅使用 HTTPS 連線、安全的重新導向與大小上限，並強化內建附加元件更新程式的驗證與下載資料夾安全檢查。</li>
+			</ul>
+		</li>
+		<li><strong>穩定性、NVDA 2027.1 相容性與支持：</strong>
+			<ul>
+				<li>更新對 NVDA 2027.1 的相容性（支援 NVDA 2024.1 至 2027.1），並改善各受支援 NVDA 版本中的對話方塊與安全畫面處理。</li>
+				<li>避免語音在快速開始、停止或切換時出現重疊，以及偶發的 Windows 音訊輸出錯誤。</li>
+				<li>本機瀏覽器通訊會略過系統 Proxy 設定，避免 Proxy 設定妨礙離線朗讀。同時改善瀏覽器連線的取消與關閉流程，並避免暫時的備用瀏覽器設定檔干擾使用中的設定檔。</li>
+				<li>在 Google TTS For NVDA 設定分類中新增可選用的<strong>支持本附加元件</strong>區段與<strong>贊助...</strong>按鈕。</li>
+			</ul>
+		</li>
+		<li><strong>元件與翻譯更新：</strong>
+			<ul>
+				<li>將內建的 WASM TTS 引擎更新至 20261110.1 版。</li>
+				<li>將內建的 <code>websocket-client</code> 程式庫更新至 1.10.0 版，並維持與其他 NVDA 附加元件隔離。</li>
+				<li>更新翻譯。</li>
+				<li>更新維護者聯絡資訊與專案連結。</li>
+			</ul>
+		</li>
 	</ul>
 
 	<h3>版本 1.0（2026-10-12）</h3>
@@ -246,6 +289,6 @@
 	<ul>
 		<li>首次發行。</li>
 	</ul>
-	<p>最後編輯於 2026-10-20</p>
+	<p>最後編輯於 2026-11-28</p>
 </body>
 </html>
