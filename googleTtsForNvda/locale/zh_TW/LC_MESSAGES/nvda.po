@@ -33,7 +33,7 @@ msgstr "複製連結(&C)"
 
 #: globalPlugins/googleTtsForNvda/settings.py:445
 msgid "&Donate..."
-msgstr ""
+msgstr "贊助(&D)..."
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:212
 msgid "&Download checked voice packages"
@@ -85,7 +85,7 @@ msgstr "使用此語言設定檔(&U)"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:643
 msgid "&View payment methods"
-msgstr ""
+msgstr "檢視付款方式(&V)"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1351
 msgid ""
@@ -337,7 +337,7 @@ msgstr "多格拉文"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:632
 msgid "Donate to Google TTS For NVDA"
-msgstr ""
+msgstr "贊助 Google TTS For NVDA"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:110
 msgid "Download"
@@ -613,6 +613,11 @@ msgid ""
 "View payment methods to see bank transfer details for Vietnam, the US, and "
 "international SWIFT on GitHub."
 msgstr ""
+"Google TTS For NVDA 是免費的開放原始碼軟體，贊助完全出於自願。\n"
+"\n"
+"贊助款項將交給維護者，用於支持持續開發、相容性更新與版本發行。匯款時，請附上備註「{memo}」，方便辨識。\n"
+"\n"
+"選擇「開啟 PayPal 連結」可在瀏覽器中透過 PayPal 贊助。選擇「檢視付款方式」可在 GitHub 上查看越南、美國及國際 SWIFT 的銀行轉帳資訊。"
 
 #: synthDrivers/googleTtsForNvda/bridge.py:2279
 msgid "Google TTS For NVDA is not connected to the Chromium browser runtime."
@@ -987,7 +992,7 @@ msgstr ""
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:642
 msgid "Open &PayPal link"
-msgstr ""
+msgstr "開啟 PayPal 連結(&P)"
 
 #: globalPlugins/googleTtsForNvda/__init__.py:2439
 msgid "Opens the Google TTS For NVDA settings."
@@ -1003,11 +1008,11 @@ msgstr "套件"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:661
 msgid "Payment methods address"
-msgstr ""
+msgstr "付款方式網址"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:653
 msgid "PayPal address"
-msgstr ""
+msgstr "PayPal 網址"
 
 #: synthDrivers/googleTtsForNvda/language_utils.py:93
 msgid "Polish"
@@ -1173,7 +1178,7 @@ msgstr "巽他文"
 
 #: globalPlugins/googleTtsForNvda/settings.py:444
 msgid "Support the add-on"
-msgstr ""
+msgstr "支持本附加元件"
 
 #: synthDrivers/googleTtsForNvda/language_utils.py:108
 msgid "Swahili"
@@ -1282,12 +1287,12 @@ msgstr "連結已複製到剪貼簿。"
 msgid ""
 "The payment methods page could not be opened. Please visit this address "
 "manually:"
-msgstr ""
+msgstr "無法開啟付款方式頁面。請手動前往此網址:"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:652
 msgid ""
 "The PayPal link could not be opened. Please visit this address manually:"
-msgstr ""
+msgstr "無法開啟 PayPal 連結。請手動前往此網址:"
 
 #: globalPlugins/googleTtsForNvda/uiUtils.py:400
 msgid "The Select Synthesizer dialog could not be opened."
@@ -1402,6 +1407,13 @@ msgid ""
 "- Upgraded the bundled WASM TTS engine to version 20261110.1 and websocket-"
 "client to 1.10.0, and updated translations."
 msgstr ""
+"版本 1.1:\n"
+"- 朗讀進度現在與音訊播放同步，讀出全部時的位置追蹤與中斷更加準確，多句朗讀與停頓縮短也更流暢、乾淨。\n"
+"- 改善 SeaNet 與 Lemonbalm 語音在高語速下的音質與音調品質，新增啟用 8 個 Lemonbalm 語音套件（共 168 個可用套件），並在 NVDA 各處統一當地化的語言名稱與排序。\n"
+"- 多語文字處理更新至 Unicode 18.0 與 CLDR 49，標點符號、表情符號、書寫系統與自動語言設定檔的支援更加準確。\n"
+"- 強化安全性：阻擋外部網頁來源存取本機瀏覽器通訊，並對語音套件與附加元件更新實施更嚴格的 HTTPS 與下載檢查。\n"
+"- 提升音訊與瀏覽器執行階段的穩定性（包括本機語音略過系統 Proxy），更新對 NVDA 2027.1 的相容性，並在附加元件設定中新增可選用的「贊助...」按鈕。\n"
+"- 將內建的 WASM TTS 引擎升級至 20261110.1 版、websocket-client 升級至 1.10.0 版，並更新翻譯。"
 
 #: synthDrivers/googleTtsForNvda/language_utils.py:116
 msgid "Vietnamese"
@@ -1429,7 +1441,7 @@ msgstr ""
 
 #: synthDrivers/googleTtsForNvda/voice_store.py:73
 msgid "Voice package downloads must remain on a secure HTTPS connection."
-msgstr ""
+msgstr "語音套件下載必須全程使用安全的 HTTPS 連線。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1366
 msgid "Voice package operation failed: {message}"
@@ -1447,12 +1459,12 @@ msgstr "語音套件 {package} 匯入後未通過驗證。"
 
 #: synthDrivers/googleTtsForNvda/voice_store.py:63
 msgid "Voice package {package} is larger than the supported download limit."
-msgstr ""
+msgstr "語音套件 {package} 超過支援的下載大小上限。"
 
 #: synthDrivers/googleTtsForNvda/voice_store.py:57
 msgid ""
 "Voice package {package} must be downloaded over a secure HTTPS connection."
-msgstr ""
+msgstr "語音套件 {package} 必須透過安全的 HTTPS 連線下載。"
 
 #: synthDrivers/googleTtsForNvda/__init__.py:2512
 msgid ""
