@@ -233,7 +233,7 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
         "Speech hooks and language profiles",
         tree,
         [
-            ("speech.extensions", "filter_speechSequence"),
+            ("speech.extensions", "speechCanceled"),
             ("speech", "speak"),
             ("speech", "processText"),
             ("speech", "getSpellingSpeech"),
@@ -248,11 +248,13 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
             ("speech.commands", "LangChangeCommand"),
         ],
     )
+    has_filter_ext = tree.has("speech.extensions", "filter_speechSequence")
+    has_modern_dict_get_def = tree.has("speechDictHandler.definitions", "getDictionaryDefinition")
     has_modern_dict_defs = tree.has("speechDictHandler.definitions", "_speechDictDefinitions")
     has_legacy_dicts = tree.has("speechDictHandler", "dictionaries")
     result.require(
-        has_modern_dict_defs or has_legacy_dicts,
-        "Missing voice dictionary storage (speechDictHandler.definitions._speechDictDefinitions or speechDictHandler.dictionaries)",
+        has_modern_dict_get_def or has_modern_dict_defs or has_legacy_dicts,
+        "Missing voice dictionary storage (speechDictHandler.definitions or speechDictHandler.dictionaries)",
     )
     if tree.tree("speechDictHandler.definitions") is not None:
         result.require(
@@ -293,9 +295,17 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
         lang_mode = "languageHandling+manager"
     else:
         lang_mode = "speech.speak config flags"
-    dict_mode = "_speechDictDefinitions" if has_modern_dict_defs else "dictionaries"
+    dict_modes: list[str] = []
+    if has_modern_dict_get_def:
+        dict_modes.append("getDictionaryDefinition")
+    if has_modern_dict_defs:
+        dict_modes.append("_speechDictDefinitions")
+    if has_legacy_dicts:
+        dict_modes.append("dictionaries")
+    dict_mode = "+".join(dict_modes)
+    filter_mode = "filter_speechSequence" if has_filter_ext else "speak() fallback"
     result.details.append(
-        f"langSwitching={lang_mode}; voiceDictStorage={dict_mode}; getSpellingSpeech{_signature(spelling_fn)}"
+        f"langSwitching={lang_mode}; speechFilter={filter_mode}; voiceDictStorage={dict_mode}; getSpellingSpeech{_signature(spelling_fn)}"
     )
     return result
 
@@ -362,6 +372,7 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
             [
                 ("driverHandler", "Driver"),
                 ("driverHandler", "Driver.check"),
+                ("driverHandler", "Driver.terminate"),
             ]
             + [
                 ("synthDriverHandler", item)
@@ -397,6 +408,10 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
             ]
             + [
                 ("autoSettingsUtils.autoSettings", "AutoSettings.isSupported"),
+                ("autoSettingsUtils.autoSettings", "AutoSettings.initSettings"),
+                ("autoSettingsUtils.autoSettings", "AutoSettings.loadSettings"),
+                ("autoSettingsUtils.autoSettings", "AutoSettings.saveSettings"),
+                ("autoSettingsUtils.autoSettings", "AutoSettings._unregisterConfigSaveAction"),
                 ("autoSettingsUtils.utils", "StringParameterInfo"),
             ]
             + [
@@ -531,6 +546,24 @@ def _high_risk_category(tree: SourceTree) -> CategoryResult:
     result.require("isFallback" in params, "setSynth lacks isFallback")
     unknown = params - {"name", "synthName", "isFallback", "_leftToTry"}
     result.require(not unknown, f"setSynth has unreviewed parameters: {sorted(unknown)}")
+    internal_set_synth = tree.node("synthDriverHandler", "_setSynth")
+    if internal_set_synth is not None:
+        sub_params = _parameters(internal_set_synth)
+        result.require(bool(sub_params & {"name", "synthName"}), "_setSynth has no recognized synth-name parameter")
+        unknown_sub = sub_params - {"name", "synthName", "_leftToTry"}
+        result.require(not unknown_sub, f"_setSynth has unreviewed parameters: {sorted(unknown_sub)}")
+    driver_terminate = tree.node("driverHandler", "Driver.terminate")
+    result.require(driver_terminate is not None, "Missing driverHandler.Driver.terminate")
+    result.require(
+        _parameters(driver_terminate) == {"self"},
+        f"Unexpected driverHandler.Driver.terminate{_signature(driver_terminate)}",
+    )
+    auto_load = tree.node("autoSettingsUtils.autoSettings", "AutoSettings.loadSettings")
+    result.require(auto_load is not None, "Missing AutoSettings.loadSettings")
+    result.require(
+        _parameters(auto_load) == {"self", "onlyChanged"},
+        f"Unexpected AutoSettings.loadSettings{_signature(auto_load)}",
+    )
     refresh = tree.node("gui.settingsDialogs", "AutoSettingsMixin.refreshGui")
     result.require(refresh is not None, "Missing AutoSettingsMixin.refreshGui")
     result.require(_parameters(refresh) == {"self"}, f"Unexpected AutoSettingsMixin.refreshGui{_signature(refresh)}")
@@ -631,8 +664,28 @@ def _addon_guard_category() -> CategoryResult:
     )
     load_settings_fn = _qualified_member(modules[driver_path], "SynthDriver.loadSettings")
     result.require(
-        _calls_name(load_settings_fn, "_reload_voice_dict"),
-        "SynthDriver.loadSettings must call _reload_voice_dict()",
+        _calls_name(load_settings_fn, "_reload_voice_dict") and _calls_name(load_settings_fn, "super"),
+        "SynthDriver.loadSettings must call super().loadSettings() and _reload_voice_dict()",
+    )
+    terminate_fn = _qualified_member(modules[driver_path], "SynthDriver.terminate")
+    result.require(
+        _calls_name(terminate_fn, "super") and _references_identifier(terminate_fn, "terminate"),
+        "SynthDriver.terminate must invoke super().terminate() cleanly for NVDA 2027.1+ and pre_configSave cleanup",
+    )
+    speech_filter_ext_fn = _qualified_member(modules[plugin_path], "_speech_filter_extension")
+    reg_speech_filter_fn = _qualified_member(modules[plugin_path], "_register_auto_language_speech_filter")
+    resolve_dict_fn = _qualified_member(modules[plugin_path], "_resolve_nvda_voice_speech_dict")
+    result.require(
+        speech_filter_ext_fn is not None
+        and _references_identifier(speech_filter_ext_fn, "filter_speechSequence")
+        and _calls_name(reg_speech_filter_fn, "_speech_filter_extension"),
+        "globalPlugins._register_auto_language_speech_filter must guard missing speech.extensions.filter_speechSequence (NVDA 2024.1)",
+    )
+    result.require(
+        _references_identifier(resolve_dict_fn, "getDictionaryDefinition")
+        and _references_identifier(resolve_dict_fn, "_speechDictDefinitions")
+        and _references_identifier(resolve_dict_fn, "dictionaries"),
+        "globalPlugins._resolve_nvda_voice_speech_dict must support getDictionaryDefinition, _speechDictDefinitions, and dictionaries",
     )
     for secure_fn_name in ("_open_voice_manager", "_open_google_tts_settings"):
         secure_fn = _qualified_member(modules[plugin_path], secure_fn_name)
@@ -641,6 +694,12 @@ def _addon_guard_category() -> CategoryResult:
             f"globalPlugins.{secure_fn_name} must block opening dialogs in secure mode",
         )
     patch_auto_fn = _qualified_member(modules[plugin_path], "_patch_auto_language_voice_dictionary")
+    wrapped_speak_fn = _find_nested_def(patch_auto_fn, "wrapped_speak_with_auto_profile")
+    result.require(
+        _references_identifier(wrapped_speak_fn, "_autoLanguageSpeechFilterRegistered")
+        and _calls_name(wrapped_speak_fn, "_filter_auto_language_speech_sequence"),
+        "globalPlugins.wrapped_speak_with_auto_profile must apply _filter_auto_language_speech_sequence fallback when filter_speechSequence is unavailable",
+    )
     iter_spelling_fn = _find_nested_def(patch_auto_fn, "_iter_spelling_or_char_desc_with_auto_profile")
     end_utterance_helper = _qualified_member(modules[plugin_path], "_is_end_utterance_command")
     result.require(

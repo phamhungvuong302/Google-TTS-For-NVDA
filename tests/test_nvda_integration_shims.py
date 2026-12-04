@@ -4595,6 +4595,127 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             if origInit is not None:
                 sayAllMod.initialize = origInit
 
+    def test_synth_driver_terminate_calls_super_terminate_compat(self) -> None:
+        baseSynthCls = self.stubs["synthDriverHandler"].SynthDriver
+        terminateCalls: list[str] = []
+        originalTerminate = baseSynthCls.terminate
+        driver = self._make_real_driver()
+        try:
+            baseSynthCls.terminate = lambda self_arg: terminateCalls.append("zero_arg_driver_terminate")  # type: ignore[method-assign]
+            driver.terminate("futureArg", futureKw=1)
+            self.assertEqual(["zero_arg_driver_terminate"], terminateCalls)
+        finally:
+            baseSynthCls.terminate = originalTerminate  # type: ignore[method-assign]
+
+    def test_nvda_2024_1_missing_filter_speech_sequence_fallback(self) -> None:
+        plugin = self.pluginMod
+        speechPkg = self.stubs["speech"]
+        extensionsMod = speechPkg.extensions
+        speechMod = self.stubs["speech.speech"]
+        hadFilterAttr = hasattr(extensionsMod, "filter_speechSequence")
+        originalFilterExt = getattr(extensionsMod, "filter_speechSequence", None)
+        wasRegistered = bool(plugin._autoLanguageSpeechFilterRegistered)
+        wasPatched = plugin._originalSpeechProcessText is not None
+        spokenCalls: list[list[Any]] = []
+
+        def fake_speak(speechSequence: Any, *args: Any, **kwargs: Any) -> None:
+            spokenCalls.append(list(speechSequence))
+
+        class _AutoLangSynth:
+            name = plugin.SYNTH_NAME
+            voice = "en-US"
+            availableVoices = {"en-US": SimpleNamespace(id="en-US")}
+
+            @staticmethod
+            def _auto_language_detection_enabled() -> bool:
+                return True
+
+            @staticmethod
+            def _auto_language_candidates() -> list[str]:
+                return ["en-US"]
+
+            @staticmethod
+            def _auto_language_preferred(candidates: list[str], voice: str) -> str:
+                return "en-US"
+
+        try:
+            plugin._unregister_auto_language_speech_filter()
+            plugin._unpatch_auto_language_voice_dictionary()
+            if hadFilterAttr:
+                delattr(extensionsMod, "filter_speechSequence")
+            origInnerSpeak = speechMod.speak
+            origPkgSpeak = speechPkg.speak
+            speechMod.speak = fake_speak
+            speechPkg.speak = fake_speak
+            try:
+                plugin._register_auto_language_speech_filter()
+                self.assertFalse(plugin._autoLanguageSpeechFilterRegistered)
+                plugin._patch_auto_language_voice_dictionary()
+                fakeSynth = _AutoLangSynth()
+                with (
+                    mock.patch.object(plugin.synthDriverHandler, "getSynth", return_value=fakeSynth),
+                    mock.patch.object(
+                        plugin.language_profiles,
+                        "normalize_mathematical_alphanumeric",
+                        side_effect=lambda s: f"NORM:{s}",
+                    ),
+                ):
+                    speechPkg.speak([plugin.LangChangeCommand("fr-FR"), "hello"])
+                self.assertEqual([["NORM:hello"]], spokenCalls)
+            finally:
+                plugin._unpatch_auto_language_voice_dictionary()
+                plugin._unregister_auto_language_speech_filter()
+                speechMod.speak = origInnerSpeak
+                speechPkg.speak = origPkgSpeak
+        finally:
+            if hadFilterAttr:
+                extensionsMod.filter_speechSequence = originalFilterExt
+            if wasRegistered:
+                plugin._register_auto_language_speech_filter()
+            if wasPatched:
+                plugin._patch_auto_language_voice_dictionary()
+
+    def test_resolve_voice_dict_uses_get_dictionary_definition_without_private_list(self) -> None:
+        plugin = self.pluginMod
+        speechDictMod = self.stubs["speechDictHandler"]
+        defsMod = speechDictMod.definitions
+        hadGetDef = hasattr(defsMod, "getDictionaryDefinition")
+        origGetDef = getattr(defsMod, "getDictionaryDefinition", None)
+        hadDefsList = hasattr(defsMod, "_speechDictDefinitions")
+        origDefsList = getattr(defsMod, "_speechDictDefinitions", None)
+        hadTypes = hasattr(speechDictMod, "types")
+        origTypes = getattr(speechDictMod, "types", None)
+        voiceDict = ["entry1"]
+        voiceDef = SimpleNamespace(name="voice", source="VOICE", dictionary=voiceDict)
+        seenKeys: list[Any] = []
+
+        def fake_get_definition(key: Any) -> Any:
+            seenKeys.append(key)
+            if key == "voice_token":
+                return voiceDef
+            raise KeyError(key)
+
+        try:
+            if hadDefsList:
+                delattr(defsMod, "_speechDictDefinitions")
+            speechDictMod.types = SimpleNamespace(DictionaryType=SimpleNamespace(VOICE="voice_token"))
+            defsMod.getDictionaryDefinition = fake_get_definition
+            resolvedDef, resolvedDict = plugin._resolve_nvda_voice_speech_dict()
+            self.assertIs(voiceDef, resolvedDef)
+            self.assertIs(voiceDict, resolvedDict)
+            self.assertEqual(["voice_token"], seenKeys)
+        finally:
+            if hadGetDef:
+                defsMod.getDictionaryDefinition = origGetDef
+            elif hasattr(defsMod, "getDictionaryDefinition"):
+                delattr(defsMod, "getDictionaryDefinition")
+            if hadDefsList:
+                defsMod._speechDictDefinitions = origDefsList
+            if hadTypes:
+                speechDictMod.types = origTypes
+            elif hasattr(speechDictMod, "types"):
+                delattr(speechDictMod, "types")
+
 
 if __name__ == "__main__":
     unittest.main()

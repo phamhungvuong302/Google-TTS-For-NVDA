@@ -4,6 +4,7 @@ import contextlib
 import functools
 import inspect
 import os
+import sys
 import threading
 import unicodedata
 from typing import Any
@@ -241,6 +242,20 @@ def _replace_text_locale(
         else:
             newKwargs["locale"] = locale
     return tuple(newArgs), newKwargs
+
+
+def _replace_speech_sequence_arg(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    speechSequence: Any,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    if "speechSequence" in kwargs:
+        return args, dict(kwargs, speechSequence=speechSequence)
+    if args:
+        argsList = list(args)
+        argsList[0] = speechSequence
+        return tuple(argsList), kwargs
+    return (speechSequence,), kwargs
 
 
 def _extract_set_synth_invocation(
@@ -1280,16 +1295,34 @@ _activeLoadedVoiceDictVariant: str | None = None
 _voiceDictCache: dict[str, tuple[str | None, tuple[int, int] | None, list[Any]]] = {}
 
 
+def _speech_dict_dictionary(definition: Any) -> Any | None:
+    dictionary = getattr(definition, "dictionary", None)
+    return dictionary if isinstance(dictionary, list) else None
+
+
 def _resolve_nvda_voice_speech_dict() -> tuple[Any | None, Any | None]:
     """Return (voiceSpeechDictDefinition_or_None, voiceSpeechDict_or_None) without triggering deprecations."""
     definitions = getattr(speechDictHandler, "definitions", None)
     if definitions is not None:
+        getDefinition = getattr(definitions, "getDictionaryDefinition", None)
+        if callable(getDefinition):
+            dictTypes = getattr(speechDictHandler, "types", None) or sys.modules.get("speechDictHandler.types")
+            dictTypeCls = getattr(dictTypes, "DictionaryType", None) if dictTypes is not None else None
+            voiceKey = getattr(dictTypeCls, "VOICE", None) if dictTypeCls is not None else None
+            for key in (voiceKey, "voice") if voiceKey is not None else ("voice",):
+                try:
+                    definition = getDefinition(key)
+                except Exception:
+                    definition = None
+                dictionary = _speech_dict_dictionary(definition)
+                if dictionary is not None:
+                    return definition, dictionary
         defs = getattr(definitions, "_speechDictDefinitions", None)
         if isinstance(defs, list):
             for d in defs:
                 if getattr(d, "name", None) == "voice" or str(getattr(d, "source", "")).endswith("VOICE"):
-                    dictionary = getattr(d, "dictionary", None)
-                    if isinstance(dictionary, list):
+                    dictionary = _speech_dict_dictionary(d)
+                    if dictionary is not None:
                         return d, dictionary
     dictionaries = speechDictHandler.__dict__.get("dictionaries")
     if isinstance(dictionaries, dict):
@@ -1641,16 +1674,28 @@ def _filter_auto_language_speech_sequence(speechSequence: list[Any], *args: Any,
     return filtered
 
 
+def _speech_filter_extension() -> Any:
+    extensions = getattr(speech, "extensions", None)
+    return getattr(extensions, "filter_speechSequence", None)
+
+
 def _register_auto_language_speech_filter() -> None:
     global _autoLanguageSpeechFilterRegistered
     if _autoLanguageSpeechFilterRegistered:
         return
-    speech.extensions.filter_speechSequence.register(_filter_auto_language_speech_sequence)
-    try:
-        # Run before NVDA language reporting so profile-enabled names follow Google detection.
-        speech.extensions.filter_speechSequence.moveToEnd(_filter_auto_language_speech_sequence, last=False)
-    except Exception:
-        log.debugWarning("Could not prioritize Google TTS speech sequence filter.", exc_info=True)
+    filterExtension = _speech_filter_extension()
+    register = getattr(filterExtension, "register", None)
+    if not callable(register):
+        log.debug("NVDA speech.extensions.filter_speechSequence is unavailable; using speak() fallback.")
+        return
+    register(_filter_auto_language_speech_sequence)
+    moveToEnd = getattr(filterExtension, "moveToEnd", None)
+    if callable(moveToEnd):
+        try:
+            # Run before NVDA language reporting so profile-enabled names follow Google detection.
+            moveToEnd(_filter_auto_language_speech_sequence, last=False)
+        except Exception:
+            log.debugWarning("Could not prioritize Google TTS speech sequence filter.", exc_info=True)
     _autoLanguageSpeechFilterRegistered = True
 
 
@@ -1658,10 +1703,13 @@ def _unregister_auto_language_speech_filter() -> None:
     global _autoLanguageSpeechFilterRegistered
     if not _autoLanguageSpeechFilterRegistered:
         return
-    try:
-        speech.extensions.filter_speechSequence.unregister(_filter_auto_language_speech_sequence)
-    except Exception:
-        log.debugWarning("Could not unregister Google TTS auto-language speech filter.", exc_info=True)
+    filterExtension = _speech_filter_extension()
+    unregister = getattr(filterExtension, "unregister", None)
+    if callable(unregister):
+        try:
+            unregister(_filter_auto_language_speech_sequence)
+        except Exception:
+            log.debugWarning("Could not unregister Google TTS auto-language speech filter.", exc_info=True)
     _autoLanguageSpeechFilterRegistered = False
 
 
@@ -1771,6 +1819,23 @@ def _patch_auto_language_voice_dictionary() -> None:
                 return None
             if not patchActive[0] or not _google_auto_language_detection_active():
                 return _call_compat(targetSpeak, *args, **kwargs)
+            effectiveArgs = args
+            effectiveKwargs = kwargs
+            if (
+                not _autoLanguageSpeechFilterRegistered
+                and getattr(_speakPipelineState, "depth", 0) == 0
+                and not callable(getattr(_speech_filter_extension(), "register", None))
+            ):
+                speechSequence = _extract_named_arg(args, kwargs, "speechSequence", 0)
+                if speechSequence is not None:
+                    try:
+                        filteredSequence = _filter_auto_language_speech_sequence(list(speechSequence))
+                        effectiveArgs, effectiveKwargs = _replace_speech_sequence_arg(args, kwargs, filteredSequence)
+                    except Exception:
+                        log.debugWarning(
+                            "Could not apply Google TTS auto-language speech filter fallback.",
+                            exc_info=True,
+                        )
             multipleProfiles = _google_auto_language_multiple_profiles_active()
             with _speechConfigOverlayLock, contextlib.ExitStack() as stack:
                 try:
@@ -1787,7 +1852,7 @@ def _patch_auto_language_voice_dictionary() -> None:
                 _autoProfileSpeakDepth += 1
                 _speakPipelineState.depth = getattr(_speakPipelineState, "depth", 0) + 1
                 try:
-                    return _call_compat(targetSpeak, *args, **kwargs)
+                    return _call_compat(targetSpeak, *effectiveArgs, **effectiveKwargs)
                 finally:
                     _speakPipelineState.depth = max(0, getattr(_speakPipelineState, "depth", 1) - 1)
                     _autoProfileSpeakDepth = max(0, _autoProfileSpeakDepth - 1)
@@ -1819,14 +1884,7 @@ def _patch_auto_language_voice_dictionary() -> None:
             if speechSequence is not None and _google_auto_language_detection_active():
                 try:
                     coalesced = _strip_external_lang_changes_and_coalesce(list(speechSequence))
-                    if "speechSequence" in kwargs:
-                        newKwargs = dict(kwargs, speechSequence=coalesced)
-                    elif args:
-                        argsList = list(args)
-                        argsList[0] = coalesced
-                        newArgs = tuple(argsList)
-                    else:
-                        newArgs = (coalesced,)
+                    newArgs, newKwargs = _replace_speech_sequence_arg(args, kwargs, coalesced)
                 except Exception:
                     log.debugWarning("Could not coalesce speech sequence for SayAll.", exc_info=True)
             return bool(_call_compat(targetSpeakWithoutPauses, *newArgs, **newKwargs))

@@ -734,6 +734,12 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 player.close()
         with suppress(Exception):
             self._clear_short_audio_cache()
+        superTerminate = getattr(super(), "terminate", None)
+        if callable(superTerminate):
+            try:
+                _call_compat(superTerminate, *args, **kwargs)
+            except Exception:
+                log.debugWarning("Could not terminate base SynthDriver cleanly.", exc_info=True)
 
     def _bridge_safe_for_standby_release(self) -> bool:
         workerThread = getattr(self, "_worker", None)
