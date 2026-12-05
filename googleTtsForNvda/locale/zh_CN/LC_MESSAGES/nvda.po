@@ -639,7 +639,7 @@ msgstr ""
 "NVDA 谷歌TTS插件当前正在使用所选的 Chromium 浏览器运行时。要安全地更改此设"
 "置，请先切换到其他语音合成器。\n"
 "\n"
-"选择“确定”打开“选择语音合成器”，选择“取消”保留当前的 Chromium 浏览器运行时。"
+"选择“确定”打开“选择语音合成器”；选择“取消”保留当前的 Chromium 浏览器运行时。"
 
 #: globalPlugins/googleTtsForNvda/updateGui.py:51
 msgid "Google TTS For NVDA update"
@@ -923,7 +923,7 @@ msgid ""
 "browser executable."
 msgstr ""
 "未找到受支持的 Chromium 浏览器运行时。请安装 Google Chrome、Microsoft Edge "
-"或 Brave，或将 CHROME_PATH、EDGE_PATH 或 BRAVE_PATH 指向浏览器可执行文件。"
+"或 Brave，也可将 CHROME_PATH、EDGE_PATH 或 BRAVE_PATH 设为浏览器的可执行文件路径。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1005
 msgid "No voice packages are checked for download."
@@ -1403,11 +1403,11 @@ msgstr ""
 "语音包（可用语音包增至 168 个），并在 NVDA 各处统一本地化语言名称与排序方式。\n"
 "- 将多语言文本处理数据更新至 Unicode 18.0 和 CLDR 49，更准确地处理标点、表情"
 "符号和书写系统，并改进自动语言配置文件检测。\n"
-"- 加强安全性：拒绝来自外部网页源的本地浏览器通信连接，并对语音包和插件更新下"
-"载实施更严格的 HTTPS 与安全校验。\n"
+"- 加强安全性：拒绝来自外部网页的本地浏览器通信连接，并对语音包和插件更新下载"
+"实施更严格的 HTTPS 与安全校验。\n"
 "- 提升音频播放与浏览器运行时的稳定性（包括为本地朗读绕过系统代理），更新对 "
 "NVDA 2027.1 的兼容支持，并在插件设置中新增可选的“捐赠...”按钮。\n"
-"- 将随附的 WASM TTS 引擎升级至 20261110.1 版、websocket-client 升级至 "
+"- 将随附的 WASM TTS 引擎升级至 20261110.1 版，将 websocket-client 升级至 "
 "1.10.0 版，并更新翻译。"
 
 #: synthDrivers/googleTtsForNvda/language_utils.py:116
@@ -1545,7 +1545,7 @@ msgstr "{language}（{count} 个语音）"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1130
 msgid "{message} Also downloaded required packages: {packages}"
-msgstr "{message} 还下载了必需的语音包：{packages}"
+msgstr "{message} 同时下载了必需的语音包：{packages}"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1123
 msgid "{message} Skipped packages not supported by this engine: {packages}"
@@ -1577,7 +1577,7 @@ msgstr "{selectedStatus} 当前使用的 Chromium 浏览器运行时：{runtime}
 #: globalPlugins/googleTtsForNvda/settings.py:706
 msgid ""
 "{selectedStatus} Falling back to active Chromium browser runtime: {runtime}."
-msgstr "{selectedStatus} 已回退到当前可用的 Chromium 浏览器运行时：{runtime}。"
+msgstr "{selectedStatus} 已改用备用的 Chromium 浏览器运行时：{runtime}。"
 
 #: globalPlugins/googleTtsForNvda/settings.py:698
 msgid "{selectedStatus} No supported Chromium browser runtime was found."

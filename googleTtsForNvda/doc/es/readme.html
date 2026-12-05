@@ -78,7 +78,7 @@
 		<li><strong>Estado del entorno de ejecución del navegador en segundo plano:</strong> consulta si esta opción está desactivada, si no es necesaria porque Google TTS ya es el sintetizador actual o si está esperando para iniciarse después de pulsar Aceptar o Aplicar.</li>
 		<li><strong>Utilizar perfiles de idioma automáticos:</strong> activa la selección automática de perfiles y muestra los controles descritos más adelante.
 			<ul>
-				<li><strong>Idioma del perfil preferido:</strong> elige un idioma cuyo perfil esté activado para utilizarlo cuando el idioma de una frase no esté claro. La lista puede estar vacía hasta que se active al menos un perfil de idioma.</li>
+				<li><strong>Idioma preferido para perfiles:</strong> elige un idioma cuyo perfil esté activado para utilizarlo cuando el idioma de una frase no esté claro. La lista puede estar vacía hasta que se active al menos un perfil de idioma.</li>
 				<li><strong>Perfil de idioma automático:</strong> elige el perfil de idioma instalado que quieras editar.</li>
 				<li><strong>Utilizar este perfil de idioma:</strong> activa el perfil de idioma seleccionado.</li>
 				<li><strong>Variante, Velocidad, Alzado brusco, Tono, Volumen, Porcentaje de Cambio en el tono para Mayúsculas, Decir mayus antes de mayúsculas, Pitar para mayúsculas y Utilizar funcionalidad de deletreo si está soportada:</strong> configura los valores de voz del perfil activado seleccionado.</li>
@@ -112,11 +112,11 @@
 	<ol>
 		<li>Abre <strong>Menú NVDA &rarr; Preferencias &rarr; Opciones &rarr; Google TTS Para NVDA</strong>.</li>
 		<li>Activa <strong>Utilizar perfiles de idioma automáticos</strong>.</li>
-		<li>Ve a <strong>Idioma del perfil preferido</strong>. Solo aparecen en esta lista los idiomas activados, por lo que puede estar vacía hasta que actives un perfil.</li>
+		<li>Ve a <strong>Idioma preferido para perfiles</strong>. Solo aparecen en esta lista los idiomas activados, por lo que puede estar vacía hasta que actives un perfil.</li>
 		<li>Selecciona un <strong>Perfil de idioma automático</strong>.</li>
 		<li>Marca la casilla <strong>Utilizar este perfil de idioma</strong> para cada idioma que quieras utilizar con los perfiles de idioma automáticos. Los perfiles están desactivados hasta que se marca esta casilla.</li>
 		<li>Para cada idioma activado, configura <strong>Variante</strong>, <strong>Velocidad</strong>, <strong>Alzado brusco</strong>, <strong>Tono</strong>, <strong>Volumen</strong>, <strong>Porcentaje de Cambio en el tono para Mayúsculas</strong>, <strong>Decir mayus antes de mayúsculas</strong>, <strong>Pitar para mayúsculas</strong> y <strong>Utilizar funcionalidad de deletreo si está soportada</strong>.</li>
-		<li>Vuelve a <strong>Idioma del perfil preferido</strong> y elige el idioma activado que se utilizará cuando una frase no esté clara.</li>
+		<li>Vuelve a <strong>Idioma preferido para perfiles</strong> y elige el idioma activado que se utilizará cuando una frase no esté clara.</li>
 	</ol>
 	<p>Velocidad, tono y volumen utilizan controles deslizantes como los de Opciones de Voz de NVDA. El tono de las mayúsculas utiliza un control de edición numérica con flechas para que puedas ajustarlo con precisión.</p>
 	<p>Las opciones generales de NVDA, como Nivel de Puntuación y símbolos, Cambio automático de dialecto, Indicar cambios de idioma durante la lectura, Normalización Unicode, Datos Unicode Consortium (incluyendo emoji), los diccionarios de pronunciación de símbolos adicionales, Retraso en las descripciones para caracteres con el movimiento del cursor y los modos de voz, permanecen en Opciones de Voz de NVDA.</p>
@@ -140,7 +140,7 @@
 	</ul>
 
 	<h2>Contribuciones de la comunidad</h2>
-	<p>Valoramos las solicitudes de incorporación de cambios (pull requests) de la comunidad. Una contribución puede aceptarse cuando el código funciona de forma fiable, se integra con la lógica y la interfaz existentes, evita regresiones en otras funciones, no interfiere con otros complementos ni con NVDA, no reduce la seguridad y no recopila datos de los usuarios sin permiso.</p>
+	<p>Valoramos las solicitudes de incorporación de cambios (pull requests) de la comunidad. Una contribución puede aceptarse cuando el código funciona de forma fiable, se integra con la lógica y la interfaz existentes, evita provocar fallos en otras funciones, no interfiere con otros complementos ni con NVDA, no reduce la seguridad y no recopila datos de los usuarios sin permiso.</p>
 
 	<h2>Soporte y contacto</h2>
 	<p>Si tienes preguntas o comentarios, o si necesitas ayuda, ponte en contacto con el mantenedor actual:</p>
@@ -159,37 +159,37 @@
 	<ul>
 		<li><strong>Seguimiento más preciso de la lectura y pausas más fluidas:</strong>
 			<ul>
-				<li>Los marcadores de progreso de lectura se sincronizan ahora con la reproducción real de audio, de modo que NVDA sigue con mucha mayor precisión la posición leída durante Leer todo y al interrumpir textos largos.</li>
-				<li>Las cláusulas y frases consecutivas se procesan ahora conjuntamente con mayor fluidez, lo que reduce los retrasos incómodos entre frases y mantiene un espaciado natural.</li>
-				<li>Se mejoró la opción <strong>Pausas</strong> (especialmente <strong>Acortar todas las pausas</strong> y <strong>Acortar solo al final del texto</strong>) con pausas más naturales, ajuste proporcional a la velocidad, recorte del silencio inicial y filtrado de pequeños ruidos residuales al final. También se ajustó la detección de silencio para las voces SeaNet y Lemonbalm a fin de no cortar pausas consonánticas breves.</li>
+				<li>Los marcadores de progreso de lectura se sincronizan ahora con la reproducción real de audio, de modo que NVDA sigue con mucha mayor precisión la posición leída durante Verbalizar todo y al interrumpir textos largos.</li>
+				<li>Las cláusulas y frases consecutivas se procesan ahora conjuntamente con mayor fluidez, lo que reduce las pausas innecesarias entre frases y mantiene un espaciado natural.</li>
+				<li>Se mejoró la opción <strong>Pausas</strong> (especialmente <strong>Acortar todas las pausas</strong> y <strong>Acortar solo al final del texto</strong>) con pausas más naturales, ajuste proporcional a la velocidad, recorte del silencio inicial y filtrado de pequeños ruidos residuales al final. También se ajustó la detección de silencio para las voces SeaNet y Lemonbalm a fin de no cortar pausas breves de consonantes.</li>
 			</ul>
 		</li>
 		<li><strong>Mayor calidad de voz, más voces y mejor tratamiento multilingüe:</strong>
 			<ul>
 				<li>Se mejoró el cambio de tono y el procesamiento de tempo en las voces SeaNet y Lemonbalm para evitar un sonido apagado, reducir artefactos de audio y mantener una lectura más clara a velocidades altas al usar <strong>Velocidad</strong> y <strong>Alzado brusco</strong>.</li>
-				<li>Se habilitaron 8 paquetes de voz Lemonbalm adicionales con seguimiento correcto de dependencias de paquetes base (para alemán, inglés, español, francés, hindi y portugués de Brasil), con lo que el catálogo alcanza los 168 paquetes utilizables.</li>
-				<li>Se unificaron los nombres de idiomas localizados y la ordenación alfabética adaptada a cada idioma en Opciones de Voz, el Administrador de voces de Google TTS y los perfiles de idioma automáticos para que todas las listas muestren nombres coherentes en el mismo orden.</li>
-				<li>Se actualizaron las reglas de puntuación, emojis, grafemas y sistemas de escritura a los datos oficiales de Unicode 18.0 y CLDR 49, lo que mejora la división de oraciones y la detección de perfiles de idioma automáticos para caracteres recién incorporados, secuencias de banderas emoji, signos diacríticos de katakana de ancho medio y sistemas de escritura adicionales con pocos espacios entre palabras.</li>
+				<li>Se habilitaron 8 paquetes de voz Lemonbalm adicionales con seguimiento automático de los paquetes base necesarios (para alemán, inglés, español, francés, hindi y portugués de Brasil), alcanzando un catálogo de 168 paquetes utilizables.</li>
+				<li>Se unificaron los nombres traducidos de los idiomas y la ordenación alfabética adaptada a cada idioma en Opciones de Voz, el Administrador de voces de Google TTS y los perfiles de idioma automáticos para que todas las listas muestren nombres coherentes en el mismo orden.</li>
+				<li>Se actualizaron las reglas de puntuación, emojis, grupos de caracteres y sistemas de escritura a los datos oficiales de Unicode 18.0 y CLDR 49, lo que mejora la división de oraciones y la detección de perfiles de idioma automáticos para caracteres recién incorporados, secuencias de banderas emoji, marcas de sonido de katakana de ancho medio y sistemas de escritura adicionales con pocos espacios entre palabras.</li>
 			</ul>
 		</li>
 		<li><strong>Mayor seguridad:</strong>
 			<ul>
-				<li>Se protegió la comunicación interna con el entorno de ejecución del navegador Chromium rechazando conexiones WebSocket procedentes de orígenes web externos.</li>
-				<li>Se exigieron conexiones HTTPS exclusivas, redirecciones seguras y límites de tamaño para las descargas de paquetes de voz, y se reforzaron las comprobaciones de verificación y seguridad de la carpeta de descargas en el actualizador integrado del complemento.</li>
+				<li>Se protegió la comunicación interna con el entorno de ejecución del navegador Chromium rechazando conexiones WebSocket procedentes de sitios web externos.</li>
+				<li>Se exigió el uso exclusivo de conexiones HTTPS, redirecciones seguras y límites de tamaño para las descargas de paquetes de voz, y se reforzaron las comprobaciones de verificación y seguridad de la carpeta de descargas en el actualizador integrado del complemento.</li>
 			</ul>
 		</li>
 		<li><strong>Fiabilidad, compatibilidad con NVDA 2027.1 y apoyo al proyecto:</strong>
 			<ul>
 				<li>Se actualizó la compatibilidad para NVDA 2027.1 (compatible con NVDA 2024.1 a 2027.1) y se mejoró el comportamiento de los diálogos y las pantallas seguras en las versiones compatibles de NVDA.</li>
-				<li>Se evitaron solapamientos de voz y errores poco frecuentes en la salida de audio de Windows cuando las lecturas se inician, se detienen o cambian con rapidez.</li>
-				<li>Se omitió el proxy del sistema para la comunicación local con el navegador a fin de que las configuraciones de proxy no bloqueen la lectura sin conexión. Además, se mejoraron la cancelación y el cierre de conexiones del navegador y se evitó que los perfiles temporales alternativos interfieran con un perfil activo.</li>
+				<li>Se evitaron solapamientos de voz y errores poco frecuentes en la salida de audio de Windows cuando la voz comienza, se detiene o cambia con rapidez.</li>
+				<li>Se omitió el proxy del sistema para la comunicación local con el navegador a fin de que las configuraciones de proxy no bloqueen la lectura sin conexión. Además, se mejoraron la cancelación y el cierre de conexiones del navegador y se evitó que los perfiles temporales del navegador interfieran con el perfil activo.</li>
 				<li>Se añadió una sección opcional <strong>Apoyar el complemento</strong> con el botón <strong>Donar...</strong> en la categoría de opciones de Google TTS Para NVDA.</li>
 			</ul>
 		</li>
 		<li><strong>Componentes y traducciones actualizados:</strong>
 			<ul>
 				<li>Se actualizó el motor WASM TTS incluido a la versión 20261110.1.</li>
-				<li>Se actualizó la biblioteca <code>websocket-client</code> incluida a la versión 1.10.0, a la vez que se mantiene aislada de otros complementos de NVDA.</li>
+				<li>Se actualizó la biblioteca <code>websocket-client</code> incluida a la versión 1.10.0, manteniéndola aislada de otros complementos de NVDA.</li>
 				<li>Se actualizaron las traducciones.</li>
 				<li>Se actualizaron los datos de contacto del mantenedor y los enlaces del proyecto.</li>
 			</ul>
