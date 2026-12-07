@@ -45,7 +45,7 @@ Technical code map indexing the codebase architecture, modules, classes, functio
 - **generate_voices_json.py** — Upstream voice catalog scraper and generator from ChromeOS/Google textproto
 - **generate_unicode_data.py** — UCD and CLDR data generator for `unicode_data.py`
 - **make_update_manifest.py** — Release update manifest generator producing `stable.json` for the internal updater (see [UPDATER_RELEASE_GUIDE.md](UPDATER_RELEASE_GUIDE.md))
-- **AGENTS.md**, **CONTRIBUTING.md**, **DONATE.md**, **TRANSLATING.md**, **UPDATER_RELEASE_GUIDE.md**, **readme.md** — Architecture code map plus contributor/CI, donation, localization, updater release, and user documentation
+- **AGENTS.md**, **CODE_OF_CONDUCT.md**, **CONTRIBUTING.md**, **DONATE.md**, **TRANSLATING.md**, **UPDATER_RELEASE_GUIDE.md**, **readme.md** — Architecture code map plus code of conduct, contributor/CI, donation, localization, updater release, and user documentation
 - **mypy.ini**, **ruff.toml**, **.gitattributes**, **.gitignore**, **LICENSE** — Tooling, Git, and GPL-2.0 license configuration
 
 ---

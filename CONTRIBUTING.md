@@ -173,6 +173,7 @@ This is optional for most contributions, but recommended when you're touching th
 
 ## Additional Resources
 
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community participation and conduct standards
 - [TRANSLATING.md](TRANSLATING.md) — localization workflow and translation quality guidance
 - [UPDATER_RELEASE_GUIDE.md](UPDATER_RELEASE_GUIDE.md) — release packaging and update manifest generation
 - [tests/README.md](tests/README.md) — detailed standalone test documentation

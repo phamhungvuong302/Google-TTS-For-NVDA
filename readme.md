@@ -286,7 +286,7 @@ The build script reads the version from `googleTtsForNvda/manifest.ini`, verifie
 
 ## Community Contributions
 
-We value pull requests from the community. A contribution can be accepted when the code runs reliably, fits the add-on's existing logic and interface, avoids introducing regressions in other add-on features, does not interfere with other NVDA add-ons or NVDA itself, does not weaken add-on security, and does not collect user data without permission. For development guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). For translation workflows, see [TRANSLATING.md](TRANSLATING.md).
+We value pull requests from the community. A contribution can be accepted when the code runs reliably, fits the add-on's existing logic and interface, avoids introducing regressions in other add-on features, does not interfere with other NVDA add-ons or NVDA itself, does not weaken add-on security, and does not collect user data without permission. For development guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). For translation workflows, see [TRANSLATING.md](TRANSLATING.md). For community conduct standards, see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ---
 
