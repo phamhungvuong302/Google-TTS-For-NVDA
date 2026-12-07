@@ -434,21 +434,29 @@ def _show_engine_library_error(error: EngineLibraryError) -> None:
     show_runtime_error_dialog(engine_library_error_message(error))
 
 
-def _show_missing_voices_prompt(message: str | None = None) -> None:
+def show_missing_voices_prompt(message: str | None = None, *, unusable: bool = False) -> None:
     global _missingVoicesPromptActive
     if _missingVoicesPromptActive or is_secure_mode():
         return
     _missingVoicesPromptActive = True
     try:
+        if message is None:
+            if unusable:
+                message = _(
+                    "No installed Google TTS For NVDA voices can be used.\n\n"
+                    "Press OK to open Google TTS Voice Manager and install another voice package.\n"
+                    "Press Cancel to keep using your current synthesizer for now."
+                )
+            else:
+                message = _(
+                    "No Google TTS For NVDA voices are installed.\n\n"
+                    "Press OK to open Google TTS Voice Manager and download a voice package.\n"
+                    "Press Cancel to keep using your current synthesizer for now.\n\n"
+                    "You can also open Voice Manager later from NVDA Menu > Tools > "
+                    "Google TTS Voice Manager, or press NVDA+Ctrl+Shift+G."
+                )
         answer = show_message_box(
-            message
-            or _(
-                "No Google TTS For NVDA voices are installed.\n\n"
-                "Press OK to open Google TTS Voice Manager and download a voice package.\n"
-                "Press Cancel to keep using your current synthesizer for now.\n\n"
-                "You can also open Voice Manager later from NVDA Menu > Tools > "
-                "Google TTS Voice Manager, or press NVDA+Ctrl+Shift+G."
-            ),
+            message,
             _("Google TTS For NVDA"),
             wx.OK | wx.CANCEL | wx.ICON_INFORMATION,
             dialog_parent(),
@@ -457,6 +465,9 @@ def _show_missing_voices_prompt(message: str | None = None) -> None:
             open_voice_manager_download_tab()
     finally:
         _missingVoicesPromptActive = False
+
+
+_show_missing_voices_prompt = show_missing_voices_prompt
 
 
 def _open_web_url(url: str) -> None:
@@ -509,14 +520,7 @@ def _set_synth_with_google_tts_voice_prompt(
             wx.CallAfter(_show_engine_library_error, exc)
             return True
         if voiceStatus != "ready":
-            message = None
-            if voiceStatus == "unusable":
-                message = _(
-                    "No installed Google TTS For NVDA voices can be used.\n\n"
-                    "Press OK to open Google TTS Voice Manager and install another voice package.\n"
-                    "Press Cancel to keep using your current synthesizer for now."
-                )
-            wx.CallAfter(_show_missing_voices_prompt, message)
+            wx.CallAfter(show_missing_voices_prompt, None, unusable=(voiceStatus == "unusable"))
             return True
     originalSetSynth = _originalSetSynth if _synthSelectionPatchActive else _retainedSetSynth
     if originalSetSynth is None:

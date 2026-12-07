@@ -341,7 +341,7 @@ class FormatInterpolationTests(unittest.TestCase):
     def test_unnamed_percent_escaped_percent(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Completed 100%% of %d tasks.",
-            "100%% hoàn thành trong %d tác vụ.",
+            "100%% von %d Aufgaben abgeschlossen.",
         )
         self.assertEqual([], alerts)
 
@@ -371,14 +371,14 @@ class FormatInterpolationTests(unittest.TestCase):
     def test_brace_format_matching(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Hello {name}, score {score}",
-            "Xin chào {name}, điểm {score}",
+            "Hola {name}, puntuación {score}",
         )
         self.assertEqual([], alerts)
 
     def test_brace_format_key_mismatch(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Hello {name}",
-            "Xin chào {ten}",
+            "Hola {nombre}",
         )
         self.assertTrue(any("missing brace format interpolation" in a for a in alerts))
         self.assertTrue(any("extra brace format interpolation" in a for a in alerts))
@@ -386,28 +386,28 @@ class FormatInterpolationTests(unittest.TestCase):
     def test_mixed_interpolation_alert(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Hello {name}",
-            "Xin chào %s",
+            "Bonjour %s",
         )
         self.assertTrue(len(alerts) >= 2)
 
     def test_unnumbered_brace_format_count_mismatch(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Value is {} and {}",
-            "Giá trị là {}",
+            "Значение равно {}",
         )
         self.assertTrue(any("unnumbered brace format count mismatch" in a for a in alerts))
 
     def test_unexpected_unnumbered_brace_format(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "Hello {name}",
-            "Xin chào {name} {}",
+            "こんにちは {name} {}",
         )
         self.assertTrue(any("unexpected presence of unnumbered brace format" in a for a in alerts))
 
     def test_unnumbered_brace_format_matching(self) -> None:
         alerts = build_i18n._check_format_interpolations(
             "{} + {} = {}",
-            "{} cộng {} bằng {}",
+            "{} 加 {} 等于 {}",
         )
         self.assertEqual([], alerts)
 
@@ -587,24 +587,24 @@ class DocumentationAndRtlTests(unittest.TestCase):
         self.assertIn("Nested sub-item", segments)
 
         catalog = {
-            "Add-on Title": "Tiêu đề Add-on",
-            "Main Heading": "Tiêu đề chính",
+            "Add-on Title": "Título del complemento",
+            "Main Heading": "Encabezado principal",
             'Welcome to <strong>Google TTS</strong>. Visit <a href="https://example.com">link</a>.': (
-                'Chào mừng đến với <strong>Google TTS</strong>. Ghé thăm <a href="https://example.com">liên kết</a>.'
+                'Bienvenido a <strong>Google TTS</strong>. Visita <a href="https://example.com">el enlace</a>.'
             ),
-            "Parent item": "Mục cha",
-            "Nested sub-item": "Mục con",
+            "Parent item": "Elemento principal",
+            "Nested sub-item": "Subelemento anidado",
         }
-        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="vi", is_rtl=False)
+        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="es", is_rtl=False)
         rebuilder.feed(sample_html)
         rebuilt = "".join(rebuilder.output)
 
-        self.assertIn('<html lang="vi">', rebuilt)
-        self.assertIn("<title>Tiêu đề Add-on</title>", rebuilt)
-        self.assertIn("<h1>Tiêu đề chính</h1>", rebuilt)
-        self.assertIn("Chào mừng đến với", rebuilt)
-        self.assertIn("Mục cha", rebuilt)
-        self.assertIn("Mục con", rebuilt)
+        self.assertIn('<html lang="es">', rebuilt)
+        self.assertIn("<title>Título del complemento</title>", rebuilt)
+        self.assertIn("<h1>Encabezado principal</h1>", rebuilt)
+        self.assertIn("Bienvenido a", rebuilt)
+        self.assertIn("Elemento principal", rebuilt)
+        self.assertIn("Subelemento anidado", rebuilt)
 
     def test_doc_html_rebuilder_applies_rtl_direction(self) -> None:
         sample_html = '<!DOCTYPE html><html lang="en"><head><title>Title</title></head><body><p>Text</p></body></html>'
@@ -648,13 +648,13 @@ class DocumentationAndRtlTests(unittest.TestCase):
                 '<!DOCTYPE html><html lang="en"><head><title>Hello</title></head><body><p>Content</p></body></html>',
                 encoding="utf-8",
             )
-            po_file = root / "doc" / "vi" / "readme.po"
+            po_file = root / "doc" / "zh_CN" / "readme.po"
             po_file.parent.mkdir(parents=True)
             po_file.write_text(
-                'msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "Xin chào"\n\nmsgid "Content"\nmsgstr "Nội dung"\n',
+                'msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "你好"\n\nmsgid "Content"\nmsgstr "内容"\n',
                 encoding="utf-8",
             )
-            out_html = root / "doc" / "vi" / "readme.html"
+            out_html = root / "doc" / "zh_CN" / "readme.html"
             with (
                 mock.patch.object(build_i18n, "DOC_EN_PATH", doc_en),
                 mock.patch.object(build_i18n, "ADDON_DIR", root),
@@ -664,8 +664,8 @@ class DocumentationAndRtlTests(unittest.TestCase):
                 self.assertTrue(out_html.is_file())
                 self.assertTrue(po_file.exists())
                 content = out_html.read_text(encoding="utf-8")
-                self.assertIn("<title>Xin chào</title>", content)
-                self.assertIn("<p>Nội dung</p>", content)
+                self.assertIn("<title>你好</title>", content)
+                self.assertIn("<p>内容</p>", content)
                 self.assertIn('lang="zh-CN"', content)
 
     def test_update_doc_po_from_template_prepopulates_from_existing_html(self) -> None:
@@ -714,31 +714,31 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_matching_tags_pass(self) -> None:
         msgid = 'Press <kbd>Ctrl+S</kbd> to <a href="https://example.com">save</a>.'
-        msgstr = 'Nhấn <kbd>Ctrl+S</kbd> để <a href="https://example.com">lưu</a>.'
+        msgstr = 'Appuyez sur <kbd>Ctrl+S</kbd> pour <a href="https://example.com">enregistrer</a>.'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertEqual([], errors)
 
     def test_unbalanced_tag_detected(self) -> None:
         msgid = "<strong>Title</strong>"
-        msgstr = "<strong>Tiêu đề"
+        msgstr = "<strong>Заголовок"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unbalanced <strong>" in e for e in errors))
 
     def test_missing_tag_detected(self) -> None:
         msgid = "Press <kbd>NVDA+Ctrl+S</kbd>"
-        msgstr = "Nhấn NVDA+Ctrl+S"
+        msgstr = "Drücken Sie NVDA+Ctrl+S"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("missing HTML tag: ['kbd']" in e for e in errors))
 
     def test_tag_count_mismatch_detected(self) -> None:
         msgid = "Use <code>foo</code> and <code>bar</code>"
-        msgstr = "Dùng <code>foo</code> và bar"
+        msgstr = "Usa <code>foo</code> y bar"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("<code> tag count mismatch" in e for e in errors))
 
     def test_href_mismatch_detected(self) -> None:
         msgid = '<a href="https://example.com/a">link</a>'
-        msgstr = '<a href="https://example.com/b">liên kết</a>'
+        msgstr = '<a href="https://example.com/b">リンク</a>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("<a> href mismatch" in e for e in errors))
 
@@ -748,13 +748,13 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_disallowed_dangerous_tag_detected(self) -> None:
         msgid = "Run the application"
-        msgstr = "Chạy ứng dụng <script>alert(1)</script>"
+        msgstr = "Запустить приложение <script>alert(1)</script>"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("disallowed HTML tag: <script>" in e for e in errors))
 
     def test_disallowed_inline_event_handler_detected(self) -> None:
         msgid = "Click <b>here</b>"
-        msgstr = 'Nhấn <b onclick="evil()">đây</b>'
+        msgstr = 'Haz clic <b onclick="evil()">aquí</b>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("disallowed inline event handler in HTML tag" in e for e in errors))
 
@@ -766,37 +766,37 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_closing_tag_without_opening_tag_detected(self) -> None:
         msgid = "Plain text"
-        msgstr = "Văn bản</kbd>"
+        msgstr = "Einfacher Text</kbd>"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("closing </kbd> tag without matching opening tag" in e for e in errors))
 
     def test_unexpected_closing_for_void_element_detected(self) -> None:
         msgid = "Line 1<br>Line 2"
-        msgstr = "Dòng 1</br>Dòng 2"
+        msgstr = "Ligne 1</br>Ligne 2"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unexpected closing tag for void element </br>" in e for e in errors))
 
     def test_unexpected_extra_tag_detected(self) -> None:
         msgid = "Plain message without tags"
-        msgstr = "Thông điệp <b>đậm</b>"
+        msgstr = "普通消息<b>加粗</b>"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unexpected HTML tag: ['b']" in e for e in errors))
 
     def test_unsafe_href_scheme_detected(self) -> None:
         msgid = '<a href="javascript:alert(1)">Click</a>'
-        msgstr = '<a href="javascript:alert(1)">Nhấn</a>'
+        msgstr = '<a href="javascript:alert(1)">Натисніть</a>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unsafe <a> href scheme" in e for e in errors))
 
     def test_closing_tag_with_whitespace_passes(self) -> None:
         msgid = "<code>sample</code>"
-        msgstr = "<code>mẫu</code >"
+        msgstr = "<code>exemple</code >"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertEqual([], errors)
 
     def test_void_tags_with_slash_pass(self) -> None:
         msgid = "Line 1<br>Line 2"
-        msgstr = "Dòng 1<br/>Dòng 2"
+        msgstr = "Zeile 1<br/>Zeile 2"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertEqual([], errors)
 
@@ -807,31 +807,31 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_unsafe_href_with_html_entity_detected(self) -> None:
         msgid = '<a href="https://example.com">Click</a>'
-        msgstr = '<a href="jav&#x61;script:alert(1)">Nhấn</a>'
+        msgstr = '<a href="jav&#x61;script:alert(1)">Klicken</a>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unsafe <a> href scheme" in e for e in errors))
 
-        msgstr2 = '<a href="javascript&colon;alert(1)">Nhấn</a>'
+        msgstr2 = '<a href="javascript&colon;alert(1)">Klicken</a>'
         errors2 = build_i18n._check_html_tag_interpolations(msgid, msgstr2)
         self.assertTrue(any("unsafe <a> href scheme" in e for e in errors2))
 
     def test_href_with_spaces_and_unquoted(self) -> None:
         msgid = '<a href="https://example.com">Click</a>'
-        msgstr1 = '<a href = "https://example.com">Nhấn</a>'
+        msgstr1 = '<a href = "https://example.com">Pulsa</a>'
         self.assertEqual([], build_i18n._check_html_tag_interpolations(msgid, msgstr1))
 
-        msgstr2 = "<a href=https://example.com>Nhấn</a>"
+        msgstr2 = "<a href=https://example.com>Pulsa</a>"
         self.assertEqual([], build_i18n._check_html_tag_interpolations(msgid, msgstr2))
 
     def test_unbalanced_comments_detected(self) -> None:
         msgid = "Plain text"
-        msgstr = "Văn bản <!-- bình luận không đóng"
+        msgstr = "Текст <!-- незакрытый комментарий"
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("unbalanced HTML comment" in e for e in errors))
 
     def test_entity_encoded_event_handler_detected(self) -> None:
         msgid = "<b>Bold</b>"
-        msgstr = '<b on&#99;lick="alert(1)">Đậm</b>'
+        msgstr = '<b on&#99;lick="alert(1)">Gras</b>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("disallowed inline event handler" in e for e in errors))
 
@@ -899,13 +899,13 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_inline_style_attribute_detected(self) -> None:
         msgid = "<b>Bold</b>"
-        msgstr = '<b style="color:red">Đậm</b>'
+        msgstr = '<b style="color:red">Negrita</b>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("disallowed inline style attribute" in e for e in errors))
 
     def test_entity_encoded_style_attribute_detected(self) -> None:
         msgid = "<b>Bold</b>"
-        msgstr = '<b st&#121;le="display:none">Đậm</b>'
+        msgstr = '<b st&#121;le="display:none">Fett</b>'
         errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertTrue(any("disallowed inline style attribute" in e for e in errors))
 
@@ -956,28 +956,28 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
                 self.assertTrue((root / "doc" / "fr").is_dir())
 
     def test_check_catalog_detects_html_issues_in_ui(self) -> None:
-        cat = {"Hello <kbd>Ctrl+C</kbd>": "Xin chào <kbd>Ctrl+C"}  # unclosed kbd
-        errors = build_i18n._check_catalog(Path("vi"), cat, checks={build_i18n.CHECK_PLACEHOLDERS})
+        cat = {"Hello <kbd>Ctrl+C</kbd>": "Bonjour <kbd>Ctrl+C"}  # unclosed kbd
+        errors = build_i18n._check_catalog(Path("fr"), cat, checks={build_i18n.CHECK_PLACEHOLDERS})
         self.assertTrue(any("HTML tag issue" in e for e in errors))
 
     def test_check_doc_language_detects_placeholders_and_missing_source(self) -> None:
         with temporary_doc_tree(
             build_i18n,
             en_html="<p>Version %s</p>",
-            lang="vi",
-            po_text='msgid ""\nmsgstr ""\n\nmsgid "Version %s"\nmsgstr "Phiên bản"\n',
+            lang="de",
+            po_text='msgid ""\nmsgstr ""\n\nmsgid "Version %s"\nmsgstr "Version"\n',
         ) as env:
-            errors = build_i18n._check_doc_language("vi")
+            errors = build_i18n._check_doc_language("de")
             self.assertTrue(any("placeholder mismatch in readme.po" in e for e in errors))
 
             # Missing en source file
             with mock.patch.object(build_i18n, "DOC_EN_PATH", env.root / "nonexistent" / "readme.html"):
-                errors = build_i18n._check_doc_language("vi")
+                errors = build_i18n._check_doc_language("de")
                 self.assertTrue(any("English source document missing" in e for e in errors))
 
     def test_check_catalog_detects_injected_html_tags_in_plain_msgid(self) -> None:
-        cat = {"Plain English without tags": "Bản dịch có <script>alert(1)</script>"}
-        errors = build_i18n._check_catalog(Path("vi"), cat, checks={build_i18n.CHECK_PLACEHOLDERS})
+        cat = {"Plain English without tags": "Traducción con <script>alert(1)</script>"}
+        errors = build_i18n._check_catalog(Path("es"), cat, checks={build_i18n.CHECK_PLACEHOLDERS})
         self.assertTrue(any("HTML tag issue" in e for e in errors))
         self.assertTrue(any("disallowed HTML tag: <script>" in e for e in errors))
 
@@ -1003,14 +1003,14 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
         tag_errors = build_i18n._check_html_tag_interpolations(segment, segment)
         self.assertEqual(tag_errors, [])
 
-        catalog = {segment: "Dòng 1<br/>Dòng 2<br>Dòng 3<img src='test.png'/>Hết"}
-        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="vi", is_rtl=False)
+        catalog = {segment: "行 1<br/>行 2<br>行 3<img src='test.png'/>終了"}
+        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="ja", is_rtl=False)
         rebuilder.feed(html_input)
         output = "".join(rebuilder.output)
         self.assertNotIn("</br>", output)
         self.assertNotIn("</img>", output)
         self.assertIn("<br>", output)
-        self.assertIn("Hết", output)
+        self.assertIn("終了", output)
 
     def test_check_doc_language_separates_docs_and_placeholders(self) -> None:
         with temporary_doc_tree(
@@ -1030,9 +1030,9 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_check_catalog_formats_long_msgid_with_preview(self) -> None:
         long_msgid = "Start of message " + ("very long text " * 20) + "{code} end"
-        bad_msgstr = "Bắt đầu thông điệp " + ("rất dài " * 20) + "không có biến"
+        bad_msgstr = "Début du message " + ("texte très long " * 20) + "sans variable"
         errors = build_i18n._check_catalog(
-            Path("vi"),
+            Path("fr"),
             {long_msgid: bad_msgstr},
             checks={build_i18n.CHECK_PLACEHOLDERS},
         )
@@ -1137,14 +1137,14 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
         self.assertEqual(segs, ["First paragraph in quote", "Second paragraph in quote"])
 
         catalog = {
-            "First paragraph in quote": "Đoạn 1 trong trích dẫn",
-            "Second paragraph in quote": "Đoạn 2 trong trích dẫn",
+            "First paragraph in quote": "Первый абзац цитаты",
+            "Second paragraph in quote": "Второй абзац цитаты",
         }
-        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="vi", is_rtl=False)
+        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="ru", is_rtl=False)
         rebuilder.feed(html)
         rebuilt = "".join(rebuilder.output)
-        self.assertIn("<p>Đoạn 1 trong trích dẫn</p>", rebuilt)
-        self.assertIn("<p>Đoạn 2 trong trích dẫn</p>", rebuilt)
+        self.assertIn("<p>Первый абзац цитаты</p>", rebuilt)
+        self.assertIn("<p>Второй абзац цитаты</p>", rebuilt)
 
     def test_doc_segment_signature_and_extract_missing_files(self) -> None:
         sig = build_i18n._doc_segment_signature('<a href="url">link</a> with 123 numbers')
@@ -1967,19 +1967,19 @@ class BuildDocForLanguageMarkdownTests(unittest.TestCase):
 
     def test_priority_2_compile_from_md_when_no_po(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            doc_dir = Path(td) / "doc" / "vi"
+            doc_dir = Path(td) / "doc" / "ja"
             doc_dir.mkdir(parents=True)
             md_file = doc_dir / "readme.md"
-            md_file.write_text("# Tiêu đề\n\nNội dung đoạn văn.\n", encoding="utf-8")
+            md_file.write_text("# タイトル\n\n段落の内容です。\n", encoding="utf-8")
             html_file = doc_dir / "readme.html"
             with mock.patch.object(build_i18n, "DOC_DIR", Path(td) / "doc"):
-                ok, msg = build_i18n._build_doc_for_language("vi")
+                ok, msg = build_i18n._build_doc_for_language("ja")
                 self.assertTrue(ok)
                 self.assertTrue(html_file.is_file())
                 self.assertIn("readme.md", msg)
                 content = html_file.read_text(encoding="utf-8")
-                self.assertIn("<title>Tiêu đề</title>", content)
-                self.assertIn("Nội dung đoạn văn.", content)
+                self.assertIn("<title>タイトル</title>", content)
+                self.assertIn("段落の内容です。", content)
 
     def test_priority_3_keep_html_when_no_po_and_no_md(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2344,7 +2344,7 @@ class DefinitionListTests(unittest.TestCase):
 class PoSyntaxFallbackTests(unittest.TestCase):
     def test_check_po_syntax_fallback_detects_duplicate_msgid(self) -> None:
         with temporary_po_file(
-            'msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "Xin chào"\n\nmsgid "Hello"\nmsgstr "Chào bạn"\n',
+            'msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "Hola"\n\nmsgid "Hello"\nmsgstr "Buenas"\n',
             "duplicate.po",
         ) as po_file:
             errs = build_i18n._check_po_syntax_fallback(po_file)
@@ -2354,7 +2354,7 @@ class PoSyntaxFallbackTests(unittest.TestCase):
 
     def test_check_po_syntax_fallback_valid_po_no_errors(self) -> None:
         with temporary_po_file(
-            'msgid ""\nmsgstr ""\n\nmsgid "One"\nmsgstr "Một"\n\nmsgid "Two"\nmsgstr "Hai"\n',
+            'msgid ""\nmsgstr ""\n\nmsgid "One"\nmsgstr "Eins"\n\nmsgid "Two"\nmsgstr "Zwei"\n',
             "valid.po",
         ) as po_file:
             errs = build_i18n._check_po_syntax_fallback(po_file)
@@ -2591,22 +2591,22 @@ class DocListAndValidationTests(unittest.TestCase):
         self.assertEqual(["Term", "Text before", "Item 1", "Item 2", "Text after"], seg_texts)
 
         catalog = {
-            "Term": "Thuật ngữ",
-            "Text before": "Văn bản trước",
-            "Item 1": "Mục 1",
-            "Item 2": "Mục 2",
-            "Text after": "Văn bản sau",
+            "Term": "Begriff",
+            "Text before": "Text davor",
+            "Item 1": "Punkt 1",
+            "Item 2": "Punkt 2",
+            "Text after": "Text danach",
         }
-        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="vi", is_rtl=False)
+        rebuilder = build_i18n._DocHtmlRebuilder(catalog, target_lang="de", is_rtl=False)
         rebuilder.feed(html_input)
         rebuilder.close()
         rebuilt = "".join(rebuilder.output)
 
-        self.assertIn("<dt>Thuật ngữ</dt>", rebuilt)
-        self.assertIn("<dd>Văn bản trước", rebuilt)
-        self.assertIn("<li>Mục 1</li>", rebuilt)
-        self.assertIn("<li>Mục 2</li>", rebuilt)
-        self.assertIn("Văn bản sau</dd>", rebuilt)
+        self.assertIn("<dt>Begriff</dt>", rebuilt)
+        self.assertIn("<dd>Text davor", rebuilt)
+        self.assertIn("<li>Punkt 1</li>", rebuilt)
+        self.assertIn("<li>Punkt 2</li>", rebuilt)
+        self.assertIn("Text danach</dd>", rebuilt)
 
     def test_code_block_language_roundtrip(self) -> None:
         md_input = "```python\ndef greet():\n    return 'hello'\n```"
@@ -2670,7 +2670,7 @@ class DocListAndValidationTests(unittest.TestCase):
 
     def test_check_html_tag_interpolations_ignores_numbers_and_math_comparisons(self) -> None:
         msgid = "Latency <100ms or score <50% required"
-        msgstr = "Độ trễ <100ms hoặc điểm <50% là bắt buộc"
+        msgstr = "延迟 <100ms 或分数 <50% 为必需条件"
         alerts = build_i18n._check_html_tag_interpolations(msgid, msgstr)
         self.assertEqual([], alerts)
 

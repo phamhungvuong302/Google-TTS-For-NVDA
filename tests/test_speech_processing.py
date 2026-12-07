@@ -317,6 +317,157 @@ class PcmSilenceShortenerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.processing.create_pcm_silence_shortener("unknown", 24000)
 
+    def test_punctuation_guided_shortener_targets_only_punctuation_pauses_and_is_chunk_invariant(self) -> None:
+        # Layout at 1000 Hz (1 sample = 1 ms):
+        # [0..30): 30ms lead silence -> trim to 10ms
+        # [30..40): word 1
+        # [40..160): 120ms non-punctuation stop closure (e.g. consonant stop closure) -> KEEP full 120ms
+        # [160..170): word 2
+        # [170..350): 180ms comma pause overlapping punctuation window [175..345] -> TRIM to 10ms
+        # [350..360): word 3
+        # [360..390): 30ms short dash/paren pause (< 45ms minPauseTriggerMs) overlapping [362..388] -> TRIM to 10ms
+        # [390..400): word 4
+        # [400..520): 120ms trailing silence -> TRIM to 10ms
+        pcm = _pcm(
+            *([0] * 30),
+            *([1200] * 10),
+            *([0] * 120),
+            *([1300] * 10),
+            *([0] * 180),
+            *([1400] * 10),
+            *([0] * 30),
+            *([1500] * 10),
+            *([0] * 120),
+        )
+        marks = [
+            (0, False),
+            (175, True),
+            (345, False),
+            (362, True),
+            (388, False),
+        ]
+
+        def run_with_chunk_size(chunk_size: int) -> bytes:
+            s = self.processing.create_pcm_silence_shortener(
+                self.processing.PAUSE_MODE_SHORTEN_ALL,
+                1000,
+                keepSilenceMs=10,
+                minPauseTriggerMs=45,
+                punctuationGuided=True,
+            )
+            self.assertIsNotNone(s)
+            for sample_off, is_punct in marks:
+                s.note_timepoint(sample_off, isPausePunctuation=is_punct)
+            out = bytearray()
+            for off in range(0, len(pcm), chunk_size):
+                out.extend(s.feed(pcm[off : off + chunk_size]))
+            out.extend(s.finish())
+            return bytes(out)
+
+        expected = (
+            *([0] * 10),
+            *([1200] * 10),
+            *([0] * 120),
+            *([1300] * 10),
+            *([0] * 10),
+            *([1400] * 10),
+            *([0] * 10),
+            *([1500] * 10),
+            *([0] * 10),
+        )
+        whole = run_with_chunk_size(len(pcm))
+        self.assertEqual(expected, _samples(whole))
+        for size in (1, 3, 7, 17, 64):
+            with self.subTest(chunk_size=size):
+                self.assertEqual(whole, run_with_chunk_size(size))
+
+    def test_punctuation_guided_shortener_falls_back_when_no_timepoints_and_resets_across_boundary(self) -> None:
+        # Without timepoints, punctuationGuided falls back to minPauseTriggerMs heuristic.
+        pcm_no_tp = _pcm(*([1000] * 5), *([0] * 25), *([1100] * 5), *([0] * 80), *([1200] * 5), *([0] * 80))
+        s_fb = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        self.assertEqual(
+            (*([1000] * 5), *([0] * 25), *([1100] * 5), *([0] * 10), *([1200] * 5), *([0] * 10)),
+            _samples(s_fb.feed(pcm_no_tp) + s_fb.finish()),
+        )
+
+        # Open terminal punctuation mark at end of seg 0 must NOT leak into seg 1 after flush_boundary.
+        seg0 = _pcm(*([1000] * 10), *([0] * 80))
+        seg1 = _pcm(*([0] * 30), *([1100] * 10), *([0] * 100), *([1200] * 10), *([0] * 80))
+        s_multi = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        s_multi.note_timepoint(0, isPausePunctuation=False)
+        s_multi.note_timepoint(10, isPausePunctuation=True)  # unclosed terminal '.' on seg 0
+        out0 = s_multi.feed(seg0) + s_multi.flush_boundary(shortenPause=True, trimNextLeadingSilence=True)
+        s_multi.set_shorten_internal_pauses(False)  # seg 1 has no internal punctuation
+        out1 = s_multi.feed(seg1) + s_multi.finish()
+        self.assertEqual((*([1000] * 10), *([0] * 10)), _samples(out0))
+        self.assertEqual((*([1100] * 10), *([0] * 100), *([1200] * 10), *([0] * 10)), _samples(out1))
+
+    def test_end_only_shorten_leading_silence_caps_lead_while_preserving_internal_pauses(self) -> None:
+        pcm = _pcm(*([0] * 45), *([1000] * 5), *([0] * 120), *([1100] * 5), *([0] * 90))
+        s = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_END_ONLY,
+            1000,
+            keepSilenceMs=20,
+            shortenLeadingSilence=True,
+        )
+        self.assertEqual(
+            (*([0] * 20), *([1000] * 5), *([0] * 120), *([1100] * 5), *([0] * 20)),
+            _samples(s.feed(pcm) + s.finish()),
+        )
+
+    def test_pause_punctuation_context_and_internal_detection_helpers(self) -> None:
+        for with_internal in (
+            "Hello, world.",
+            "Downloads (5)",
+            "Uno - dos",
+            "Eins—zwei",
+            "你好，世界。",
+            "مرحبا، بالعالم.",
+            "Привет, мир.",
+            "नमस्ते, दुनिया।",
+            "Xin chào, thế giới.",
+        ):
+            with self.subTest(with_internal=with_internal):
+                self.assertTrue(self.processing.text_has_internal_pause_punctuation(with_internal))
+
+        for without_internal in (
+            "Hello world.",
+            "Hello...",
+            'She said "Hello."',
+            "Prix 3.14 ou 1,000 à 12:30",
+            "bien-être et co-op",
+            "Привет мир.",
+            "こんにちは。",
+            "Xin chào.",
+            "https://example.com/a-b",
+        ):
+            with self.subTest(without_internal=without_internal):
+                self.assertFalse(self.processing.text_has_internal_pause_punctuation(without_internal))
+
+        # Pure non-word pause tokens match; abbreviations/numbers/plain spaces/quotes do not.
+        t = 'Dr. Smith, 1,000 well-known — "hi." (1)'
+        self.assertEqual((False, 0), self.processing.mark_starts_pause_punctuation(t, 0))  # 'Dr.'
+        self.assertEqual((True, 11), self.processing.mark_starts_pause_punctuation(t, 9))  # ', '
+        self.assertEqual((False, 11), self.processing.mark_starts_pause_punctuation(t, 11))  # '1,000'
+        self.assertFalse(self.processing.mark_starts_pause_punctuation(t, t.index("-"))[0])  # '-' in 'well-known'
+        self.assertTrue(self.processing.mark_starts_pause_punctuation(t, t.index("—") - 1)[0])  # ' — "'
+        self.assertTrue(self.processing.mark_starts_pause_punctuation(t, t.index('."'))[0])  # '." ('
+        self.assertEqual((True, 3), self.processing.mark_starts_pause_punctuation("你好，世界", 2))
+        self.assertEqual((True, 7), self.processing.mark_starts_pause_punctuation("مرحبا، عالم", 5))
+        self.assertFalse(self.processing.mark_starts_pause_punctuation("Привет мир", 6)[0])  # plain ' '
+
 
 class PcmLeadBufferTests(unittest.TestCase):
     processing = processing
@@ -366,39 +517,80 @@ class TextSegmenterTests(unittest.TestCase):
         )
 
     def test_fast_first_punctuation_free_intact_ceiling(self) -> None:
-        """Verify sentences under the intact ceiling remain a single segment."""
-        text_93 = "Một nghiên cứu gần đây cho thấy rằng việc tối ưu hóa hiệu năng mang lại kết quả rất khả quan."
-        segments = list(self.segmenter.iter_text_segments_for_latency(text_93, True))
-        self.assertEqual([text_93], segments)
-
-        en_text = (
-            "This ordinary instructional sentence intentionally has no punctuation and stays whole for smooth prosody"
-        )
-        en_segments = list(self.segmenter.iter_text_segments_for_latency(en_text, True))
-        self.assertEqual([en_text], en_segments)
+        """Verify sentences under the intact ceiling remain a single segment across scripts."""
+        for text in (
+            "This ordinary instructional sentence intentionally has no punctuation and stays intact as a single unit",
+            "Une étude récente montre que les réglages audio sélectionnés donnent des résultats stables au quotidien.",
+            "Недавнее тестирование показало что новая настройка звука обеспечивает стабильную работу системы сейчас.",
+            "أظهرت التجارب الحديثة أن إعدادات الصوت المختارة تقدم نتائج مستقرة أثناء القراءة المتواصلة اليوم.",
+            "Một nghiên cứu gần đây cho thấy rằng việc tối ưu hóa hiệu năng mang lại kết quả rất khả quan.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([text], list(self.segmenter.iter_text_segments_for_latency(text, True)))
 
     def test_trailing_orphan_protection_across_scripts(self) -> None:
-        """Verify that segments never leave an orphan remainder below minimum threshold."""
-        long_text = (
-            "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới thì toàn bộ kết quả "
-            "đo đạc thực tế trên hệ thống đều được ghi nhận đầy đủ và lưu trữ vào cơ sở dữ liệu."
+        """Verify that segments never leave an orphan remainder below minimum threshold across scripts."""
+        spaced_samples = (
+            (
+                "When we ran the new audio profile configuration across every test device all measured timing "
+                "metrics on the system were recorded completely and archived in the central log database."
+            ),
+            (
+                "Когда мы протестировали новую конфигурацию звукового профиля на всех устройствах то все "
+                "полученные результаты измерений были полностью записаны и сохранены в общей базе данных."
+            ),
+            (
+                "عندما قمنا باختبار إعدادات الصوت الجديدة على جميع الأجهزة المسجلة في المختبر تم توثيق "
+                "كل القياسات الفعلية على النظام بالكامل وحفظها بشكل منظم في قاعدة البيانات الرئيسية."
+            ),
+            (
+                "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới thì toàn bộ kết quả "
+                "đo đạc thực tế trên hệ thống đều được ghi nhận đầy đủ và lưu trữ vào cơ sở dữ liệu."
+            ),
         )
-        segments = list(self.segmenter.iter_text_segments_for_latency(long_text, True))
-        self.assertGreaterEqual(len(segments), 2)
-        for segment in segments:
-            self.assertGreaterEqual(len(segment), self.processing.MIN_ORPHAN_SPACE_CHARS)
+        for long_text in spaced_samples:
+            with self.subTest(long_text=long_text[:30]):
+                segments = list(self.segmenter.iter_text_segments_for_latency(long_text, True))
+                self.assertGreaterEqual(len(segments), 2)
+                for segment in segments:
+                    self.assertGreaterEqual(len(segment), self.processing.MIN_ORPHAN_SPACE_CHARS)
+
+        cjk_long = (
+            "我们在不同设备上测试新的语音配置文件时系统完整记录了所有实际测量数据并自动保存到主数据库中以便后续核对"
+            "同时整个流程保持了连续播放且不会在结尾留下过短的零散片段确保每段文本都达到最小长度要求并继续处理后续朗读内容"
+            "此外全部日志条目都会按顺序归档并用于核验每段输出的字符边界与语音衔接效果"
+        )
+        cjk_segments = list(self.segmenter.iter_text_segments_for_latency(cjk_long, True))
+        self.assertGreaterEqual(len(cjk_segments), 2)
+        for segment in cjk_segments:
+            self.assertGreaterEqual(len(segment), self.processing.MIN_ORPHAN_NO_SPACE_CHARS)
 
     def test_fast_first_early_soft_break_preference(self) -> None:
-        """Verify that an early comma produces a natural first segment."""
-        text = (
-            "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới, kết quả đo đạc thực tế "
-            "trên hệ thống được ghi nhận đầy đủ và lưu trữ vào cơ sở dữ liệu."
-        )
-        segments = list(self.segmenter.iter_text_segments_for_latency(text, True))
-        self.assertEqual(2, len(segments))
-        self.assertTrue(segments[0].endswith(","))
-        self.assertLessEqual(len(segments[0]), self.processing.FAST_FIRST_PREFERRED_SOFT_CHARS + 5)
-        self.assertGreaterEqual(len(segments[1]), self.processing.MIN_ORPHAN_SPACE_CHARS)
+        """Verify that an early comma is preferred for the first segment boundary across languages."""
+        for text in (
+            (
+                "When we tested the updated audio configuration profile, the actual timing measurements "
+                "collected on the system were logged completely and stored in the main database."
+            ),
+            (
+                "Als wir das neue Audioprofil auf dem Gerät prüften, wurden alle gemessenen Werte "
+                "auf dem System vollständig erfasst und anschließend in der Hauptdatenbank gespeichert."
+            ),
+            (
+                "Когда мы проверили новую конфигурацию звука на системе, все фактические измерения "
+                "были полностью зафиксированы и затем сохранены в основной базе данных проекта."
+            ),
+            (
+                "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới, kết quả đo đạc thực tế "
+                "trên hệ thống được ghi nhận đầy đủ và lưu trữ vào cơ sở dữ liệu."
+            ),
+        ):
+            with self.subTest(text=text[:30]):
+                segments = list(self.segmenter.iter_text_segments_for_latency(text, True))
+                self.assertEqual(2, len(segments))
+                self.assertTrue(segments[0].endswith(","))
+                self.assertLessEqual(len(segments[0]), self.processing.FAST_FIRST_PREFERRED_SOFT_CHARS + 5)
+                self.assertGreaterEqual(len(segments[1]), self.processing.MIN_ORPHAN_SPACE_CHARS)
 
     def test_extend_cut_never_splits_multi_zwj_emoji_past_max_cut(self) -> None:
         family = "👨\u200d👩\u200d👧\u200d👦"
@@ -408,10 +600,15 @@ class TextSegmenterTests(unittest.TestCase):
         self.assertEqual(len("prefix") + len(family), extended)
 
     def test_fast_first_under_120_chars_stays_intact(self) -> None:
-        """Verify natural single sentences under the 120-char trigger are not prematurely split."""
-        text = "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới, kết quả đo đạc thực tế được ghi nhận đầy đủ."
-        segments = list(self.segmenter.iter_text_segments_for_latency(text, True))
-        self.assertEqual([text], segments)
+        """Verify single sentences under the 120-char trigger stay intact across languages."""
+        for text in (
+            "When we tested the updated audio configuration profile, all measured timing results were recorded.",
+            "Cuando probamos la nueva configuración de audio en el equipo, todos los resultados quedaron guardados.",
+            "Когда мы проверили новую настройку звука на системе, все измеренные результаты были сохранены.",
+            "Khi chúng tôi tiến hành thử nghiệm cấu hình âm thanh mới, kết quả đo đạc thực tế được ghi nhận đầy đủ.",
+        ):
+            with self.subTest(text=text[:30]):
+                self.assertEqual([text], list(self.segmenter.iter_text_segments_for_latency(text, True)))
 
     def test_sanitize_speech_text_normalizes_unicode_whitespace_and_pua(self) -> None:
         """Verify fast-path whitespace normalization preserves 1:1 character length."""
@@ -857,11 +1054,11 @@ class UrlAndDomainBoundaryTests(unittest.TestCase):
 
     def test_sentence_split_after_url_and_domain(self) -> None:
         cases = [
-            ("Truy cập https://example.org. Sau đó nhấn Enter.", 30),
-            ("Open www.example.org. Then continue.", 22),
-            ("Truy cập example.org. Sau đó tiếp tục.", 22),
-            ("Read news on example.net. Check later.", 26),
-            ("Check example.co.uk. Then reply.", 21),
+            ("Open https://example.org. Then press Enter.", 26),
+            ("Öffne www.example.org. Danach fortfahren.", 23),
+            ("Откройте example.org. Затем продолжите.", 22),
+            ("Visitez example.net. Revenez ensuite.", 21),
+            ("Truy cập example.co.uk. Sau đó trả lời.", 24),
         ]
         for text, expected_split in cases:
             with self.subTest(text=text):

@@ -832,7 +832,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         from unittest.mock import MagicMock, patch
 
         # 1. Ring-buffer truncation mid-UTF-8 multi-byte char + ANSI CSI/OSC/BOM/NUL/C1 sanitization.
-        utf8Prefix = "Tiếng Việt ".encode() * 6  # multi-byte UTF-8
+        utf8Prefix = "Café 日本語 Привет العربية ".encode() * 3  # multi-byte UTF-8 across scripts
         tail = b"\xef\xbb\xbf\x1b]0;win\x07\x1b[31mERROR\x1b[0m\x00\x7f  boom\r\n"
         capUtf8 = bridge._StartupStderrCapture(io.BytesIO(utf8Prefix + tail), maxBytes=len(tail) + 5)
         formatted = capUtf8.wait_and_format(timeout=2.0)
@@ -1021,6 +1021,16 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             self.assertIn(": 0", detail)
             self.assertIn("DevTools blocked by policy", detail)
 
+    @staticmethod
+    def _make_profile_binder(pm: Any, profileDir: Path) -> Any:
+        def _get_profile(runtime: str, usePersistentProfile: bool = True, cancelEvent: Any = None) -> Path:
+            pm._profileDir = profileDir
+            pm._profileRuntime = runtime
+            pm._profileIsPersistent = usePersistentProfile
+            return profileDir
+
+        return _get_profile
+
     def test_start_browser_choice_preserves_persistent_failure_when_temporary_fails(self) -> None:
         import tempfile
         from unittest.mock import MagicMock, patch
@@ -1038,14 +1048,8 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             mockProc.pid = 4321
             mockProc.stderr = None
 
-            def _get_profile(runtime: str, usePersistentProfile: bool = True, cancelEvent: Any = None) -> Path:
-                pm._profileDir = profileDir
-                pm._profileRuntime = runtime
-                pm._profileIsPersistent = usePersistentProfile
-                return profileDir
-
             with (
-                patch.object(pm, "_get_browser_profile_dir", side_effect=_get_profile),
+                patch.object(pm, "_get_browser_profile_dir", side_effect=self._make_profile_binder(pm, profileDir)),
                 patch.object(pm, "_page_url", return_value="http://127.0.0.1:8080/index.html"),
                 patch.object(pm, "_read_devtools_port", side_effect=[persistentErr, tempErr]),
                 patch.object(pm, "_stop_browser_process"),
@@ -1109,14 +1113,8 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
 
             terminated: list[Any] = []
 
-            def _get_profile(runtime: str, usePersistentProfile: bool = True, cancelEvent: Any = None) -> Path:
-                pm._profileDir = profileDir
-                pm._profileRuntime = runtime
-                pm._profileIsPersistent = usePersistentProfile
-                return profileDir
-
             with (
-                patch.object(pm, "_get_browser_profile_dir", side_effect=_get_profile),
+                patch.object(pm, "_get_browser_profile_dir", side_effect=self._make_profile_binder(pm, profileDir)),
                 patch.object(pm, "_page_url", return_value="http://127.0.0.1:8080/index.html"),
                 patch.object(bridge, "_hide_chrome_windows"),
                 patch.object(bridge, "_elevate_chrome_priority"),

@@ -2284,7 +2284,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         fakeCore._hasShutdownBeenTriggered = False  # type: ignore[attr-defined]
         try:
             with mock.patch.dict(sys.modules, {"gui": guiMod, "core": fakeCore}):
-                # 1. Modern NVDA (2025.3+ - main) on main thread with dead preferred parent -> falls back to live mainFrame.
+                # 1. NVDA 2025.3+ on main thread with dead preferred parent -> falls back to live mainFrame.
                 messageMod = ModuleType("gui.message")
                 messageMod.MessageDialog = _FakeMessageDialog  # type: ignore[attr-defined]
                 messageMod.DialogType = _FakeDialogType  # type: ignore[attr-defined]
@@ -2993,7 +2993,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 self.assertEqual(expectShortMode, textChunks[-1][1][4], msg=(mode, text))
                 self.assertEqual([], endPauses, msg=(mode, text))
 
-            for mode, expectedMid in ((mode0, mode0), (mode1, mode0), (mode2, mode2)):
+            # Unpunctuated text before BreakCommand trims artificial WASM EOU padding in modes 0/1
+            # so BreakCommand adds no extra EOU gap, while punctuated text before
+            # BreakCommand keeps its punctuation pause intact in modes 0/1.
+            for mode, expectedMid in ((mode0, mode1), (mode1, mode1), (mode2, mode2)):
                 brkChunks = list(
                     driver._iter_speech_chunks(
                         ["Hello", cmds.BreakCommand(100), "world."],
@@ -3007,7 +3010,23 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                     )
                 )
                 brkText = [c for c in brkChunks if c[0] == "text"]
-                self.assertEqual(expectedMid, brkText[0][1][4], msg=mode)
+                self.assertEqual(expectedMid, brkText[0][1][4], msg=("unpunct_break", mode))
+
+            for mode, expectedMid in ((mode0, mode0), (mode1, mode0), (mode2, mode2)):
+                punctBrkChunks = list(
+                    driver._iter_speech_chunks(
+                        ["Hello.", cmds.BreakCommand(100), "world."],
+                        "en1",
+                        50,
+                        False,
+                        50,
+                        100,
+                        mode,
+                        threading.Event(),
+                    )
+                )
+                punctBrkText = [c for c in punctBrkChunks if c[0] == "text"]
+                self.assertEqual(expectedMid, punctBrkText[0][1][4], msg=("punct_break", mode))
 
             # Zero-duration BreakCommand(0) is ignored and must not split text or block mode-1 utterance-end shortening.
             zeroBrkChunks = list(
@@ -3368,10 +3387,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             bridgeSpeak=_seanet_speak,
             player=self._make_fake_player(feed=lambda pcm: seaChunks.append(pcm)),
         )
-        seaDriver.catalog.package_for_voice = lambda _vid: SimpleNamespace(id="vi-vn-x-multi-seanet")
+        seaDriver.catalog.package_for_voice = lambda _vid: SimpleNamespace(id="en-us-x-multi-seanet")
         seaOpts = dict(opts, outputGain=1.70, rate=1.0)
         seaDriver._speak_text(
-            "Một câu, hai câu.",
+            "First clause, second clause.",
             seaOpts,
             threading.Event(),
             pauseShorteningMode=self.synthMod._PAUSE_MODE_SHORTEN_ALL,
@@ -3382,9 +3401,93 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         self.assertGreater(trimmedPauseBytes, 0)
         self.assertLessEqual(trimmedPauseBytes, 1000)
 
+        # 6. Punctuation-guided Mode 2 with WASM timepoints preserves long non-punctuation stop closures
+        # while shortening comma pauses, skips onMark on punctuation-free text, and stays cache-exact.
+        mode2 = self.synthMod._PAUSE_MODE_SHORTEN_ALL
+        mode1 = self.synthMod._PAUSE_MODE_SHORTEN_END_ONLY
+        longClosure = b"\x00\x00" * 2400  # 100ms non-punctuation stop closure
+        commaPause = b"\x00\x00" * 4800  # 200ms comma pause
+        lead45ms = b"\x00\x00" * 1080  # 45ms leading silence
+        trail150ms = b"\x00\x00" * 3600  # 150ms trailing silence
+        seenOnMark: list[bool] = []
+        pgChunks: list[bytes] = []
+
+        def _punct_guided_speak(
+            text: str,
+            options: dict[str, Any],
+            onAudio: Any,
+            cancelEvent: threading.Event,
+            *,
+            onMark: Any = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            seenOnMark.append(onMark is not None)
+            if "," in text and onMark is not None:
+                # "Alpha beta, gamma delta." -> ',' is at charIndex 10; commaPause spans samples 7320..12120.
+                onMark(0, 1080)
+                onMark(5, 3000)
+                onMark(6, 5400)
+                onMark(10, 7320)
+                onMark(12, 12120)
+            onAudio(lead45ms)
+            onAudio(audible0)
+            onAudio(longClosure)
+            onAudio(audible1)
+            if "," in text:
+                onAudio(commaPause)
+                onAudio(audible0)
+            onAudio(trail150ms)
+            return {"success": True, "done": True, "segmentEnds": 0}
+
+        pgDriver = self._make_real_driver(
+            bridgeSpeak=_punct_guided_speak,
+            player=self._make_fake_player(feed=lambda pcm: pgChunks.append(pcm)),
+        )
+        pgOpts = driver._speech_options(50, 50, 100, "en1", False)
+        # 6a. Punctuation-free text skips onMark, keeps full 100ms stop closure, trims lead/trail to 10ms (480B each).
+        pgDriver._speak_text("Alpha beta", pgOpts, threading.Event(), pauseShorteningMode=mode2)
+        self.assertEqual([False], seenOnMark)
+        unpunctPcm = b"".join(pgChunks)
+        self.assertEqual(480 + len(audible0) + len(longClosure) + len(audible1) + 480, len(unpunctPcm))
+
+        # 6b. Punctuated text enables onMark, keeps 100ms stop closure, trims 200ms comma pause to 10ms, matches cache.
+        pgChunks.clear()
+        pgDriver._speak_text("Alpha beta, gamma delta.", pgOpts, threading.Event(), pauseShorteningMode=mode2)
+        self.assertEqual([False, True], seenOnMark)
+        punctUncached = b"".join(pgChunks)
+        self.assertEqual(
+            480 + len(audible0) + len(longClosure) + len(audible1) + 480 + len(audible0) + 480,
+            len(punctUncached),
+        )
+        pgChunks.clear()
+        pgDriver._speak_text("Alpha beta, gamma delta.", pgOpts, threading.Event(), pauseShorteningMode=mode2)
+        self.assertEqual(punctUncached, b"".join(pgChunks))
+
+        # 6c. Mode 1 caps leading silence on unpunctuated utterances at keepSilenceMs (20ms = 960B) while
+        # preserving leading silence on subsequent segments after punctuated boundaries across cold and partial cache.
+        pgChunks.clear()
+        pgDriver._speak_text("Alpha beta", pgOpts, threading.Event(), pauseShorteningMode=mode1)
+        m1Pcm = b"".join(pgChunks)
+        self.assertEqual(960 + len(audible0) + len(longClosure) + len(audible1) + 960, len(m1Pcm))
+
+        # 6d. Pure SeaNet neural noise below SeaNet noiseFloor (162) must NOT be stored in cache.
+        noiseOnly = (120).to_bytes(2, "little", signed=True) * 1200  # 50ms at 120 (>48, <=162 SeaNet floor)
+        seaDriver._clear_short_audio_cache()
+        seaDriver._bridge.speak = lambda _t, _o, onAudio, _c, **_kw: (
+            onAudio(noiseOnly),
+            {"success": True, "done": True, "segmentEnds": 0},
+        )[-1]
+        seaDriver._speak_text(" ", seaOpts, threading.Event(), pauseShorteningMode=mode0)
+        self.assertEqual(0, len(seaDriver._shortAudioCache))
+
     def test_sayall_wrapper_and_live_catalog_refresh(self) -> None:
         plugin = self.pluginMod
-        driver = self._make_real_driver()
+        driver = self._make_real_driver(
+            speakersByLanguage={
+                "en-US": [self._make_speaker("en1", "English 1", "en-US", "pkg-en")],
+                "fr-FR": [self._make_speaker("fr1", "French 1", "fr-FR", "pkg-fr")],
+            }
+        )
         cmds = self.stubs["speech.commands"]
         sayAll = self.stubs["speech.sayAll"].SayAllHandler.speechWithoutPausesInstance
         sayAllSeen: list[tuple[str, list[Any]]] = []
@@ -3396,19 +3499,19 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             sayAllSeen.append(("withoutPauses", list(seq)))
             return True
 
-        uiaSplit = [cmds.LangChangeCommand("en_US"), "th", cmds.LangChangeCommand("vi_VN"), "ế"]
+        uiaSplit = [cmds.LangChangeCommand("en_US"), "caf", cmds.LangChangeCommand("fr_FR"), "é"]
         with self._auto_profile_env(
             synth=driver,
             pluginConf={
                 plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
-                plugin.CONFIG_AUTO_LANGUAGE_PROFILES: '{"vi-VN": {"enabled": true, "voice": "vi1"}}',
+                plugin.CONFIG_AUTO_LANGUAGE_PROFILES: '{"fr-FR": {"enabled": true, "voice": "fr1"}}',
             },
             sayAllSpeakFn=_record_sayall_speak,
             speakWithoutPausesFn=_record_sayall_without_pauses,
         ):
             sayAll.speak(uiaSplit)
             self.assertTrue(sayAll.speakWithoutPauses(uiaSplit))
-        self.assertEqual([("speak", uiaSplit), ("withoutPauses", ["thế"])], sayAllSeen)
+        self.assertEqual([("speak", uiaSplit), ("withoutPauses", ["café"])], sayAllSeen)
 
         globalVars = self.stubs["globalVars"]
         synthDriverHandler = self.stubs["synthDriverHandler"]

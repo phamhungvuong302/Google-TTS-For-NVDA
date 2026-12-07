@@ -64,7 +64,9 @@ class LanguageUtilsTests(unittest.TestCase):
         self.assertEqual(self.language_utils.resolve_nvda_locale(""), "en")
 
     def test_get_language_display_name_with_custom_dict(self) -> None:
-        custom_names = {"vi-VN": "Tiếng Việt", "en-US": "English (US)"}
+        custom_names = {"es-ES": "Español", "ja-JP": "日本語", "vi-VN": "Tiếng Việt", "en-US": "English (US)"}
+        self.assertEqual(self.language_utils.get_language_display_name("es-ES", custom_names), "Español")
+        self.assertEqual(self.language_utils.get_language_display_name("ja-JP", custom_names), "日本語")
         self.assertEqual(self.language_utils.get_language_display_name("vi-VN", custom_names), "Tiếng Việt")
         self.assertEqual(self.language_utils.get_language_display_name("en_us", custom_names), "English (US)")
         self.assertEqual(self.language_utils.get_language_display_name("fr-FR", custom_names), "fr-FR")
@@ -368,20 +370,27 @@ class LanguageProfilesTests(unittest.TestCase):
 
     def test_detect_language_with_language_hint_recovery(self) -> None:
         """Short phrases that CLD2 mispredicts outside candidates recover to candidate space."""
-        candidates = ["vi-VN", "en-US", "ja-JP"]
+        candidates = ["fr-FR", "en-US", "ja-JP", "vi-VN"]
         detected = self.language_detector.detect_language(
             "Alice Smith",
             candidates,
-            preferredLanguage="vi-VN",
+            preferredLanguage="fr-FR",
         )
         self.assertEqual("en-US", detected)
 
         detected_vi = self.language_detector.detect_language(
             "Cảm ơn",
             candidates,
-            preferredLanguage="vi-VN",
+            preferredLanguage="fr-FR",
         )
         self.assertEqual("vi-VN", detected_vi)
+
+        detected_ja = self.language_detector.detect_language(
+            "ありがとう",
+            candidates,
+            preferredLanguage="fr-FR",
+        )
+        self.assertEqual("ja-JP", detected_ja)
 
         bold_english = (
             "\U0001d407\U0001d41e\U0001d425\U0001d425\U0001d428 \U0001d430\U0001d428\U0001d42b\U0001d425\U0001d41d"
@@ -389,7 +398,7 @@ class LanguageProfilesTests(unittest.TestCase):
         detected_math = self.language_detector.detect_language(
             bold_english,
             candidates,
-            preferredLanguage="vi-VN",
+            preferredLanguage="fr-FR",
         )
         self.assertEqual("en-US", detected_math)
 
@@ -422,23 +431,23 @@ class LanguageProfilesTests(unittest.TestCase):
 
     def test_segment_mixed_text_preserves_full_content(self) -> None:
         """segment_mixed_text preserves exact normalized string invariant."""
-        candidates = ["vi-VN", "en-US", "zh-CN", "ja-JP", "ru-RU"]
+        candidates = ["en-US", "fr-FR", "es-ES", "de-DE", "vi-VN", "zh-CN", "ja-JP", "ru-RU", "ar-SA"]
         test_strings = [
-            "Xin chào Alice Smith, hôm nay là 25/12/2026. Chúc mừng năm mới!",
-            "Chào bạn, hãy xem video trực tuyến ở London và ghé thăm Tokyo 東京 nhé.",
-            "Tập hợp số tự nhiên là ℕ và số thực là ℝ.",
-            "123 + 456 = 579. Kết quả rất tốt!",
+            "Bonjour Alice Smith, aujourd'hui c'est le 25/12/2026. Bonne année !",
+            "Hola amigo, mira el video en London y visita Tokyo 東京.",
+            "The set of natural numbers is ℕ and real numbers is ℝ.",
+            "123 + 456 = 579. Das Ergebnis stimmt!",
             "Здравствуйте! Hello world! Chào buổi sáng!",
-            "This is a pure English sentence without any other languages.",
-            "Đây là một câu thuần tiếng Việt không có từ ngoại lai nào.",
-            "🚀 Bắn tên lửa lên vũ trụ vào lúc 08:30 sáng.",
+            "مرحبا بالعالم، الاختبار جاهز اليوم.",
+            "今天测试中文与 English 混合分段效果。",
+            "🚀 Запуск ракеты запланирован на 08:30 утра.",
         ]
         for text in test_strings:
             with self.subTest(text=text):
                 segments = self.language_profiles.segment_mixed_text(
                     text,
                     candidates,
-                    preferredLanguage="vi-VN",
+                    preferredLanguage="en-US",
                 )
                 reconstructed = "".join(segText for segText, _ in segments)
                 expected = self.language_profiles.normalize_mathematical_alphanumeric(text)
@@ -458,68 +467,99 @@ class LanguageProfilesTests(unittest.TestCase):
     def test_segment_mixed_text_respects_user_candidate_languages_order_without_bias(self) -> None:
         """Sub-sentence segmentation routes multi-language scripts by user priority without hardcoded bias."""
         # 1. Cyrillic: Ukrainian prioritized when user places uk-UA before ru-RU
-        cyrillic_text = "Привіт thế giới!"
         uk_first = self.language_profiles.segment_mixed_text(
-            cyrillic_text,
-            ["vi-VN", "uk-UA", "ru-RU"],
-            preferredLanguage="vi-VN",
+            "Привіт world!",
+            ["en-US", "uk-UA", "ru-RU"],
+            preferredLanguage="en-US",
         )
         self.assertTrue(any(lang == "uk-UA" for _, lang in uk_first))
         self.assertFalse(any(lang == "ru-RU" for _, lang in uk_first))
 
         # 2. Cyrillic: Russian prioritized when user places ru-RU before uk-UA
         ru_first = self.language_profiles.segment_mixed_text(
-            cyrillic_text,
-            ["vi-VN", "ru-RU", "uk-UA"],
-            preferredLanguage="vi-VN",
+            "Привіт monde!",
+            ["fr-FR", "ru-RU", "uk-UA"],
+            preferredLanguage="fr-FR",
         )
         self.assertTrue(any(lang == "ru-RU" for _, lang in ru_first))
         self.assertFalse(any(lang == "uk-UA" for _, lang in ru_first))
 
         # 3. Cyrillic: preferredLanguage is chosen when preferredLanguage itself matches the script
         uk_preferred = self.language_profiles.segment_mixed_text(
-            cyrillic_text,
+            "Привіт світ!",
             ["uk-UA", "ru-RU"],
             preferredLanguage="uk-UA",
         )
         self.assertTrue(all(lang == "uk-UA" for _, lang in uk_preferred))
 
         # 4. Devanagari: Marathi prioritized when user places mr-IN before hi-IN
-        devanagari_text = "नमस्ते thế giới!"
         mr_first = self.language_profiles.segment_mixed_text(
-            devanagari_text,
-            ["vi-VN", "mr-IN", "hi-IN"],
-            preferredLanguage="vi-VN",
+            "नमस्ते mundo!",
+            ["es-ES", "mr-IN", "hi-IN"],
+            preferredLanguage="es-ES",
         )
         self.assertTrue(any(lang == "mr-IN" for _, lang in mr_first))
         self.assertFalse(any(lang == "hi-IN" for _, lang in mr_first))
 
     def test_segment_mixed_text_numbers_currencies_units_and_time_clustering(self) -> None:
         """Numbers clustered with currency, measurement units, time, and ranges follow the active clause language."""
-        candidates = ["vi-VN", "en-US"]
         test_cases = [
-            ("Hello world 12345 🎉 have a nice day", ["12345", "🎉"], "en-US"),
-            ("Pricing is 500 USD for 16 GB RAM at 14:30.", ["500 USD", "16 GB", "14:30"], "en-US"),
-            ("Tôi có 50kg gạo giá 100.000 ₫ lúc 8h30.", ["50kg", "100.000 ₫", "8h30"], "vi-VN"),
-            ("Chạy xe 100km/h từ 10 - 20 km mất 15 phút, nhiệt độ 37 °C.", ["100km/h", "10 - 20 km", "37 °C"], "vi-VN"),
             (
-                "Máy tính có 16 GB RAM, ổ cứng 1 TB, màn hình 24px, xung nhịp 3.5 GHz.",
+                "Hello world 12345 🎉 have a nice day",
+                ["12345", "🎉"],
+                ["fr-FR", "en-US"],
+                "fr-FR",
+                "en-US",
+            ),
+            (
+                "Pricing is 500 USD for 16 GB RAM at 14:30.",
+                ["500 USD", "16 GB", "14:30"],
+                ["de-DE", "en-US"],
+                "de-DE",
+                "en-US",
+            ),
+            (
+                "J'ai acheté 50kg de riz à 100.000 € vers 8h30.",
+                ["50kg", "100.000 €", "8h30"],
+                ["fr-FR", "en-US"],
+                "fr-FR",
+                "fr-FR",
+            ),
+            (
+                "Der Zug fährt 100km/h über 10 - 20 km bei 37 °C Außentemperatur.",
+                ["100km/h", "10 - 20 km", "37 °C"],
+                ["de-DE", "en-US"],
+                "de-DE",
+                "de-DE",
+            ),
+            (
+                "El equipo tiene 16 GB de memoria, almacenamiento rápido de 1 TB, resolución de 24px y velocidad de 3.5 GHz.",
                 ["16 GB", "1 TB", "24px", "3.5 GHz"],
-                "vi-VN",
+                ["es-ES", "en-US"],
+                "es-ES",
+                "es-ES",
             ),
             (
-                "Giảm giá 10-20% cho đơn hàng trên 500 USD hoặc 2.000.000 ₫.",
-                ["10-20%", "500 USD", "2.000.000 ₫"],
+                "Скидка 10-20% на заказ свыше 500 USD или 2.000.000 ₽.",
+                ["10-20%", "500 USD", "2.000.000 ₽"],
+                ["ru-RU", "en-US"],
+                "ru-RU",
+                "ru-RU",
+            ),
+            (
+                "Màn hình 1920x1080 tiêu thụ 500 kWh điện lúc 14:30:15 giá 100.000 ₫.",
+                ["1920x1080", "500 kWh", "14:30:15", "100.000 ₫"],
+                ["vi-VN", "en-US"],
+                "vi-VN",
                 "vi-VN",
             ),
-            ("Màn hình 1920x1080 tiêu thụ 500 kWh điện lúc 14:30:15.", ["1920x1080", "500 kWh", "14:30:15"], "vi-VN"),
         ]
-        for sentence, expected_clusters, expected_lang in test_cases:
+        for sentence, expected_clusters, candidates, preferred, expected_lang in test_cases:
             with self.subTest(sentence=sentence):
                 segments = self.language_profiles.segment_mixed_text(
                     sentence,
                     candidates,
-                    preferredLanguage="vi-VN",
+                    preferredLanguage=preferred,
                 )
                 reconstructed = "".join(segText for segText, _ in segments)
                 self.assertEqual(sentence, reconstructed)
@@ -534,23 +574,22 @@ class LanguageProfilesTests(unittest.TestCase):
 
     def test_intact_emoji_sequences_and_keycaps_preservation(self) -> None:
         """Emoji keycaps, ZWJ sequences, skin tone modifiers, and flag pairs are preserved intact."""
-        candidates = ["vi-VN", "en-US"]
         emoji_samples = [
-            "Biểu tượng 1️⃣ và 2️⃣ rất đẹp.",
-            "Gia đình 👨‍👩‍👧‍👦 đi chơi cùng bạn nữ 👩‍💻.",
-            "Cờ Việt Nam 🇻🇳 và Mỹ 🇺🇸 bay phấp phới.",
-            "Xin chào 👍🏽 chúc mừng sinh nhật 🎉 🥳 🚀.",
+            ("Icons 1️⃣ and 2️⃣ look clear.", ["en-US", "fr-FR"], "en-US"),
+            ("La familia 👨‍👩‍👧‍👦 camina junto a la programadora 👩‍💻.", ["es-ES", "en-US"], "es-ES"),
+            ("Флаги Японии 🇯🇵 и США 🇺🇸 развеваются на ветру.", ["ru-RU", "en-US"], "ru-RU"),
+            ("Xin chào 👍🏽 chúc mừng sinh nhật 🎉 🥳 🚀.", ["vi-VN", "en-US"], "vi-VN"),
         ]
-        for sentence in emoji_samples:
+        for sentence, candidates, preferred in emoji_samples:
             with self.subTest(sentence=sentence):
                 segments = self.language_profiles.segment_mixed_text(
                     sentence,
                     candidates,
-                    preferredLanguage="vi-VN",
+                    preferredLanguage=preferred,
                 )
                 reconstructed = "".join(segText for segText, _ in segments)
                 self.assertEqual(sentence, reconstructed)
-                for keycap in ["1️⃣", "2️⃣", "👨‍👩‍👧‍👦", "👩‍💻", "🇻🇳", "🇺🇸", "👍🏽"]:
+                for keycap in ["1️⃣", "2️⃣", "👨‍👩‍👧‍👦", "👩‍💻", "🇯🇵", "🇺🇸", "👍🏽"]:
                     if keycap in sentence:
                         matching_segs = [text for text, _ in segments if keycap in text]
                         self.assertTrue(bool(matching_segs), f"Emoji {keycap} was broken during segmentation")
@@ -690,8 +729,8 @@ class LanguageProfilesTests(unittest.TestCase):
 
     def test_punctuation_kept_in_flow_with_sentence(self) -> None:
         """Punctuation (dashes, quotes, ellipses, commas) stays in flow with sentence without being split."""
-        candidates = ["vi-VN", "en-US"]
-        preferred = "vi-VN"
+        candidates = ["fr-FR", "en-US"]
+        preferred = "fr-FR"
 
         # English sentence with dashes, quotes, and ellipsis must remain a single English segment
         english_sentence = "She said: “Wait — don't go yet…”"
@@ -717,22 +756,41 @@ class LanguageProfilesTests(unittest.TestCase):
                 self.assertEqual(text, segs[0][0])
                 self.assertEqual("en-US", segs[0][1])
 
-        # Mixed sentence keeps punctuation attached to its respective clause
-        mixed_text = "Chào bạn, welcome to our store!"
-        mixed_segs = self.language_profiles.segment_mixed_text(
-            mixed_text,
-            candidates,
-            preferredLanguage=preferred,
-        )
-        self.assertEqual([("Chào bạn, ", "vi-VN"), ("welcome to our store!", "en-US")], mixed_segs)
+        # Mixed sentences keep punctuation attached to their respective clauses across language pairs
+        for mixed_text, pair_candidates, pair_preferred, expected_segs in (
+            (
+                "Bonjour mon ami, welcome to our store!",
+                ["fr-FR", "en-US"],
+                "fr-FR",
+                [("Bonjour mon ami, ", "fr-FR"), ("welcome to our store!", "en-US")],
+            ),
+            (
+                "Привет друг, welcome to our store!",
+                ["ru-RU", "en-US"],
+                "ru-RU",
+                [("Привет друг, ", "ru-RU"), ("welcome to our store!", "en-US")],
+            ),
+            (
+                "Chào bạn, welcome to our store!",
+                ["vi-VN", "en-US"],
+                "vi-VN",
+                [("Chào bạn, ", "vi-VN"), ("welcome to our store!", "en-US")],
+            ),
+        ):
+            with self.subTest(mixed_text=mixed_text):
+                mixed_segs = self.language_profiles.segment_mixed_text(
+                    mixed_text,
+                    pair_candidates,
+                    preferredLanguage=pair_preferred,
+                )
+                self.assertEqual(expected_segs, mixed_segs)
 
     def test_symbols_and_bullets_in_sentence_context_vs_single_character(self) -> None:
         """Bullets (•, ◦) and symbols (+, =) in sentences attach to the sentence language while single chars use preferredLanguage."""
-        candidates = ["vi-VN", "en-US"]
-        preferred = "vi-VN"
-
         sample_groups = (
             (
+                ["fr-FR", "en-US"],
+                "fr-FR",
                 "en-US",
                 (
                     "• For all systems, updates are automatic.",
@@ -741,6 +799,28 @@ class LanguageProfilesTests(unittest.TestCase):
                 ),
             ),
             (
+                ["fr-FR", "en-US"],
+                "en-US",
+                "fr-FR",
+                (
+                    "• Pour tous les systèmes, les mises à jour sont prêtes.",
+                    "◦ À noter que cette version prend tout en charge.",
+                    "Bonjour + monde = paix !",
+                ),
+            ),
+            (
+                ["ru-RU", "en-US"],
+                "en-US",
+                "ru-RU",
+                (
+                    "• Для всех систем обновления уже готовы.",
+                    "◦ Текущая версия поддерживает все режимы.",
+                    "Привет + мир = согласие!",
+                ),
+            ),
+            (
+                ["vi-VN", "en-US"],
+                "en-US",
                 "vi-VN",
                 (
                     "• Đối với hệ thống hiện tại, bản cập nhật đã sẵn sàng.",
@@ -748,9 +828,9 @@ class LanguageProfilesTests(unittest.TestCase):
                     "Xin chào + thế giới = hòa bình!",
                 ),
             ),
-            (preferred, ("•", "◦", "+", "=", "a", "z", "🎉🚀🔥")),
+            (["es-ES", "en-US"], "es-ES", "es-ES", ("•", "◦", "+", "=", "a", "z", "🎉🚀🔥")),
         )
-        for expected_lang, texts in sample_groups:
+        for candidates, preferred, expected_lang, texts in sample_groups:
             for text in texts:
                 with self.subTest(expected_lang=expected_lang, text=text):
                     segs = self.language_profiles.segment_mixed_text(
@@ -1009,65 +1089,62 @@ class LanguageProfilesTests(unittest.TestCase):
 
     def test_pipe_and_spaced_dash_clause_breaks_and_email_domain_tokens(self) -> None:
         """Pipe separators, spaced dashes, and email/domain/filename tokens segment at clause boundaries."""
-        candidates = ["vi-VN", "en-US"]
-        preferred = "vi-VN"
-
-        # Spaced hyphen-minus in window/document titles splits English and Vietnamese clauses
+        # Spaced hyphen-minus in window/document titles splits clauses across language pairs
         self.assertEqual(
-            [("NVDA 2026.2 User Guide - ", "en-US"), ("Trình duyệt", "vi-VN")],
+            [("NVDA 2026.2 User Guide - ", "en-US"), ("Benutzerhandbuch", "de-DE")],
             self.language_profiles.segment_mixed_text(
-                "NVDA 2026.2 User Guide - Trình duyệt",
-                candidates,
-                preferredLanguage=preferred,
+                "NVDA 2026.2 User Guide - Benutzerhandbuch",
+                ["de-DE", "en-US"],
+                preferredLanguage="de-DE",
             ),
         )
         self.assertEqual(
-            [("Trình duyệt - ", "vi-VN"), ("2026.2 User Guide", "en-US")],
+            [("Руководство - ", "ru-RU"), ("2026.2 User Guide", "en-US")],
             self.language_profiles.segment_mixed_text(
-                "Trình duyệt - 2026.2 User Guide",
-                candidates,
-                preferredLanguage=preferred,
+                "Руководство - 2026.2 User Guide",
+                ["ru-RU", "en-US"],
+                preferredLanguage="ru-RU",
             ),
         )
 
         # Unspaced hyphenated compounds stay unified in their clause
         self.assertEqual(
-            [("Từ điển Việt-Mỹ mới", "vi-VN")],
+            [("Dictionnaire franco-anglais prêt", "fr-FR")],
             self.language_profiles.segment_mixed_text(
-                "Từ điển Việt-Mỹ mới",
-                candidates,
-                preferredLanguage=preferred,
+                "Dictionnaire franco-anglais prêt",
+                ["fr-FR", "en-US"],
+                preferredLanguage="fr-FR",
             ),
         )
 
         # Pipe separators break clauses and email addresses remain intact without splitting mid-address
         self.assertEqual(
             [
-                ("Buổi5.9.10.2026.8h00.Lịch sử Việt Nam | ", "vi-VN"),
-                ("ORG | user123@mail.example.edu.vn | Online Meeting", "en-US"),
+                ("Séance5.9.10.2026.8h00.Histoire générale | ", "fr-FR"),
+                ("ORG | user123@mail.example.org | Online Meeting", "en-US"),
             ],
             self.language_profiles.segment_mixed_text(
-                "Buổi5.9.10.2026.8h00.Lịch sử Việt Nam | ORG | user123@mail.example.edu.vn | Online Meeting",
-                candidates,
-                preferredLanguage=preferred,
+                "Séance5.9.10.2026.8h00.Histoire générale | ORG | user123@mail.example.org | Online Meeting",
+                ["fr-FR", "en-US"],
+                preferredLanguage="fr-FR",
             ),
         )
 
-        # Email address and dotted filename embedded in a Vietnamese clause do not split the clause at internal dots
+        # Email address and dotted filename embedded in a non-English clause do not split at internal dots
         self.assertEqual(
-            [("Liên hệ user123@mail.example.edu.vn để biết thêm chi tiết.", "vi-VN")],
+            [("Напишите на user123@mail.example.org для получения подробностей.", "ru-RU")],
             self.language_profiles.segment_mixed_text(
-                "Liên hệ user123@mail.example.edu.vn để biết thêm chi tiết.",
-                candidates,
-                preferredLanguage=preferred,
+                "Напишите на user123@mail.example.org для получения подробностей.",
+                ["ru-RU", "en-US"],
+                preferredLanguage="ru-RU",
             ),
         )
         self.assertEqual(
             [("Mở tệp voices.json để đối chiếu danh sách.", "vi-VN")],
             self.language_profiles.segment_mixed_text(
                 "Mở tệp voices.json để đối chiếu danh sách.",
-                candidates,
-                preferredLanguage=preferred,
+                ["vi-VN", "en-US"],
+                preferredLanguage="vi-VN",
             ),
         )
 

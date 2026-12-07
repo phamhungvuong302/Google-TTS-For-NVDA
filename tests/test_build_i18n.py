@@ -440,29 +440,29 @@ class I18nBuildAndCheckTests(unittest.TestCase):
         with temporary_doc_tree(
             build_i18n,
             en_html='<!DOCTYPE html><html lang="en"><body><p>Press <kbd>Ctrl+S</kbd></p></body></html>',
-            lang="vi",
+            lang="es",
             po_text=(
                 'msgid ""\nmsgstr ""\n\n'
                 'msgid "Press <kbd>Ctrl+S</kbd>"\n'
-                'msgstr "Nhấn <kbd>Ctrl+S"\n'  # missing closing </kbd>
+                'msgstr "Pulsa <kbd>Ctrl+S"\n'  # missing closing </kbd>
             ),
         ):
-            errors = build_i18n._check_doc_language("vi")
+            errors = build_i18n._check_doc_language("es")
             self.assertTrue(any("HTML tag issue" in e for e in errors))
 
     def test_check_doc_language_flags_missing_obsolete_fuzzy(self) -> None:
         with temporary_doc_tree(
             build_i18n,
             en_html='<!DOCTYPE html><html lang="en"><body><h1>Header</h1><p>Active</p></body></html>',
-            lang="vi",
+            lang="de",
             po_text=(
                 'msgid ""\nmsgstr ""\n\n'
-                '#, fuzzy\nmsgid "Header"\nmsgstr "Tiêu đề cũ"\n\n'
-                'msgid "Obsolete"\nmsgstr "Thừa"\n\n'
+                '#, fuzzy\nmsgid "Header"\nmsgstr "Alte Überschrift"\n\n'
+                'msgid "Obsolete"\nmsgstr "Veraltet"\n\n'
                 'msgid "Active"\nmsgstr ""\n'
             ),
         ):
-            errors = build_i18n._check_doc_language("vi")
+            errors = build_i18n._check_doc_language("de")
             self.assertTrue(any("fuzzy documentation string" in e for e in errors))
             self.assertTrue(any("obsolete documentation string" in e for e in errors))
             self.assertTrue(any("untranslated documentation string" in e for e in errors))
@@ -575,24 +575,24 @@ msgstr "Guessed translation"
     def test_update_po_without_msgmerge_uses_internal_merger(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            lang_dir = root / "locale" / "vi"
+            lang_dir = root / "locale" / "fr"
             messages_dir = lang_dir / "LC_MESSAGES"
             messages_dir.mkdir(parents=True)
             po_path = messages_dir / "nvda.po"
             pot_path = root / "locale" / "nvda.pot"
             original = """msgid ""
 msgstr ""
-"Language: vi\\n"
+"Language: fr\\n"
 
 #, fuzzy
 msgid "Old fuzzy"
-msgstr "Mờ cũ"
+msgstr "Ancien flou"
 
 msgid "Retain"
-msgstr "Giữ lại"
+msgstr "Conserver"
 
 msgid "Obsolete string"
-msgstr "Thừa"
+msgstr "Obsolète"
 """
             po_path.write_text(original, encoding="utf-8")
             pot_path.write_text(
@@ -609,8 +609,8 @@ msgstr "Thừa"
             self.assertEqual(1, added)
             self.assertEqual(1, removed)
             catalog = build_i18n._parse_po(po_path, include_untranslated=True)
-            self.assertEqual("Giữ lại", catalog.get("Retain"))
-            self.assertEqual("Mờ cũ", catalog.get("Old fuzzy"))
+            self.assertEqual("Conserver", catalog.get("Retain"))
+            self.assertEqual("Ancien flou", catalog.get("Old fuzzy"))
             self.assertEqual("", catalog.get("New string"))
             self.assertNotIn("Obsolete string", catalog)
             fuzzy_ids = build_i18n._po_fuzzy_msgids(po_path)
@@ -662,13 +662,13 @@ msgstr "Thừa"
             html_text="<p>bonjour</p>",
             patch_en_path=False,
         ) as env:
-            (env.doc_root / "vi").mkdir(parents=True)
-            (env.doc_root / "vi" / "readme.md").write_text("# Tiêu đề\n\nXin chào", encoding="utf-8")
+            (env.doc_root / "ja").mkdir(parents=True)
+            (env.doc_root / "ja" / "readme.md").write_text("# タイトル\n\nこんにちは", encoding="utf-8")
             with patched_i18n_cli(build_i18n, ["--md-to-html", "--all-languages"]):
                 result = build_i18n.main()
                 self.assertEqual(0, result)
-                # vi readme.html should be created from readme.md
-                self.assertTrue((env.doc_root / "vi" / "readme.html").is_file())
+                # ja readme.html should be created from readme.md
+                self.assertTrue((env.doc_root / "ja" / "readme.html").is_file())
 
     def test_html_to_md_all_languages_skips_missing_html(self) -> None:
         with (

@@ -134,7 +134,9 @@ class LanguageWordRegexTests(unittest.TestCase):
         self.assertIsNotNone(_LANGUAGE_WORD_RE.match("self-aware"))
 
     def test_matches_non_ascii_word(self) -> None:
-        self.assertIsNotNone(_LANGUAGE_WORD_RE.match("Tiếng"))
+        for word in ("café", "Straße", "Привет", "Ελλάδα", "مرحبا", "日本語", "नमस्ते", "Tiếng"):
+            with self.subTest(word=word):
+                self.assertIsNotNone(_LANGUAGE_WORD_RE.match(word))
 
     def test_no_match_for_digits_only(self) -> None:
         self.assertIsNone(_LANGUAGE_WORD_RE.match("123"))

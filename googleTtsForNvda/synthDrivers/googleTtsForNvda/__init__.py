@@ -55,6 +55,7 @@ from .bridge import (
     ChromeTtsBridge,
     edge_webview2_blocks_effective_runtime,
     ensure_config_spec,
+    no_browser_runtime_message,
 )
 from .catalog import ENGINE_VERSION, EngineLibraryError, VoiceCatalog, engine_library_error_message
 from .language_profiles import (
@@ -83,10 +84,12 @@ from .speech_processing import (
     interpolate_byte_offset,
     is_complete_speech_result,
     keep_silence_ms_for_rate,
+    mark_starts_pause_punctuation,
     min_pause_trigger_ms_for_rate,
     pause_silence_noise_floor,
     segment_audio_cache_key,
     short_audio_cache_key,
+    text_has_internal_pause_punctuation,
 )
 from .speech_processing import (
     PAUSE_MODE_DO_NOT_SHORTEN as _PAUSE_MODE_DO_NOT_SHORTEN,
@@ -398,14 +401,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             )
         self.catalog = VoiceCatalog(installedPackages)
         if not self.catalog.speakers:
-            self._schedule_ui_callback(
-                self._prompt_for_voice_install,
-                _(
-                    "No installed Google TTS For NVDA voices can be used.\n\n"
-                    "Press OK to open Google TTS Voice Manager and install another voice package.\n"
-                    "Press Cancel to keep using your current synthesizer for now."
-                ),
-            )
+            self._schedule_ui_callback(self._prompt_for_voice_install, None, True)
             raise RuntimeError(
                 _(
                     "The installed Google TTS For NVDA voice packages do not include any voices this engine can use. "
@@ -422,12 +418,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             )
         if ChromeTtsBridge.find_browser() is None:
             self._schedule_ui_callback(self._show_missing_chrome_error)
-            raise RuntimeError(
-                _(
-                    "No supported Chromium browser runtime was found. "
-                    "Install Google Chrome, Microsoft Edge, or Brave, or set CHROME_PATH, EDGE_PATH, or BRAVE_PATH to a browser executable."
-                )
-            )
+            raise RuntimeError(no_browser_runtime_message())
         self._speakersByLanguage = self.catalog.voices_by_language()
         self._speakersByPackage = self._build_speakers_by_package()
         self._speakerVoiceInfos = self._build_speaker_voice_infos()
@@ -564,27 +555,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         # restore the fallback synthesizer, and display its own warning message box.
         wx.CallLater(250, prompt_when_ready)
 
-    def _prompt_for_voice_install(self, message: str | None = None) -> None:
+    def _prompt_for_voice_install(self, message: str | None = None, unusable: bool = False) -> None:
         # Fallback for direct synth-driver loads when the global plugin did
         # not intercept synth selection before this constructor was reached.
         def _show_prompt() -> None:
             try:
-                from globalPlugins.googleTtsForNvda import open_voice_manager_download_tab
+                from globalPlugins.googleTtsForNvda import show_missing_voices_prompt
 
-                answer = _show_message_box(
-                    message
-                    or _(
-                        "No Google TTS For NVDA voices are installed.\n\n"
-                        "Press OK to open Google TTS Voice Manager and download a voice package.\n"
-                        "Press Cancel to keep using your current synthesizer for now.\n\n"
-                        "You can also open Voice Manager later from NVDA Menu > Tools > "
-                        "Google TTS Voice Manager, or press NVDA+Ctrl+Shift+G."
-                    ),
-                    _("Google TTS For NVDA"),
-                    wx.OK | wx.CANCEL | wx.ICON_INFORMATION,
-                )
-                if answer == getattr(wx, "ID_OK", wx.OK) or answer == wx.OK:
-                    open_voice_manager_download_tab()
+                show_missing_voices_prompt(message, unusable=unusable)
             except Exception:
                 log.exception("Could not show Google TTS voice install prompt.")
 
@@ -624,11 +602,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         self._show_runtime_error_message(self._engine_library_error_message(error))
 
     def _show_missing_chrome_error(self) -> None:
-        self._show_runtime_error_message(
-            _(
-                "No supported Chromium browser runtime was found. Install Google Chrome, Microsoft Edge, or Brave, or set CHROME_PATH, EDGE_PATH, or BRAVE_PATH to a browser executable."
-            )
-        )
+        self._show_runtime_error_message(no_browser_runtime_message())
 
     def _trigger_fatal_fallback_async(self, message: str) -> None:
         getApp = getattr(wx, "GetApp", None)
@@ -1151,7 +1125,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             textParts.append(normalizedItem)
             textCharCount += len(normalizedItem)
 
-        def flush_text(*, isUtteranceEnd: bool = False, beforeBreak: bool = False) -> Iterator[tuple[str, Any]]:
+        def flush_text(*, isUtteranceEnd: bool = False) -> Iterator[tuple[str, Any]]:
             nonlocal firstTextSegment, textCharCount, pendingIndexes, sawIndexSinceLastText
             rawText = "".join(textParts)
             textParts.clear()
@@ -1256,9 +1230,10 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     if pauseMode == _PAUSE_MODE_SHORTEN_END_ONLY and not lastSegmentEndsWithPunct
                     else _PAUSE_MODE_DO_NOT_SHORTEN
                 )
-            elif beforeBreak:
-                finalShorteningMode = _PAUSE_MODE_DO_NOT_SHORTEN
             else:
+                # Before BreakCommand or inline prosody/lang switches, trim unpunctuated WASM EOU
+                # padding so explicit breaks and mid-utterance transitions avoid extra artificial
+                # gaps, while keeping punctuated pauses intact in modes 0 and 1.
                 finalShorteningMode = (
                     _PAUSE_MODE_DO_NOT_SHORTEN if lastSegmentEndsWithPunct else _PAUSE_MODE_SHORTEN_END_ONLY
                 )
@@ -1277,7 +1252,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 breakMs = max(0, int(getattr(item, "time", 0) or 0))
                 if breakMs <= 0:
                     continue
-                yield from flush_text(isUtteranceEnd=False, beforeBreak=True)
+                yield from flush_text(isUtteranceEnd=False)
                 if cancelEvent.is_set():
                     return
                 baseBreakRate = (
@@ -1732,6 +1707,15 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         minPauseTriggerMs = (
             min_pause_trigger_ms_for_rate(chromeRate) if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL else 0
         )
+        segmentHasInternalPunct = (
+            [text_has_internal_pause_punctuation(seg) for seg in synthesisSegments]
+            if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL
+            else [False] * len(synthesisSegments)
+        )
+        needPunctuationMarks = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL and any(segmentHasInternalPunct)
+        shortenInitialLeadingSilence = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL or (
+            pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY and cachedSegmentCount == 0
+        )
         silenceShortener = create_pcm_silence_shortener(
             effectiveShortenerMode,
             SAMPLE_RATE,
@@ -1739,6 +1723,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             noiseFloor=noiseFloor,
             minPauseTriggerMs=minPauseTriggerMs,
             trimLeadingSilence=trimInitialLeadingSilence,
+            shortenLeadingSilence=shortenInitialLeadingSilence,
+            punctuationGuided=effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL,
+            shortenInternalPauses=segmentHasInternalPunct[0] if segmentHasInternalPunct else False,
         )
         leadBuffer = (
             PcmLeadBuffer(sampleRate=SAMPLE_RATE, leadMs=LIVE_MULTI_SEGMENT_LEAD_MS)
@@ -1902,6 +1889,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 return
             clampedOffset = max(0, min(len(text), charOffset))
             clampedSample = max(0, int(sampleOffset))
+            if silenceShortener is not None and effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL:
+                isPausePunct, _spanEnd = mark_starts_pause_punctuation(text, clampedOffset)
+                silenceShortener.note_timepoint(clampedSample, isPausePunctuation=isPausePunct)
             if cacheKey is not None:
                 fullCharOffset = cachedPrefixCharacters + clampedOffset
                 if clampedSample <= rawSamplesReceived:
@@ -1940,6 +1930,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                         trimNextLeadingSilence=shortenBoundary,
                     )
                 )
+                if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL:
+                    nextHasInternalPunct = (
+                        segmentHasInternalPunct[boundarySegmentIndex]
+                        if boundarySegmentIndex < len(segmentHasInternalPunct)
+                        else False
+                    )
+                    silenceShortener.set_shorten_internal_pauses(nextHasInternalPunct)
             if pendingIndexes and not cancelEvent.is_set():
                 on_mark_impl(completedSegmentChars)
             if collectSegmentAudio:
@@ -2006,12 +2003,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         )
         consumerThread.start()
         try:
+            needIndexMarks = any(0 < offset < len(text) for _index, offset in pendingIndexes)
             speechResult = self._bridge.speak(
                 text,
                 options,
                 on_audio,
                 cancelEvent,
-                onMark=on_mark if any(0 < offset < len(text) for _index, offset in pendingIndexes) else None,
+                onMark=on_mark if (needIndexMarks or needPunctuationMarks) else None,
                 onSegmentEnd=on_segment_end if len(synthesisSegments) > 1 else None,
                 segments=bridgeSegments,
                 hasPreviousSegment=cachedSegmentCount > 0,
@@ -2073,7 +2071,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 for relativeIndex, segmentAudio in enumerate(completedSegmentAudio):
                     segmentIndex = cachedSegmentCount + relativeIndex
                     segmentKey = segmentCacheKeys[segmentIndex]
-                    if segmentKey is not None and len(segmentAudio) >= 64 and _pcm_has_audible_sample(segmentAudio):
+                    if (
+                        segmentKey is not None
+                        and len(segmentAudio) >= 64
+                        and _pcm_has_audible_sample(segmentAudio, noiseFloor=noiseFloor)
+                    ):
                         self._put_cached_audio(segmentKey, segmentAudio)
                         if debugSynth:
                             log.debug(
@@ -2087,7 +2089,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             and speechComplete
             and not cancelEvent.is_set()
             and len(audio) >= 64
-            and _pcm_has_audible_sample(audio)
+            and _pcm_has_audible_sample(audio, noiseFloor=noiseFloor)
         ):
             self._put_cached_audio(
                 cacheKey,

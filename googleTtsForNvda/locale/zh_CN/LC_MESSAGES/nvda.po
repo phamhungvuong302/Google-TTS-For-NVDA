@@ -24,12 +24,12 @@ msgstr "NVDA 启动时自动检查插件更新(&J)"
 msgid "&Check for updates..."
 msgstr "检查更新(&C)..."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:524
-#: globalPlugins/googleTtsForNvda/uiUtils.py:644
+#: globalPlugins/googleTtsForNvda/uiUtils.py:521
+#: globalPlugins/googleTtsForNvda/uiUtils.py:641
 msgid "&Close"
 msgstr "关闭(&C)"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:523
+#: globalPlugins/googleTtsForNvda/uiUtils.py:520
 msgid "&Copy link"
 msgstr "复制链接(&L)"
 
@@ -41,7 +41,7 @@ msgstr "捐赠(&D)..."
 msgid "&Download checked voice packages"
 msgstr "下载选中的语音包(&D)"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:466
+#: globalPlugins/googleTtsForNvda/__init__.py:492
 msgid "&Download online installer"
 msgstr "下载在线安装程序(&D)"
 
@@ -53,11 +53,11 @@ msgstr "按语言筛选(&F)："
 msgid "&Keep Google TTS browser runtime ready in the background"
 msgstr "让谷歌TTS的浏览器运行时在后台保持就绪(&K)"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:468
+#: globalPlugins/googleTtsForNvda/__init__.py:494
 msgid "&Maybe later"
 msgstr "稍后再说(&M)"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:467
+#: globalPlugins/googleTtsForNvda/__init__.py:493
 msgid "&Open Microsoft WebView2 page"
 msgstr "打开 Microsoft WebView2 页面(&O)"
 
@@ -65,7 +65,7 @@ msgstr "打开 Microsoft WebView2 页面(&O)"
 msgid "&Open voice packages folder"
 msgstr "打开语音包文件夹(&O)"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:276
+#: synthDrivers/googleTtsForNvda/__init__.py:279
 msgid "&Pauses"
 msgstr "停顿(&P)"
 
@@ -85,7 +85,7 @@ msgstr "使用自动语言配置文件(&A)"
 msgid "&Use this language profile"
 msgstr "使用此语言配置文件(&U)"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:643
+#: globalPlugins/googleTtsForNvda/uiUtils.py:640
 msgid "&View payment methods"
 msgstr "查看捐赠方式(&V)"
 
@@ -148,7 +148,7 @@ msgstr ""
 
 #: globalPlugins/googleTtsForNvda/settings.py:415
 #: globalPlugins/googleTtsForNvda/settings.py:420
-#: synthDrivers/googleTtsForNvda/__init__.py:300
+#: synthDrivers/googleTtsForNvda/__init__.py:303
 msgid "Automatic language profiles status"
 msgstr "自动语言配置文件状态"
 
@@ -329,7 +329,7 @@ msgstr "捷克语"
 msgid "Danish"
 msgstr "丹麦语"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:290
+#: synthDrivers/googleTtsForNvda/__init__.py:293
 msgid "Do not shorten"
 msgstr "不缩短停顿"
 
@@ -337,7 +337,7 @@ msgstr "不缩短停顿"
 msgid "Dogri"
 msgstr "多格里语"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:632
+#: globalPlugins/googleTtsForNvda/uiUtils.py:629
 msgid "Donate to Google TTS For NVDA"
 msgstr "向 NVDA 谷歌TTS插件捐赠"
 
@@ -345,11 +345,11 @@ msgstr "向 NVDA 谷歌TTS插件捐赠"
 msgid "Download"
 msgstr "下载"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:513
+#: globalPlugins/googleTtsForNvda/uiUtils.py:510
 msgid "Download address"
 msgstr "下载地址"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2368
+#: globalPlugins/googleTtsForNvda/__init__.py:2430
 msgid "Download or remove Google TTS For NVDA voice packages"
 msgstr "下载或移除 NVDA 谷歌TTS插件的语音包"
 
@@ -371,8 +371,8 @@ msgid ""
 "Changes in this version:\n"
 "{changes}"
 msgstr ""
-"下载大小：{size}。NVDA 版本最低要求：{minimumVersion}。最后测试的 NVDA 版"
-"本：{lastTestedVersion}。\n"
+"下载大小：{size}。NVDA 版本最低要求：{minimumVersion}。最后测试的 NVDA 版本："
+"{lastTestedVersion}。\n"
 "\n"
 "此版本的更新内容：\n"
 "{changes}"
@@ -499,21 +499,20 @@ msgstr "法语（法国）"
 msgid "German"
 msgstr "德语"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2330
-#: globalPlugins/googleTtsForNvda/__init__.py:437
-#: globalPlugins/googleTtsForNvda/__init__.py:963
+#: globalPlugins/googleTtsForNvda/__init__.py:2392
+#: globalPlugins/googleTtsForNvda/__init__.py:460
+#: globalPlugins/googleTtsForNvda/__init__.py:982
 #: globalPlugins/googleTtsForNvda/settings.py:230
 #: globalPlugins/googleTtsForNvda/settings.py:565
-#: globalPlugins/googleTtsForNvda/uiUtils.py:303
-#: globalPlugins/googleTtsForNvda/uiUtils.py:380
-#: globalPlugins/googleTtsForNvda/uiUtils.py:439
-#: globalPlugins/googleTtsForNvda/uiUtils.py:503
-#: globalPlugins/googleTtsForNvda/uiUtils.py:536
-#: globalPlugins/googleTtsForNvda/uiUtils.py:543 manifest.ini:summary
-#: synthDrivers/googleTtsForNvda/__init__.py:273
-#: synthDrivers/googleTtsForNvda/__init__.py:583
-#: synthDrivers/googleTtsForNvda/__init__.py:616
-#: synthDrivers/googleTtsForNvda/__init__.py:684
+#: globalPlugins/googleTtsForNvda/uiUtils.py:300
+#: globalPlugins/googleTtsForNvda/uiUtils.py:377
+#: globalPlugins/googleTtsForNvda/uiUtils.py:436
+#: globalPlugins/googleTtsForNvda/uiUtils.py:500
+#: globalPlugins/googleTtsForNvda/uiUtils.py:533
+#: globalPlugins/googleTtsForNvda/uiUtils.py:540 manifest.ini:summary
+#: synthDrivers/googleTtsForNvda/__init__.py:276
+#: synthDrivers/googleTtsForNvda/__init__.py:594
+#: synthDrivers/googleTtsForNvda/__init__.py:658
 msgid "Google TTS For NVDA"
 msgstr "NVDA 谷歌TTS插件"
 
@@ -567,30 +566,30 @@ msgstr ""
 "\n"
 "请重新安装包含受支持 WASM TTS 引擎库的 NVDA 谷歌TTS插件。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1823
+#: synthDrivers/googleTtsForNvda/bridge.py:1827
 msgid ""
 "Google TTS For NVDA could not find its speech page in the Chromium browser "
 "runtime."
 msgstr "NVDA 谷歌TTS插件无法在 Chromium 浏览器运行时中找到朗读页面。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2419
+#: synthDrivers/googleTtsForNvda/bridge.py:2423
 msgid "Google TTS For NVDA could not finish loading the browser speech engine."
-msgstr "NVDA 谷歌TTS插件无法完成浏览器语音引擎的加载。"
+msgstr "NVDA 谷歌TTS插件未能完成浏览器语音引擎的加载。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2521
-#: synthDrivers/googleTtsForNvda/bridge.py:2659
+#: synthDrivers/googleTtsForNvda/bridge.py:2525
+#: synthDrivers/googleTtsForNvda/bridge.py:2663
 msgid "Google TTS For NVDA could not speak this text."
 msgstr "NVDA 谷歌TTS插件无法朗读这段文本。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2147
+#: synthDrivers/googleTtsForNvda/bridge.py:2151
 msgid "Google TTS For NVDA could not start its local browser bridge."
 msgstr "NVDA 谷歌TTS插件无法启动本地浏览器桥接服务。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:440
-#: synthDrivers/googleTtsForNvda/__init__.py:1420
-#: synthDrivers/googleTtsForNvda/__init__.py:151
-#: synthDrivers/googleTtsForNvda/__init__.py:683
-#: synthDrivers/googleTtsForNvda/bridge.py:2653
+#: globalPlugins/googleTtsForNvda/uiUtils.py:437
+#: synthDrivers/googleTtsForNvda/__init__.py:1401
+#: synthDrivers/googleTtsForNvda/__init__.py:154
+#: synthDrivers/googleTtsForNvda/__init__.py:657
+#: synthDrivers/googleTtsForNvda/bridge.py:2657
 msgid ""
 "Google TTS For NVDA could not start speech in the Chromium browser runtime."
 msgstr "NVDA 谷歌TTS插件无法在 Chromium 浏览器运行时中开始朗读。"
@@ -599,7 +598,7 @@ msgstr "NVDA 谷歌TTS插件无法在 Chromium 浏览器运行时中开始朗读
 msgid "Google TTS For NVDA is already checking for updates."
 msgstr "NVDA 谷歌TTS插件已在检查更新。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:633
+#: globalPlugins/googleTtsForNvda/uiUtils.py:630
 msgid ""
 "Google TTS For NVDA is free, open-source software, and donations are "
 "completely optional.\n"
@@ -614,13 +613,13 @@ msgid ""
 msgstr ""
 "NVDA 谷歌TTS插件是免费开源软件，捐赠完全自愿。\n"
 "\n"
-"您的捐赠将用于支持维护者开展持续开发、兼容性更新和版本发布。转账时请附上备"
+"您的捐赠将用于支持维护者持续开发、维护兼容性并发布新版本。转账时请附上备"
 "注“{memo}”，以便识别。\n"
 "\n"
 "选择“打开 PayPal 链接”即可在浏览器中通过 PayPal 捐赠。选择“查看捐赠方式”可在 "
 "GitHub 上查看越南和美国本地银行转账以及国际 SWIFT 转账的详细信息。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2279
+#: synthDrivers/googleTtsForNvda/bridge.py:2283
 msgid "Google TTS For NVDA is not connected to the Chromium browser runtime."
 msgstr "NVDA 谷歌TTS插件未连接到 Chromium 浏览器运行时。"
 
@@ -683,7 +682,7 @@ msgstr ""
 msgid "Google TTS Voice Manager"
 msgstr "谷歌TTS管理器"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2367
+#: globalPlugins/googleTtsForNvda/__init__.py:2429
 msgid "Google TTS Voice Manager..."
 msgstr "谷歌TTS管理器..."
 
@@ -809,7 +808,7 @@ msgstr "曼尼普尔语"
 msgid "Marathi"
 msgstr "马拉地语"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:459
+#: globalPlugins/googleTtsForNvda/__init__.py:485
 msgid ""
 "Microsoft Edge is available, but Microsoft Edge WebView2 Runtime is not "
 "available.\n"
@@ -838,11 +837,11 @@ msgstr ""
 "已找到 Microsoft Edge，但未找到 Microsoft Edge WebView2 运行时。将保留当前 "
 "NVDA 谷歌TTS插件的 Chromium 浏览器运行时设置。"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:458
+#: globalPlugins/googleTtsForNvda/__init__.py:484
 msgid "Microsoft Edge WebView2 Runtime is needed"
 msgstr "需要 Microsoft Edge WebView2 运行时"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:418
+#: synthDrivers/googleTtsForNvda/__init__.py:414
 msgid ""
 "Microsoft Edge WebView2 Runtime was not found. Install it before using "
 "Microsoft Edge as the Google TTS For NVDA Chromium browser runtime."
@@ -850,7 +849,7 @@ msgstr ""
 "未找到 Microsoft Edge WebView2 运行时。在将 Microsoft Edge 用作 NVDA 谷歌TTS"
 "插件的 Chromium 浏览器运行时之前，请先安装该运行时。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1614
+#: synthDrivers/googleTtsForNvda/bridge.py:1618
 msgid ""
 "Microsoft Edge WebView2 Runtime was not found. Install or repair Microsoft "
 "Edge WebView2 Runtime before using Microsoft Edge as the Google TTS For NVDA "
@@ -875,14 +874,13 @@ msgstr "此更新未提供更新日志。"
 msgid "No download link is available for voice package {package}."
 msgstr "语音包 {package} 没有可用的下载链接。"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:394
+#: synthDrivers/googleTtsForNvda/__init__.py:397
 msgid ""
 "No Google TTS For NVDA voice packages are installed. Open Google TTS Voice "
 "Manager to download a voice package."
 msgstr "尚未安装 NVDA 谷歌TTS插件的语音包。请打开谷歌TTS管理器下载语音包。"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:430
-#: synthDrivers/googleTtsForNvda/__init__.py:576
+#: globalPlugins/googleTtsForNvda/__init__.py:451
 msgid ""
 "No Google TTS For NVDA voices are installed.\n"
 "\n"
@@ -900,8 +898,7 @@ msgstr ""
 "您也可以稍后从“NVDA 菜单 > 工具 > 谷歌TTS管理器”打开该窗口，或按 "
 "NVDA+Ctrl+Shift+G。"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:499
-#: synthDrivers/googleTtsForNvda/__init__.py:403
+#: globalPlugins/googleTtsForNvda/__init__.py:445
 msgid ""
 "No installed Google TTS For NVDA voices can be used.\n"
 "\n"
@@ -914,16 +911,15 @@ msgstr ""
 "按“确定”打开谷歌TTS管理器并安装另一个语音包。\n"
 "按“取消”暂时继续使用当前语音合成器。"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:426
-#: synthDrivers/googleTtsForNvda/__init__.py:628
-#: synthDrivers/googleTtsForNvda/bridge.py:538
+#: synthDrivers/googleTtsForNvda/bridge.py:537
 msgid ""
 "No supported Chromium browser runtime was found. Install Google Chrome, "
 "Microsoft Edge, or Brave, or set CHROME_PATH, EDGE_PATH, or BRAVE_PATH to a "
 "browser executable."
 msgstr ""
 "未找到受支持的 Chromium 浏览器运行时。请安装 Google Chrome、Microsoft Edge "
-"或 Brave，也可将 CHROME_PATH、EDGE_PATH 或 BRAVE_PATH 设为浏览器的可执行文件路径。"
+"或 Brave，也可将 CHROME_PATH、EDGE_PATH 或 BRAVE_PATH 设为浏览器的可执行文件"
+"路径。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1005
 msgid "No voice packages are checked for download."
@@ -984,15 +980,15 @@ msgid ""
 msgstr ""
 "已开启。NVDA 谷歌TTS插件是当前语音合成器，因此无需另行启动后台浏览器运行时。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:642
+#: globalPlugins/googleTtsForNvda/uiUtils.py:639
 msgid "Open &PayPal link"
 msgstr "打开 PayPal 链接(&P)"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2439
+#: globalPlugins/googleTtsForNvda/__init__.py:2501
 msgid "Opens the Google TTS For NVDA settings."
 msgstr "打开 NVDA 谷歌TTS插件设置。"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2434
+#: globalPlugins/googleTtsForNvda/__init__.py:2496
 msgid "Opens the Google TTS Voice Manager."
 msgstr "打开谷歌TTS管理器。"
 
@@ -1000,11 +996,11 @@ msgstr "打开谷歌TTS管理器。"
 msgid "Package"
 msgstr "语音包"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:661
+#: globalPlugins/googleTtsForNvda/uiUtils.py:658
 msgid "Payment methods address"
 msgstr "捐赠方式地址"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:653
+#: globalPlugins/googleTtsForNvda/uiUtils.py:650
 msgid "PayPal address"
 msgstr "PayPal 地址"
 
@@ -1123,11 +1119,11 @@ msgstr "所选 Chromium 浏览器运行时：{runtime}。{browser}：{browserSta
 msgid "Serbian"
 msgstr "塞尔维亚语"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:295
+#: synthDrivers/googleTtsForNvda/__init__.py:298
 msgid "Shorten all pauses"
 msgstr "缩短所有停顿"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:293
+#: synthDrivers/googleTtsForNvda/__init__.py:296
 msgid "Shorten at end of text only"
 msgstr "仅缩短文本末尾的停顿"
 
@@ -1192,13 +1188,13 @@ msgstr "泰卢固语"
 msgid "Thai"
 msgstr "泰语"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:847
+#: synthDrivers/googleTtsForNvda/bridge.py:851
 msgid ""
 "The browser profile used by Google TTS For NVDA is already in use. Restart "
 "NVDA, or close any leftover supported Chromium browser helper processes."
 msgstr ""
-"NVDA 谷歌TTS插件使用的浏览器配置文件正被占用。请重启 NVDA，或关闭残留的受支"
-"持 Chromium 浏览器辅助进程。"
+"NVDA 谷歌TTS插件使用的浏览器配置文件正被占用。请重启 NVDA，或关闭残留的 "
+"Chromium 浏览器辅助进程。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:1011
 msgid ""
@@ -1206,34 +1202,34 @@ msgid ""
 "engine."
 msgstr "随附的谷歌TTS引擎不支持选中的语音包。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1777
-#: synthDrivers/googleTtsForNvda/bridge.py:2111
+#: synthDrivers/googleTtsForNvda/bridge.py:1781
+#: synthDrivers/googleTtsForNvda/bridge.py:2115
 msgid ""
 "The Chromium browser runtime closed before Google TTS For NVDA was ready."
 msgstr "NVDA 谷歌TTS插件尚未准备就绪，Chromium 浏览器运行时便已关闭。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2296
-#: synthDrivers/googleTtsForNvda/bridge.py:2343
+#: synthDrivers/googleTtsForNvda/bridge.py:2300
+#: synthDrivers/googleTtsForNvda/bridge.py:2347
 msgid "The Chromium browser runtime connection closed unexpectedly."
 msgstr "Chromium 浏览器运行时连接意外关闭。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2326
+#: synthDrivers/googleTtsForNvda/bridge.py:2330
 msgid "The Chromium browser runtime did not respond in time."
 msgstr "Chromium 浏览器运行时未及时响应。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2140
+#: synthDrivers/googleTtsForNvda/bridge.py:2144
 msgid "The Chromium browser runtime did not start in time."
 msgstr "Chromium 浏览器运行时未及时启动。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1756
+#: synthDrivers/googleTtsForNvda/bridge.py:1760
 msgid "The Chromium browser runtime is not ready yet."
 msgstr "Chromium 浏览器运行时尚未就绪。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2354
+#: synthDrivers/googleTtsForNvda/bridge.py:2358
 msgid "The Chromium browser runtime reported an error while preparing speech."
 msgstr "Chromium 浏览器运行时在准备语音时报告了错误。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2348
+#: synthDrivers/googleTtsForNvda/bridge.py:2352
 msgid "The Chromium browser runtime reported an error while processing speech."
 msgstr "Chromium 浏览器运行时在处理语音时报告了错误。"
 
@@ -1244,12 +1240,12 @@ msgid ""
 msgstr ""
 "由于 NVDA 谷歌TTS插件仍是当前语音合成器，Chromium 浏览器运行时未作更改。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:509
+#: globalPlugins/googleTtsForNvda/uiUtils.py:506
 msgid ""
 "The download page could not be opened. Please visit this address manually:"
 msgstr "无法打开下载页面。请手动访问此地址："
 
-#: synthDrivers/googleTtsForNvda/__init__.py:410
+#: synthDrivers/googleTtsForNvda/__init__.py:406
 msgid ""
 "The installed Google TTS For NVDA voice packages do not include any voices "
 "this engine can use. Open Google TTS Voice Manager to install another voice "
@@ -1264,26 +1260,26 @@ msgid ""
 "the current synthesizer."
 msgstr "由于 NVDA 谷歌TTS插件仍是当前语音合成器，已保留最后一个可用的语音包。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:542
+#: globalPlugins/googleTtsForNvda/uiUtils.py:539
 msgid "The link could not be copied to the clipboard."
 msgstr "无法将链接复制到剪贴板。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:535
+#: globalPlugins/googleTtsForNvda/uiUtils.py:532
 msgid "The link was copied to the clipboard."
 msgstr "已将链接复制到剪贴板。"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:660
+#: globalPlugins/googleTtsForNvda/uiUtils.py:657
 msgid ""
 "The payment methods page could not be opened. Please visit this address "
 "manually:"
 msgstr "无法打开捐赠方式页面。请手动访问此地址："
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:652
+#: globalPlugins/googleTtsForNvda/uiUtils.py:649
 msgid ""
 "The PayPal link could not be opened. Please visit this address manually:"
 msgstr "无法打开 PayPal 链接。请手动访问此地址："
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:400
+#: globalPlugins/googleTtsForNvda/uiUtils.py:397
 msgid "The Select Synthesizer dialog could not be opened."
 msgstr "无法打开“选择语音合成器”对话框。"
 
@@ -1297,15 +1293,15 @@ msgid ""
 "The voice package file could not be found. Refresh the list and try again."
 msgstr "找不到语音包文件。请刷新列表，然后重试。"
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2429
-#: synthDrivers/googleTtsForNvda/bridge.py:2439
+#: synthDrivers/googleTtsForNvda/bridge.py:2433
+#: synthDrivers/googleTtsForNvda/bridge.py:2443
 msgid ""
 "This voice package is not installed. Open Google TTS Voice Manager to "
 "install it."
 msgstr "此语音包尚未安装。请打开谷歌TTS管理器进行安装。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:997
-#: synthDrivers/googleTtsForNvda/bridge.py:2434
+#: synthDrivers/googleTtsForNvda/bridge.py:2438
 msgid "This voice package is not supported by the bundled Google TTS engine."
 msgstr "随附的谷歌TTS引擎不支持此语音包。"
 
@@ -1400,7 +1396,7 @@ msgstr ""
 "- 将朗读进度与音频播放同步，使 NVDA 在全文朗读和中断长文本时更准确地跟踪朗读"
 "位置，同时让多句连续朗读和停顿缩短更加顺畅自然。\n"
 "- 改进 SeaNet 和 Lemonbalm 语音的高速朗读与变调音质，新增支持 8 个 Lemonbalm "
-"语音包（可用语音包增至 168 个），并在 NVDA 各处统一本地化语言名称与排序方式。\n"
+"语音包（可用语音包增至 168 个），并在 NVDA 各处统一各语言的译名与排序方式。\n"
 "- 将多语言文本处理数据更新至 Unicode 18.0 和 CLDR 49，更准确地处理标点、表情"
 "符号和书写系统，并改进自动语言配置文件检测。\n"
 "- 加强安全性：拒绝来自外部网页的本地浏览器通信连接，并对语音包和插件更新下载"
@@ -1414,7 +1410,7 @@ msgstr ""
 msgid "Vietnamese"
 msgstr "越南语"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:956
+#: globalPlugins/googleTtsForNvda/__init__.py:975
 msgid ""
 "Voice dictionary preferences are unavailable while automatic language "
 "profiles are enabled.\n"
@@ -1461,7 +1457,7 @@ msgid ""
 "Voice package {package} must be downloaded over a secure HTTPS connection."
 msgstr "语音包 {package} 必须通过安全的 HTTPS 连接下载。"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:2512
+#: synthDrivers/googleTtsForNvda/__init__.py:2520
 msgid ""
 "Voice settings are managed by automatic language profiles. Open the Google "
 "TTS For NVDA category in NVDA Settings to configure them."
@@ -1508,7 +1504,7 @@ msgstr ""
 "\n"
 "要移除的语音包（包括依赖包）：{packages}\n"
 "\n"
-"选择“是”移除这些语音包，选择“否”保留它们。"
+"选择“是”移除这些语音包；选择“否”予以保留。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:635
 msgid ""
@@ -1526,13 +1522,13 @@ msgstr ""
 "\n"
 "要移除的语音包（包括依赖包）：{packages}\n"
 "\n"
-"选择“是”打开“选择语音合成器”并先进行切换，选择“否”保留此语音包。"
+"选择“是”打开“选择语音合成器”并先进行切换；选择“否”保留此语音包。"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:296
 msgid ""
 "{installed} installed voice packages, {available} available to download - "
 "Google TTS Voice Manager"
-msgstr "已安装 {installed} 个语音包，另有 {available} 个可下载 — 谷歌TTS管理器"
+msgstr "已安装 {installed} 个语音包，另有 {available} 个可下载 - 谷歌TTS管理器"
 
 #: globalPlugins/googleTtsForNvda/voiceManager.py:292
 msgid ""

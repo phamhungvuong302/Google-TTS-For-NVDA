@@ -7,7 +7,7 @@
       "Sentence text is trimmed before it is emitted.",
       "Long sentences are split into bounded latency segments."
     ],
-    "scope": "Behavioral cases for the add-on's Unicode-aware, low-latency segmenter."
+    "scope": "Behavioral cases for Unicode sentence and latency segmentation."
   },
   "cases": [
     {

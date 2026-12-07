@@ -953,12 +953,16 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         finally:
             self._bulkChecking = False
 
+    def _sync_installed_select_all_checkbox(self) -> None:
+        count = self.installedList.ItemCount
+        if count == 0 or not hasattr(self.installedList, "IsItemChecked"):
+            return
+        self.installedSelectAllCheck.SetValue(all(self.installedList.IsItemChecked(i) for i in range(count)))
+
     def on_installed_select_all(self, evt: wx.CommandEvent) -> None:
         """Toggle all checkboxes in the installed list to match the select-all checkbox."""
         self._on_check_all(self.installedList, evt.IsChecked())
-        count = self.installedList.ItemCount
-        if count > 0 and hasattr(self.installedList, "IsItemChecked"):
-            self.installedSelectAllCheck.SetValue(all(self.installedList.IsItemChecked(i) for i in range(count)))
+        self._sync_installed_select_all_checkbox()
 
     def on_download_select_all(self, evt: wx.CommandEvent) -> None:
         """Toggle all checkboxes in the download list to match the select-all checkbox."""
@@ -970,11 +974,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         if getattr(self, "_bulkChecking", False):
             evt.Skip()
             return
-        count = self.installedList.ItemCount
-        if count == 0 or not hasattr(self.installedList, "IsItemChecked"):
-            return
-        all_checked = all(self.installedList.IsItemChecked(i) for i in range(count))
-        self.installedSelectAllCheck.SetValue(all_checked)
+        self._sync_installed_select_all_checkbox()
         evt.Skip()
 
     def _on_download_item_check_changed(self, evt: wx.ListEvent) -> None:

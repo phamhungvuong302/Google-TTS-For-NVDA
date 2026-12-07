@@ -90,7 +90,7 @@ class BundledDependencyIsolationTests(unittest.TestCase):
         mask = array.array("B", (0x01, 0x02, 0x03, 0x04))
         payload = array.array("B", (0x10, 0x20, 0x30, 0x40, 0x50))
         self.assertEqual(bytes((0x11, 0x22, 0x33, 0x44, 0x51)), websocketAbnf._mask(mask, payload))
-        self.assertTrue(websocketUtils.validate_utf8("Tiếng Việt".encode()))
+        self.assertTrue(websocketUtils.validate_utf8("Café 日本語 Привет العربية Tiếng Việt".encode()))
         self.assertFalse(websocketUtils.validate_utf8(b"\xff"))
 
     def test_vendored_websocket_proxy_info_honors_http_no_proxy_without_explicit_proxy_host(self) -> None:

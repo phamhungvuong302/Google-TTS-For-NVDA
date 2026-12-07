@@ -306,7 +306,7 @@ def pcm_has_audible_sample(
 
 
 class PcmSilenceShortener:
-    """Shorten final or all silent PCM runs using block-level processing."""
+    """Shorten final, punctuation-aligned, or all silent PCM runs using block-level processing."""
 
     def __init__(
         self,
@@ -318,6 +318,8 @@ class PcmSilenceShortener:
         bytesPerSample: int = PCM_BYTES_PER_SAMPLE,
         minPauseTriggerMs: int = 0,
         trimLeadingSilence: bool = False,
+        shortenLeadingSilence: bool | None = None,
+        punctuationGuided: bool = False,
         tailGlitchMaxMs: int = TAIL_GLITCH_MAX_MS,
         tailGlitchMinSilenceMs: int = TAIL_GLITCH_MIN_SILENCE_MS,
         tailGlitchCeiling: int | None = None,
@@ -325,15 +327,25 @@ class PcmSilenceShortener:
         if bytesPerSample != 2:
             raise ValueError("Only signed 16-bit PCM is supported")
         self._shortenAllPauses = bool(shortenAllPauses)
+        self._shortenLeadingSilence = (
+            bool(shortenAllPauses) if shortenLeadingSilence is None else bool(shortenLeadingSilence)
+        )
+        self._punctuationGuided = bool(punctuationGuided)
         self._noiseFloor = max(0, int(noiseFloor))
         self._bytesPerSample = bytesPerSample
         self._heldSilence = bytearray()
         self._heldRawLength = 0
+        self._heldStartSample = 0
+        self._processedSampleCursor = 0
         self._partialSample = bytearray()
         self._pendingBlock = bytearray()
         self._pendingTail = bytearray()
+        self._pendingTailStartSample = 0
         self._sawAudible = False
         self._trimLeadingSilence = bool(trimLeadingSilence)
+        self._hasTimepoints = False
+        self._openPunctuationStart: int | None = None
+        self._punctuationWindows: list[tuple[int, int]] = []
         self._keepSilenceBytes = pcm_bytes_for_milliseconds(keepSilenceMs, sampleRate, bytesPerSample)
         self._minTriggerBytes = pcm_bytes_for_milliseconds(max(0, int(minPauseTriggerMs)), sampleRate, bytesPerSample)
         self._maxHoldBytes = max(
@@ -353,6 +365,37 @@ class PcmSilenceShortener:
             self._tailGlitchCeiling = max(self._noiseFloor, min(TAIL_GLITCH_CEILING_CAP, defaultCeiling))
         else:
             self._tailGlitchCeiling = max(self._noiseFloor, int(tailGlitchCeiling))
+
+    def set_shorten_internal_pauses(self, enabled: bool) -> None:
+        """Enable or disable mid-utterance pause shortening for the next segment."""
+        self._shortenAllPauses = bool(enabled)
+
+    def note_timepoint(self, sampleOffset: int, *, isPausePunctuation: bool) -> None:
+        """Record a WASM token timepoint to distinguish punctuation pauses from stop closures."""
+        sample = max(0, int(sampleOffset))
+        self._hasTimepoints = True
+        if isPausePunctuation:
+            if self._openPunctuationStart is None:
+                self._openPunctuationStart = sample
+            return
+        if self._openPunctuationStart is not None:
+            start = self._openPunctuationStart
+            self._punctuationWindows.append((start, max(start, sample)))
+            self._openPunctuationStart = None
+
+    def _matches_punctuation_window(self, runStart: int, runEnd: int) -> bool:
+        if self._punctuationWindows:
+            pruneIndex = 0
+            while pruneIndex < len(self._punctuationWindows) and self._punctuationWindows[pruneIndex][1] < runStart:
+                pruneIndex += 1
+            if pruneIndex:
+                del self._punctuationWindows[:pruneIndex]
+            for winStart, winEnd in self._punctuationWindows:
+                if winStart > runEnd:
+                    break
+                if winEnd >= runStart:
+                    return True
+        return self._openPunctuationStart is not None and self._openPunctuationStart <= runEnd
 
     @staticmethod
     def _find_first_audible(samples: memoryview, floor: int) -> int:
@@ -379,24 +422,39 @@ class PcmSilenceShortener:
             self._heldSilence.clear()
             self._heldRawLength = 0
             return b""
-        shouldShorten = final or (
-            self._shortenAllPauses and (not self._sawAudible or self._heldRawLength >= self._minTriggerBytes)
-        )
+        if final:
+            shouldShorten = True
+        elif not self._sawAudible:
+            shouldShorten = self._shortenLeadingSilence
+        elif not self._shortenAllPauses:
+            shouldShorten = False
+        elif self._punctuationGuided and self._hasTimepoints:
+            runStart = self._heldStartSample
+            runEnd = runStart + (self._heldRawLength // self._bytesPerSample)
+            shouldShorten = self._matches_punctuation_window(runStart, runEnd)
+        else:
+            shouldShorten = self._heldRawLength >= self._minTriggerBytes
         output = bytes(self._heldSilence[: self._keepSilenceBytes]) if shouldShorten else bytes(self._heldSilence)
         self._heldSilence.clear()
         self._heldRawLength = 0
         return output
 
-    def _hold_silence(self, pcm: bytes) -> None:
+    def _hold_silence(self, pcm: bytes, *, startSample: int = 0) -> None:
         if not pcm:
             return
-        limit = max(self._keepSilenceBytes, self._minTriggerBytes) if self._shortenAllPauses else self._maxHoldBytes
+        if self._heldRawLength == 0:
+            self._heldStartSample = startSample
+        limit = (
+            max(self._keepSilenceBytes, self._minTriggerBytes)
+            if (self._shortenAllPauses and not self._punctuationGuided)
+            else self._maxHoldBytes
+        )
         bytesNeeded = limit - len(self._heldSilence)
         if bytesNeeded > 0:
             self._heldSilence.extend(pcm[:bytesNeeded])
         self._heldRawLength += len(pcm)
 
-    def _consume_silent(self, pcm: bytes) -> bytes:
+    def _consume_silent(self, pcm: bytes, *, startSample: int = 0) -> bytes:
         if not pcm:
             return b""
         if self._pendingTail:
@@ -404,25 +462,36 @@ class PcmSilenceShortener:
                 self._pendingTail.extend(pcm)
                 return b""
             output = self._promote_pending_tail()
-            self._hold_silence(pcm)
+            self._hold_silence(pcm, startSample=startSample)
             return output
-        self._hold_silence(pcm)
+        self._hold_silence(pcm, startSample=startSample)
         return b""
 
     def _promote_pending_tail(self) -> bytes:
         if not self._pendingTail:
             return b""
         buffered = bytes(self._pendingTail)
+        startSample = self._pendingTailStartSample
         self._pendingTail.clear()
-        return self._process_audible_no_glitch(buffered)
+        return self._process_audible_no_glitch(buffered, startSample=startSample)
 
     def _can_use_audible_fast_path(self, sampleCount: int) -> bool:
         if not self._shortenAllPauses:
             return True
         maxInternalSilenceBytes = max(0, (sampleCount - 2) * self._bytesPerSample)
-        return maxInternalSilenceBytes <= self._keepSilenceBytes or maxInternalSilenceBytes < self._minTriggerBytes
+        if maxInternalSilenceBytes <= self._keepSilenceBytes:
+            return True
+        if self._punctuationGuided and self._hasTimepoints:
+            return False
+        return maxInternalSilenceBytes < self._minTriggerBytes
 
-    def _process_audible_no_glitch(self, pcm: bytes, samples: memoryview | None = None) -> bytes:
+    def _process_audible_no_glitch(
+        self,
+        pcm: bytes,
+        samples: memoryview | None = None,
+        *,
+        startSample: int = 0,
+    ) -> bytes:
         if not pcm:
             return b""
         if samples is None:
@@ -432,10 +501,10 @@ class PcmSilenceShortener:
         if self._can_use_audible_fast_path(sampleCount):
             firstAudible = self._find_first_audible(samples, floor)
             if firstAudible >= sampleCount:
-                self._hold_silence(pcm)
+                self._hold_silence(pcm, startSample=startSample)
                 return b""
             if firstAudible > 0:
-                self._hold_silence(pcm[: firstAudible * self._bytesPerSample])
+                self._hold_silence(pcm[: firstAudible * self._bytesPerSample], startSample=startSample)
             released = self._release_held_silence(final=False)
             self._sawAudible = True
             self._trimLeadingSilence = False
@@ -444,7 +513,10 @@ class PcmSilenceShortener:
                 return released + pcm if released else pcm
             middle = pcm[firstAudible * self._bytesPerSample : (lastAudible + 1) * self._bytesPerSample]
             if lastAudible < sampleCount - 1:
-                self._hold_silence(pcm[(lastAudible + 1) * self._bytesPerSample :])
+                self._hold_silence(
+                    pcm[(lastAudible + 1) * self._bytesPerSample :],
+                    startSample=startSample + lastAudible + 1,
+                )
             return released + middle if released else middle
 
         # Exact sample-by-sample fallback when both keepSilenceMs and minPauseTriggerMs
@@ -459,7 +531,7 @@ class PcmSilenceShortener:
                 continue
             run = pcm[runStart * self._bytesPerSample : sampleIndex * self._bytesPerSample]
             if runIsSilence:
-                self._hold_silence(run)
+                self._hold_silence(run, startSample=startSample + runStart)
             else:
                 output.extend(self._release_held_silence(final=False))
                 self._sawAudible = True
@@ -469,7 +541,7 @@ class PcmSilenceShortener:
             runIsSilence = isSilence
         run = pcm[runStart * self._bytesPerSample :]
         if runIsSilence:
-            self._hold_silence(run)
+            self._hold_silence(run, startSample=startSample + runStart)
         else:
             output.extend(self._release_held_silence(final=False))
             self._sawAudible = True
@@ -480,12 +552,14 @@ class PcmSilenceShortener:
     def _process_block(self, pcm: bytes) -> bytes:
         if not pcm:
             return b""
+        blockStartSample = self._processedSampleCursor
         samples = memoryview(pcm).cast("h")
+        self._processedSampleCursor += len(samples)
         floor = self._noiseFloor
         minSample = min(samples)
         maxSample = max(samples)
         if minSample >= -floor and maxSample <= floor:
-            return self._consume_silent(pcm)
+            return self._consume_silent(pcm, startSample=blockStartSample)
 
         ceiling = self._tailGlitchCeiling
         lowAmplitude = minSample >= -ceiling and maxSample <= ceiling
@@ -494,7 +568,7 @@ class PcmSilenceShortener:
                 self._pendingTail.extend(pcm)
                 return b""
             promoted = self._promote_pending_tail()
-            rest = self._process_audible_no_glitch(pcm, samples=samples)
+            rest = self._process_audible_no_glitch(pcm, samples=samples, startSample=blockStartSample)
             return promoted + rest if promoted else rest
 
         if self._tailGlitchMaxBytes > 0 and lowAmplitude:
@@ -504,11 +578,12 @@ class PcmSilenceShortener:
                 tailPart = pcm[leadingBytes:]
                 if len(tailPart) <= self._tailGlitchMaxBytes:
                     if leadingBytes:
-                        self._hold_silence(pcm[:leadingBytes])
+                        self._hold_silence(pcm[:leadingBytes], startSample=blockStartSample)
+                    self._pendingTailStartSample = blockStartSample + firstAudible
                     self._pendingTail.extend(tailPart)
                     return b""
 
-        return self._process_audible_no_glitch(pcm, samples=samples)
+        return self._process_audible_no_glitch(pcm, samples=samples, startSample=blockStartSample)
 
     def feed(self, pcm: bytes) -> bytes:
         if not pcm:
@@ -559,6 +634,9 @@ class PcmSilenceShortener:
     def flush_boundary(self, *, shortenPause: bool, trimNextLeadingSilence: bool = False) -> bytes:
         """Flush a hidden-segment boundary without treating it as the end of all text."""
         output = self._flush(shortenPause=shortenPause)
+        self._openPunctuationStart = None
+        self._punctuationWindows.clear()
+        self._hasTimepoints = False
         if trimNextLeadingSilence:
             self._sawAudible = False
             self._trimLeadingSilence = True
@@ -657,6 +735,9 @@ def create_pcm_silence_shortener(
     noiseFloor: int = SILENCE_SAMPLE_THRESHOLD,
     minPauseTriggerMs: int = 0,
     trimLeadingSilence: bool = False,
+    shortenLeadingSilence: bool | None = None,
+    punctuationGuided: bool = False,
+    shortenInternalPauses: bool | None = None,
 ) -> PcmSilenceShortener | None:
     if pauseMode == PAUSE_MODE_DO_NOT_SHORTEN:
         return None
@@ -668,15 +749,19 @@ def create_pcm_silence_shortener(
             noiseFloor=noiseFloor,
             minPauseTriggerMs=minPauseTriggerMs,
             trimLeadingSilence=trimLeadingSilence,
+            shortenLeadingSilence=False if shortenLeadingSilence is None else shortenLeadingSilence,
+            punctuationGuided=False,
         )
     if pauseMode == PAUSE_MODE_SHORTEN_ALL:
         return PcmSilenceShortener(
             sampleRate=sampleRate,
-            shortenAllPauses=True,
+            shortenAllPauses=True if shortenInternalPauses is None else bool(shortenInternalPauses),
             keepSilenceMs=keepSilenceMs if keepSilenceMs is not None else SHORTENED_ALL_PAUSES_KEEP_MS,
             noiseFloor=noiseFloor,
             minPauseTriggerMs=minPauseTriggerMs,
             trimLeadingSilence=trimLeadingSilence,
+            shortenLeadingSilence=True if shortenLeadingSilence is None else shortenLeadingSilence,
+            punctuationGuided=punctuationGuided,
         )
     raise ValueError(f"Unknown pause mode: {pauseMode!r}")
 
@@ -1454,10 +1539,7 @@ class TextSegmenter:
 
     @staticmethod
     def _rstrip_space_and_variation_selectors(text: str) -> str:
-        end = len(text)
-        while end > 0 and (text[end - 1].isspace() or text[end - 1] in "\ufe0e\ufe0f"):
-            end -= 1
-        return text[:end]
+        return text[: _trim_trailing_space_and_variation_index(text, len(text))]
 
     def should_pause_after_segment(self, segment: str) -> bool:
         stripped = self._rstrip_space_and_variation_selectors(segment)
@@ -1469,7 +1551,7 @@ class TextSegmenter:
         stripped = self._rstrip_space_and_variation_selectors(text)
         if not stripped:
             return False
-        if stripped[-1] in ")(（）":
+        if stripped[-1] in _PAUSE_PARENS:
             return True
         while stripped and _is_sentence_trailing_closer(stripped[-1]):
             stripped = self._rstrip_space_and_variation_selectors(stripped[:-1])
@@ -1482,6 +1564,77 @@ class TextSegmenter:
             or _is_dash_like_character(lastChar)
             or lastChar == "-"
         )
+
+
+_PAUSE_PARENS = ")(（）"
+
+
+def _trim_trailing_space_and_variation_index(text: str, end: int) -> int:
+    while end > 0 and (text[end - 1].isspace() or text[end - 1] in "\ufe0e\ufe0f"):
+        end -= 1
+    return end
+
+
+def is_pause_punctuation_at(text: str, index: int) -> bool:
+    """Return True if text[index] is a pause-causing punctuation mark in context."""
+    if index < 0 or index >= len(text):
+        return False
+    ch = text[index]
+    if ch in _PAUSE_PARENS:
+        return True
+    before = text[index - 1] if index > 0 else ""
+    after = text[index + 1] if index + 1 < len(text) else ""
+    if ch == "-":
+        return not (_is_word_character(before) and _is_word_character(after))
+    betweenDigits = before.isdigit() and after.isdigit()
+    if ch in ASCII_SENTENCE_TERMINATORS:
+        return not betweenDigits and not (after and _is_word_character(after))
+    if ch == ":":
+        return not betweenDigits and after not in "/\\"
+    if _is_dash_like_character(ch) or _is_sentence_terminator_character(ch) or _is_soft_break_character(ch):
+        return not betweenDigits
+    return False
+
+
+def text_has_internal_pause_punctuation(text: str) -> bool:
+    """Return True if *text* contains pause punctuation before its trailing end-of-utterance punctuation."""
+    end = _trim_trailing_space_and_variation_index(text, len(text))
+    while end > 0:
+        ch = text[end - 1]
+        if ch in _PAUSE_PARENS or _is_sentence_trailing_closer(ch) or is_pause_punctuation_at(text, end - 1):
+            end = _trim_trailing_space_and_variation_index(text, end - 1)
+            continue
+        break
+    return any(is_pause_punctuation_at(text, i) for i in range(end))
+
+
+def span_is_pause_punctuation(text: str, start: int, end: int) -> bool:
+    """Return True if text[start:end] is a non-word token containing pause-causing punctuation."""
+    clampedStart = max(0, min(len(text), int(start)))
+    clampedEnd = max(clampedStart, min(len(text), int(end)))
+    if clampedStart >= clampedEnd:
+        return False
+    hasPausePunct = False
+    for index in range(clampedStart, clampedEnd):
+        ch = text[index]
+        if _is_word_character(ch):
+            return False
+        if not hasPausePunct and is_pause_punctuation_at(text, index):
+            hasPausePunct = True
+    return hasPausePunct
+
+
+def mark_starts_pause_punctuation(text: str, charIndex: int) -> tuple[bool, int]:
+    """Return (isPausePunctuation, spanEnd) for the token beginning at *charIndex* in *text*."""
+    textLen = len(text)
+    if charIndex < 0 or charIndex >= textLen:
+        return False, max(0, min(textLen, charIndex))
+    if _is_word_character(text[charIndex]):
+        return False, charIndex
+    spanEnd = charIndex
+    while spanEnd < textLen and not _is_word_character(text[spanEnd]):
+        spanEnd += 1
+    return span_is_pause_punctuation(text, charIndex, spanEnd), spanEnd
 
 
 DEFAULT_TEXT_SEGMENTER = TextSegmenter()

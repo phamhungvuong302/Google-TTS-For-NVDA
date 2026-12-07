@@ -533,11 +533,15 @@ class _StartupStderrCapture:
         return _format_startup_stderr(raw, truncated=truncated)
 
 
+def no_browser_runtime_message() -> str:
+    return _(
+        "No supported Chromium browser runtime was found. Install Google Chrome, Microsoft Edge, or Brave, or set CHROME_PATH, EDGE_PATH, or BRAVE_PATH to a browser executable."
+    )
+
+
 def _no_browser_runtime_error() -> CdpError:
     return _friendly_cdp_error(
-        _(
-            "No supported Chromium browser runtime was found. Install Google Chrome, Microsoft Edge, or Brave, or set CHROME_PATH, EDGE_PATH, or BRAVE_PATH to a browser executable."
-        ),
+        no_browser_runtime_message(),
         "No supported Chromium browser runtime executable was found.",
     )
 
@@ -3045,15 +3049,20 @@ class ChromeTtsBridge:
                 self._activeConnectCancelEvent = None
             connLock.release()
 
+    def _connect_engine(self, cancelEvent: threading.Event | None = None) -> WasmTtsEngineBridge:
+        _raise_if_cancelled(cancelEvent)
+        self.maybe_recycle_runtime(allowIdleRecycle=False, checkMemory=False)
+        self.ensure_connection(cancelEvent=cancelEvent)
+        with self._lock:
+            engine = self._engine
+        assert engine is not None
+        return engine
+
     def preload_voice(self, options: dict[str, Any], cancelEvent: threading.Event | None = None) -> dict[str, Any]:
         connected = False
         try:
-            _raise_if_cancelled(cancelEvent)
-            self.maybe_recycle_runtime(allowIdleRecycle=False, checkMemory=False)
-            self.ensure_connection(cancelEvent=cancelEvent)
+            engine = self._connect_engine(cancelEvent=cancelEvent)
             connected = True
-            with self._lock:
-                engine = self._engine
             return engine.preload_voice(options, cancelEvent=cancelEvent)
         except CdpCancelled:
             raise
@@ -3077,12 +3086,8 @@ class ChromeTtsBridge:
         while True:
             connected = False
             try:
-                _raise_if_cancelled(cancelEvent)
-                self.maybe_recycle_runtime(allowIdleRecycle=False, checkMemory=False)
-                self.ensure_connection(cancelEvent=cancelEvent)
+                engine = self._connect_engine(cancelEvent=cancelEvent)
                 connected = True
-                with self._lock:
-                    engine = self._engine
                 return engine.speak(
                     text,
                     options,

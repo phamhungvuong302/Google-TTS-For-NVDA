@@ -242,28 +242,25 @@ def dialog_parent(preferredParent: wx.Window | None = None) -> wx.Window | None:
     return None
 
 
-def pre_popup() -> None:
-    """Safely invoke gui.mainFrame.prePopup() when mainFrame is available."""
+def _invoke_main_frame_popup(methodName: str) -> None:
     guiMod = _nvda_module("gui", _gui)
     if guiMod is None:
         return
     mainFrame = getattr(guiMod, "mainFrame", None)
-    prePopup = getattr(mainFrame, "prePopup", None)
-    if callable(prePopup):
+    popupFn = getattr(mainFrame, methodName, None)
+    if callable(popupFn):
         with contextlib.suppress(RuntimeError):
-            prePopup()
+            popupFn()
+
+
+def pre_popup() -> None:
+    """Safely invoke gui.mainFrame.prePopup() when mainFrame is available."""
+    _invoke_main_frame_popup("prePopup")
 
 
 def post_popup() -> None:
     """Safely invoke gui.mainFrame.postPopup() when mainFrame is available."""
-    guiMod = _nvda_module("gui", _gui)
-    if guiMod is None:
-        return
-    mainFrame = getattr(guiMod, "mainFrame", None)
-    postPopup = getattr(mainFrame, "postPopup", None)
-    if callable(postPopup):
-        with contextlib.suppress(RuntimeError):
-            postPopup()
+    _invoke_main_frame_popup("postPopup")
 
 
 @contextlib.contextmanager
