@@ -20,7 +20,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER_DIR = ROOT / "googleTtsForNvda" / "synthDrivers" / "googleTtsForNvda"
 DRIVER_PATH = DRIVER_DIR / "__init__.py"
-PROCESSING_PATH = DRIVER_DIR / "speech_processing.py"
 UNICODE_DATA_PATH = DRIVER_DIR / "unicode_data.py"
 _TEST_DRIVER_PACKAGE = "_google_tts_for_nvda_test_driver"
 _FRESH_IMPORT_COUNTER = itertools.count(1)
@@ -36,8 +35,12 @@ def _ensure_driver_package(packageName: str) -> ModuleType:
     return package
 
 
-def _test_driver_package() -> ModuleType:
+def ensure_test_driver_package() -> ModuleType:
+    """Return (creating if needed) the isolated package namespace for driver module imports."""
     return _ensure_driver_package(_TEST_DRIVER_PACKAGE)
+
+
+_test_driver_package = ensure_test_driver_package
 
 
 def load_module_from_path(qualname: str, path: Path) -> Any:
@@ -161,7 +164,6 @@ class FakeEngine:
         self.stop_calls = 0
         self.cancel_calls = 0
         self.preload_calls = 0
-        self._stop_event = threading.Event()
 
     @property
     def runtime_busy(self) -> bool:
@@ -197,7 +199,7 @@ class FakeEngine:
     def wait_until_ready(self, *, cancelEvent=None):
         pass
 
-    def send_fast_stop(self):
+    def send_fast_stop(self, expectedSessionId: str | None = None):
         pass
 
 
@@ -230,12 +232,12 @@ class FakeProcessManager:
         with self._lock:
             self._terminated = True
 
-    def stop_browser_process(self) -> None:
+    def stop_browser_process(self, *, removeProfile: bool = False) -> None:
         with self._lock:
             self._terminated = True
 
-    def browser_memory_usage(self) -> tuple[int, int]:
-        return (0, 0)
+    def browser_memory_usage(self) -> dict[str, int]:
+        return {"privateBytes": 0, "workingSetBytes": 0}
 
     def update_catalog(self, catalog: Any) -> None:
         self.catalog = catalog
@@ -279,6 +281,8 @@ def make_fake_bridge(
     b = bridge_module.ChromeTtsBridge.__new__(bridge_module.ChromeTtsBridge)
     b._lock = threading.RLock()
     b._connectionLock = threading.Lock()
+    b._engineRefLock = threading.Lock()
+    b._activeConnectCancelEvent = None
     b._cdp_client = cdp_client or FakeCdpClient()
     b._process_manager = process_manager or FakeProcessManager()
     b._engine = engine or FakeEngine()
@@ -325,7 +329,7 @@ class FakeHttpResponse:
 
 
 class FakeConf(dict[str, Any]):
-    """Lightweight dict-backed NVDA config.conf mock with spec and section caches."""
+    """Dict-backed NVDA config.conf mock with spec and section caches."""
 
     def __init__(
         self,

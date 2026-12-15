@@ -54,7 +54,7 @@ class InterpolateRateFactorTests(unittest.TestCase):
 
     def test_midpoint_interpolation(self) -> None:
         """Rate between two entries is linearly interpolated."""
-        # Between (60, 1.0) and (75, 0.7): rate 67.5 should give 0.85
+        # Between (60, 1.0) and (75, 0.7): rate 67 interpolates to 1.0 - (7/15)*0.3 = 0.86
         result = _interpolate_rate_factor(67, _BREAK_RATE_TABLE)
         self.assertAlmostEqual(0.86, result, places=2)
 
@@ -77,13 +77,13 @@ class BreakRateFactorTests(unittest.TestCase):
     def test_low_rate_returns_high_factor(self) -> None:
         """Low rates (slow speech) should get longer break factors."""
         result = _break_rate_factor(10)
-        self.assertGreaterEqual(result, _BREAK_RATE_FACTOR_MIN)
         self.assertGreaterEqual(result, 1.0)
+        self.assertLessEqual(result, _BREAK_RATE_FACTOR_MAX)
 
     def test_high_rate_returns_low_factor(self) -> None:
         """High rates (fast speech) should get shorter break factors."""
         result = _break_rate_factor(85)
-        self.assertLessEqual(result, _BREAK_RATE_FACTOR_MAX)
+        self.assertGreaterEqual(result, _BREAK_RATE_FACTOR_MIN)
         self.assertLessEqual(result, 1.0)
 
     def test_neutral_rate(self) -> None:

@@ -8,6 +8,7 @@ import shutil
 import stat as stat_module
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -206,12 +207,51 @@ def _load_persistent_verification_cache() -> dict[str, dict[str, object]]:
         return _persistentVerifiedPackageCache
 
 
+def write_utf8_text_atomically(
+    targetPath: Path,
+    payload: str,
+    *,
+    prefix: str,
+    retries: int = 3,
+) -> None:
+    """Write UTF-8 text via a temporary sibling file and atomic replace."""
+    targetPath.parent.mkdir(parents=True, exist_ok=True)
+    tmpPath: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=targetPath.parent,
+            prefix=prefix,
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmpPath = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        _clear_readonly_attr(targetPath)
+        maxAttempts = max(1, retries)
+        for attempt in range(maxAttempts):
+            try:
+                os.replace(tmpPath, targetPath)
+                tmpPath = None
+                break
+            except PermissionError:
+                if attempt >= maxAttempts - 1:
+                    raise
+                _clear_readonly_attr(targetPath)
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmpPath is not None:
+            with contextlib.suppress(OSError):
+                tmpPath.unlink()
+
+
 def _save_persistent_verification_cache() -> None:
     with _verificationCacheLock:
         if _persistentVerifiedPackageCache is None:
             return
         cachePath = _verification_cache_path()
-        cachePath.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "version": _VERIFICATION_CACHE_VERSION,
@@ -220,27 +260,10 @@ def _save_persistent_verification_cache() -> None:
             ensure_ascii=False,
             sort_keys=True,
         )
-        tmpPath: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=cachePath.parent,
-                prefix="verified_voices_",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                tmpPath = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-            _clear_readonly_attr(cachePath)
-            os.replace(tmpPath, cachePath)
-            tmpPath = None
+            write_utf8_text_atomically(cachePath, payload, prefix="verified_voices_")
         except OSError:
             log.debugWarning("Could not save Google TTS voice verification cache at %s.", cachePath, exc_info=True)
-            if tmpPath is not None:
-                with contextlib.suppress(OSError):
-                    tmpPath.unlink()
 
 
 def _persistent_entry_matches(entry: Any, package: VoicePackage, stat: os.stat_result) -> bool:
@@ -398,13 +421,13 @@ def _voice_files_by_name() -> dict[str, tuple[Path, os.stat_result]]:
                 continue
             if not stat_module.S_ISREG(stat.st_mode):
                 continue
-            files[entry.name] = (Path(entry.path), stat)
+            files[os.path.normcase(entry.name)] = (Path(entry.path), stat)
     return files
 
 
 def physically_installed_packages(catalog: VoiceCatalog) -> list[VoicePackage]:
     # Load persistent cache and state generations before scanning disk so concurrent
-    # download/import/remove operations invalidate stale results cleanly.
+    # download/import/remove operations invalidate stale results.
     with _verificationCacheLock:
         startGens = {package.id: _packageStateGenerations.get(package.id, 0) for package in catalog.packages}
         persistentCache = _load_persistent_verification_cache()
@@ -433,7 +456,7 @@ def physically_installed_packages(catalog: VoiceCatalog) -> list[VoicePackage]:
             expectedPath = package_file(package)
         except ValueError:
             continue
-        fileInfo = filesByName.get(expectedPath.name)
+        fileInfo = filesByName.get(os.path.normcase(expectedPath.name))
         if fileInfo is None:
             _evict_or_recheck(package, startGen)
             continue
@@ -519,11 +542,13 @@ def validate_package_catalog(catalog: VoiceCatalog) -> list[str]:
         if not package.url:
             warnings.append(f"Package '{package.id}' has no download URL.")
         for speakerDict in package.speakers:
-            speakerCode = speakerDict.get("speaker") or speakerDict.get("name") or speakerDict.get("id") or ""
-            if not speakerCode:
+            speakerCode = str(speakerDict.get("speaker") or "").strip()
+            speakerName = str(speakerDict.get("name") or "").strip()
+            speakerKey = speakerCode or speakerName
+            if not speakerKey:
                 warnings.append(f"Package '{package.id}' has a speaker with empty id.")
                 continue
-            speakerId = speakerCode if ":" in speakerCode else f"{package.id}:{speakerCode}"
+            speakerId = f"{package.id}:{speakerKey}"
             if speakerId in allSpeakerIds:
                 warnings.append(f"Duplicate speaker id '{speakerId}' in package '{package.id}'.")
             allSpeakerIds.add(speakerId)

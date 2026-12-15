@@ -148,8 +148,9 @@ class LanguageRedirectTests(unittest.TestCase):
         self.assertEqual("it-it", self.ld.redirect_language("it-ch", available))
 
     def test_redirect_prefers_explicit_over_root(self) -> None:
-        available = {"fr-fr", "fr-ca"}
-        self.assertIsNone(self.ld.redirect_language("fr-ca", available))
+        available = {"fr-be", "fr-fr"}
+        self.assertEqual("fr-fr", self.ld.redirect_language("fr-ca", available))
+        self.assertIsNone(self.ld.redirect_language("fr-ca", {"fr-fr", "fr-ca"}))
 
     # --- root-language fallback -----------------------------------------
 
@@ -668,7 +669,22 @@ class LanguageProfilesTests(unittest.TestCase):
         zwj_index = text.find("\u200d")
         self.assertGreater(zwj_index, 0)
         extended = segmenter._extend_cut_over_combining_marks(text, zwj_index, len(text))
-        self.assertGreater(extended, zwj_index)
+        self.assertEqual(text.index(" world"), extended)
+
+    def test_spelling_only_prefers_exact_preferred_regional_variant(self) -> None:
+        """Spelling-only utterances honor preferredLanguage when multiple regional variants share a root."""
+        segmented = self.language_profiles.segment_mixed_text(
+            "a b c d",
+            ["en-GB", "en-US", "vi-VN"],
+            preferredLanguage="en-US",
+        )
+        self.assertEqual([("a b c d", "en-US")], segmented)
+
+    def test_nvda_locale_maps_cmn_hant_hk_and_mo_to_zh_hk(self) -> None:
+        """3-part Traditional Hong Kong/Macau Mandarin tags map to zh_HK rather than zh_TW."""
+        self.assertEqual("zh_HK", self.language_utils.get_nvda_locale_for_language("cmn-Hant-HK"))
+        self.assertEqual("zh_HK", self.language_utils.get_nvda_locale_for_language("cmn-Hant-MO"))
+        self.assertEqual("zh_TW", self.language_utils.get_nvda_locale_for_language("cmn-Hant-TW"))
 
     def test_single_character_reading_detect_language(self) -> None:
         """Single letters, numbers, symbols, and punctuation route to preferredLanguage in detect_language."""
@@ -1277,6 +1293,39 @@ class LanguageProfilesTests(unittest.TestCase):
 
         with self.assertRaisesRegex(TypeError, "internal body type mismatch"):
             language_utils.call_compat(raises_type_error, 1, flag=True)
+
+    def test_spanish_redirects_to_es_us_and_preferred_regional_variant_tie_breaking(self) -> None:
+        # 1. Regional Spanish variants redirect to es-US (the bundled catalog locale) rather than es-MX.
+        for es_variant in ("es-ES", "es-AR", "es-CO", "es-MX", "es-419"):
+            self.assertEqual(
+                "es-US",
+                self.language_detector.redirect_language(es_variant, ["en-US", "es-US"]),
+                es_variant,
+            )
+
+        # 2. When multiple candidates share the same base root (e.g. en-GB and en-US), preferredLanguage wins ties.
+        self.assertEqual(
+            "en-US",
+            self.language_detector.detect_language(
+                "This is a clear English sentence for detection.",
+                ["en-GB", "en-US", "vi-VN"],
+                preferredLanguage="en-US",
+            ),
+        )
+        self.assertEqual(
+            "en-GB",
+            self.language_detector.detect_language(
+                "This is a clear English sentence for detection.",
+                ["en-US", "en-GB", "vi-VN"],
+                preferredLanguage="en-GB",
+            ),
+        )
+        segs = self.language_profiles.segment_mixed_text(
+            "Hello world",
+            ["en-GB", "en-US", "vi-VN"],
+            preferredLanguage="en-US",
+        )
+        self.assertEqual([("Hello world", "en-US")], segs)
 
 
 if __name__ == "__main__":

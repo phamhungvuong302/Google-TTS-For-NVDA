@@ -106,78 +106,79 @@ class DirectoryChangeWatcher:
     # ------------------------------------------------------------------
 
     def _ensure_kernel32(self) -> Any:
-        if self._kernel32 is not None:
+        with self._lock:
+            if self._kernel32 is not None:
+                return self._kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            # Configure prototypes only when testing/mocking non-WinDLL objects;
+            # for real WinDLL singletons, avoid mutating shared global .argtypes/.restype.
+            if not isinstance(kernel32, _WINDLL_TYPE):
+                kernel32.CreateEventW.argtypes = (
+                    wintypes.LPVOID,
+                    wintypes.BOOL,
+                    wintypes.BOOL,
+                    wintypes.LPCWSTR,
+                )
+                kernel32.CreateEventW.restype = wintypes.HANDLE
+                kernel32.SetEvent.argtypes = (wintypes.HANDLE,)
+                kernel32.SetEvent.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                kernel32.FindFirstChangeNotificationW.argtypes = (
+                    wintypes.LPCWSTR,
+                    wintypes.BOOL,
+                    wintypes.DWORD,
+                )
+                kernel32.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+                kernel32.FindNextChangeNotification.argtypes = (wintypes.HANDLE,)
+                kernel32.FindNextChangeNotification.restype = wintypes.BOOL
+                kernel32.FindCloseChangeNotification.argtypes = (wintypes.HANDLE,)
+                kernel32.FindCloseChangeNotification.restype = wintypes.BOOL
+                kernel32.WaitForMultipleObjects.argtypes = (
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.HANDLE),
+                    wintypes.BOOL,
+                    wintypes.DWORD,
+                )
+                kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+                self._kernel32 = kernel32
+                return kernel32
+
+            def _winfunc(restype: Any, *argtypes: Any) -> Any:
+                return ctypes.WINFUNCTYPE(restype, *argtypes, use_last_error=True)
+
+            class _Kernel32View:
+                CreateEventW = _winfunc(
+                    wintypes.HANDLE,
+                    wintypes.LPVOID,
+                    wintypes.BOOL,
+                    wintypes.BOOL,
+                    wintypes.LPCWSTR,
+                )(("CreateEventW", kernel32))
+                SetEvent = _winfunc(wintypes.BOOL, wintypes.HANDLE)(("SetEvent", kernel32))
+                CloseHandle = _winfunc(wintypes.BOOL, wintypes.HANDLE)(("CloseHandle", kernel32))
+                FindFirstChangeNotificationW = _winfunc(
+                    wintypes.HANDLE,
+                    wintypes.LPCWSTR,
+                    wintypes.BOOL,
+                    wintypes.DWORD,
+                )(("FindFirstChangeNotificationW", kernel32))
+                FindNextChangeNotification = _winfunc(wintypes.BOOL, wintypes.HANDLE)(
+                    ("FindNextChangeNotification", kernel32)
+                )
+                FindCloseChangeNotification = _winfunc(wintypes.BOOL, wintypes.HANDLE)(
+                    ("FindCloseChangeNotification", kernel32)
+                )
+                WaitForMultipleObjects = _winfunc(
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.HANDLE),
+                    wintypes.BOOL,
+                    wintypes.DWORD,
+                )(("WaitForMultipleObjects", kernel32))
+
+            self._kernel32 = _Kernel32View()
             return self._kernel32
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        # Configure prototypes only when testing/mocking non-WinDLL objects;
-        # for real WinDLL singletons, avoid mutating shared global .argtypes/.restype.
-        if not isinstance(kernel32, _WINDLL_TYPE):
-            kernel32.CreateEventW.argtypes = (
-                wintypes.LPVOID,
-                wintypes.BOOL,
-                wintypes.BOOL,
-                wintypes.LPCWSTR,
-            )
-            kernel32.CreateEventW.restype = wintypes.HANDLE
-            kernel32.SetEvent.argtypes = (wintypes.HANDLE,)
-            kernel32.SetEvent.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            kernel32.FindFirstChangeNotificationW.argtypes = (
-                wintypes.LPCWSTR,
-                wintypes.BOOL,
-                wintypes.DWORD,
-            )
-            kernel32.FindFirstChangeNotificationW.restype = wintypes.HANDLE
-            kernel32.FindNextChangeNotification.argtypes = (wintypes.HANDLE,)
-            kernel32.FindNextChangeNotification.restype = wintypes.BOOL
-            kernel32.FindCloseChangeNotification.argtypes = (wintypes.HANDLE,)
-            kernel32.FindCloseChangeNotification.restype = wintypes.BOOL
-            kernel32.WaitForMultipleObjects.argtypes = (
-                wintypes.DWORD,
-                ctypes.POINTER(wintypes.HANDLE),
-                wintypes.BOOL,
-                wintypes.DWORD,
-            )
-            kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
-            self._kernel32 = kernel32
-            return kernel32
-
-        def _winfunc(restype: Any, *argtypes: Any) -> Any:
-            return ctypes.WINFUNCTYPE(restype, *argtypes, use_last_error=True)
-
-        class _Kernel32View:
-            CreateEventW = _winfunc(
-                wintypes.HANDLE,
-                wintypes.LPVOID,
-                wintypes.BOOL,
-                wintypes.BOOL,
-                wintypes.LPCWSTR,
-            )(("CreateEventW", kernel32))
-            SetEvent = _winfunc(wintypes.BOOL, wintypes.HANDLE)(("SetEvent", kernel32))
-            CloseHandle = _winfunc(wintypes.BOOL, wintypes.HANDLE)(("CloseHandle", kernel32))
-            FindFirstChangeNotificationW = _winfunc(
-                wintypes.HANDLE,
-                wintypes.LPCWSTR,
-                wintypes.BOOL,
-                wintypes.DWORD,
-            )(("FindFirstChangeNotificationW", kernel32))
-            FindNextChangeNotification = _winfunc(wintypes.BOOL, wintypes.HANDLE)(
-                ("FindNextChangeNotification", kernel32)
-            )
-            FindCloseChangeNotification = _winfunc(wintypes.BOOL, wintypes.HANDLE)(
-                ("FindCloseChangeNotification", kernel32)
-            )
-            WaitForMultipleObjects = _winfunc(
-                wintypes.DWORD,
-                wintypes.DWORD,
-                ctypes.POINTER(wintypes.HANDLE),
-                wintypes.BOOL,
-                wintypes.DWORD,
-            )(("WaitForMultipleObjects", kernel32))
-
-        self._kernel32 = _Kernel32View()
-        return self._kernel32
 
     def _signal_stop_locked(self) -> None:
         stopHandle = self._stopHandle
@@ -270,7 +271,7 @@ class DirectoryChangeWatcher:
                         if 0 <= pathIndex < len(notificationPaths):
                             reason = f"watched directory changed: {notificationPaths[pathIndex]}"
                             if not kernel32.FindNextChangeNotification(notificationHandles[pathIndex]):
-                                # Close handles immediately so disappearing directories exit cleanly
+                                # Close handles immediately so disappearing directories exit
                                 # instead of re-waiting on a permanently signaled stale handle.
                                 self._close_notification_handles(kernel32, notificationHandles)
                                 notificationPaths = []

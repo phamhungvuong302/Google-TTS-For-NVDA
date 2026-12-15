@@ -63,6 +63,9 @@ _STARTUP_STDERR_SNIPPET_MAX_CHARS = 500
 BROWSER_WINDOW_HIDE_POLL_INTERVAL_SECONDS = 0.15
 STOP_EXPRESSION = "window.googleTtsForNvdaStop && window.googleTtsForNvdaStop()"
 LOCAL_CACHE_DIR_NAME = "googleTtsForNvda"
+_PROFILE_LOCK_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")
+_PROFILE_TRANSIENT_FILES = (*_PROFILE_LOCK_FILES, "DevToolsActivePort")
+_PROFILE_SIZE_CHECK_LOCK_FILES = ("lockfile", "SingletonLock")
 CHROME_PROFILE_DIR_NAME = "chromeProfiles"
 EDGE_PROFILE_DIR_NAME = "edgeProfiles"
 BRAVE_PROFILE_DIR_NAME = "braveProfiles"
@@ -344,31 +347,73 @@ def _append_stderr_detail(detail: str, stderrSnippet: str) -> str:
     return f"{detail} [stderr: {stderrSnippet}]"
 
 
+@functools.lru_cache(maxsize=1)
+def _win32_kernel32_control_apis() -> dict[str, Any]:
+    """Lazily build cached kernel32 Win32 process/thread control prototypes."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+        _fields_ = [
+            ("Version", wintypes.DWORD),
+            ("ControlMask", wintypes.DWORD),
+            ("StateMask", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    openThread = ctypes.WINFUNCTYPE(
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    )(("OpenThread", kernel32))
+    cancelSyncIo = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE)(("CancelSynchronousIo", kernel32))
+    openProcess = ctypes.WINFUNCTYPE(
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    )(("OpenProcess", kernel32))
+    setPriorityClass = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    )(("SetPriorityClass", kernel32))
+    closeHandle = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE)(("CloseHandle", kernel32))
+    setProcessInformation = None
+    if hasattr(kernel32, "SetProcessInformation"):
+        setProcessInformation = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        )(("SetProcessInformation", kernel32))
+    return {
+        "openThread": openThread,
+        "cancelSyncIo": cancelSyncIo,
+        "openProcess": openProcess,
+        "setPriorityClass": setPriorityClass,
+        "closeHandle": closeHandle,
+        "setProcessInformation": setProcessInformation,
+        "powerThrottlingState": PROCESS_POWER_THROTTLING_STATE,
+    }
+
+
 def _cancel_thread_sync_io(nativeThreadId: int) -> bool:
     """Cancel a pending synchronous I/O call (e.g. ReadFile on a pipe) on a Windows thread."""
     if os.name != "nt" or nativeThreadId <= 0:
         return False
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        openThread = ctypes.WINFUNCTYPE(
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.BOOL,
-            wintypes.DWORD,
-        )(("OpenThread", kernel32))
-        cancelSyncIo = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE)(("CancelSynchronousIo", kernel32))
-        closeHandle = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE)(("CloseHandle", kernel32))
+        apis = _win32_kernel32_control_apis()
         THREAD_TERMINATE = 0x0001
-        handle = openThread(THREAD_TERMINATE, False, int(nativeThreadId))
+        handle = apis["openThread"](THREAD_TERMINATE, False, int(nativeThreadId))
         if not handle:
             return False
         try:
-            return bool(cancelSyncIo(handle))
+            return bool(apis["cancelSyncIo"](handle))
         finally:
-            closeHandle(handle)
+            apis["closeHandle"](handle)
     except Exception:
         return False
 
@@ -939,48 +984,18 @@ def _elevate_chrome_priority(processId: int) -> None:
         return
     try:
         import ctypes
-        from ctypes import wintypes
 
         ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
         PROCESS_POWER_THROTTLING = 4
         PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
 
-        class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
-            _fields_ = [
-                ("Version", wintypes.DWORD),
-                ("ControlMask", wintypes.DWORD),
-                ("StateMask", wintypes.DWORD),
-            ]
-
-        kernel32 = ctypes.windll.kernel32
-        openProcess = ctypes.WINFUNCTYPE(
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.BOOL,
-            wintypes.DWORD,
-        )(("OpenProcess", kernel32))
-        setPriorityClass = ctypes.WINFUNCTYPE(
-            wintypes.BOOL,
-            wintypes.HANDLE,
-            wintypes.DWORD,
-        )(("SetPriorityClass", kernel32))
-        closeHandle = ctypes.WINFUNCTYPE(
-            wintypes.BOOL,
-            wintypes.HANDLE,
-        )(("CloseHandle", kernel32))
-
-        setProcessInformation = None
-        if hasattr(kernel32, "SetProcessInformation"):
-            setProcessInformation = ctypes.WINFUNCTYPE(
-                wintypes.BOOL,
-                wintypes.HANDLE,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                wintypes.DWORD,
-            )(("SetProcessInformation", kernel32))
-
-        throttlingState = PROCESS_POWER_THROTTLING_STATE(
+        apis = _win32_kernel32_control_apis()
+        openProcess = apis["openProcess"]
+        setPriorityClass = apis["setPriorityClass"]
+        closeHandle = apis["closeHandle"]
+        setProcessInformation = apis["setProcessInformation"]
+        throttlingState = apis["powerThrottlingState"](
             PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             0,
@@ -1192,33 +1207,24 @@ def _registry_app_paths(executableName: str) -> list[str]:
     return paths
 
 
+_BROWSER_RUNTIME_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    BROWSER_RUNTIME_EDGE: ("msedge.exe", "EDGE_PATH", ("Microsoft", "Edge", "Application")),
+    BROWSER_RUNTIME_BRAVE: ("brave.exe", "BRAVE_PATH", ("BraveSoftware", "Brave-Browser", "Application")),
+    BROWSER_RUNTIME_CHROME: ("chrome.exe", "CHROME_PATH", ("Google", "Chrome", "Application")),
+}
+
+
 def _browser_candidates(runtime: str) -> list[str]:
     runtime = _normalize_browser_runtime(runtime)
+    executableName, envVar, relativeDir = _BROWSER_RUNTIME_SPECS[runtime]
+    exeStem = executableName.removesuffix(".exe")
     roots = _win_program_roots()
-    if runtime == BROWSER_RUNTIME_EDGE:
-        executableName = "msedge.exe"
-        envPath = os.environ.get("EDGE_PATH", "")
-        commonPaths = [
-            *[str(root / "Microsoft" / "Edge" / "Application" / executableName) for root in roots],
-            shutil.which("msedge.exe") or "",
-            shutil.which("msedge") or "",
-        ]
-    elif runtime == BROWSER_RUNTIME_BRAVE:
-        executableName = "brave.exe"
-        envPath = os.environ.get("BRAVE_PATH", "")
-        commonPaths = [
-            *[str(root / "BraveSoftware" / "Brave-Browser" / "Application" / executableName) for root in roots],
-            shutil.which("brave.exe") or "",
-            shutil.which("brave") or "",
-        ]
-    else:
-        executableName = "chrome.exe"
-        envPath = os.environ.get("CHROME_PATH", "")
-        commonPaths = [
-            *[str(root / "Google" / "Chrome" / "Application" / executableName) for root in roots],
-            shutil.which("chrome.exe") or "",
-            shutil.which("chrome") or "",
-        ]
+    envPath = os.environ.get(envVar, "")
+    commonPaths = [
+        *[str(root.joinpath(*relativeDir, executableName)) for root in roots],
+        shutil.which(executableName) or "",
+        shutil.which(exeStem) or "",
+    ]
     return [envPath, *_registry_app_paths(executableName), *commonPaths]
 
 
@@ -1499,35 +1505,8 @@ class BrowserProcessManager:
 
     def _write_runtime_voices_json(self) -> None:
         runtimeDir = voice_store.data_root() / "runtime"
-        runtimeDir.mkdir(parents=True, exist_ok=True)
         payload = self.catalog.to_runtime_json()
-        tmpPath: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=runtimeDir,
-                prefix="voices_",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                tmpPath = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-            targetPath = runtimeDir / "voices.json"
-            for attempt in range(3):
-                try:
-                    os.replace(tmpPath, targetPath)
-                    tmpPath = None
-                    break
-                except PermissionError:
-                    if attempt >= 2:
-                        raise
-                    time.sleep(0.02 * (attempt + 1))
-        finally:
-            if tmpPath is not None:
-                with suppress(OSError):
-                    tmpPath.unlink()
+        voice_store.write_utf8_text_atomically(runtimeDir / "voices.json", payload, prefix="voices_", retries=3)
 
     def start_server(self) -> int:
         with self._lock:
@@ -1596,6 +1575,7 @@ class BrowserProcessManager:
             self._stop_browser_process(removeProfile=removeProfile)
 
     def _prepare_browser_start(self, cancelEvent: threading.Event | None = None) -> bool:
+        _raise_if_cancelled(cancelEvent)
         self.start_server()
         if self._chromeProcess is not None and self._chromeProcess.poll() is None:
             if self._debugPort is not None and self._serverPort is not None:
@@ -1645,8 +1625,6 @@ class BrowserProcessManager:
         for usePersistentProfile in (True, False):
             profileDir = self._get_browser_profile_dir(browserRuntime, usePersistentProfile, cancelEvent)
             devToolsFile = profileDir / "DevToolsActivePort"
-            with suppress(FileNotFoundError):
-                devToolsFile.unlink()
             pageUrl = self._page_url()
             args = [
                 browserPath,
@@ -1675,6 +1653,18 @@ class BrowserProcessManager:
                 pageUrl,
             ]
             try:
+                try:
+                    devToolsFile.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    if usePersistentProfile:
+                        profileErr = _browser_profile_in_use_error(
+                            context=_browser_attempt_context(browserRuntime, True),
+                        )
+                        _append_technical_detail(profileErr, f"Could not clear DevToolsActivePort: {exc}")
+                        raise profileErr from exc
+                    raise
                 oldStderrCapture = getattr(self, "_stderrCapture", None)
                 if oldStderrCapture is not None:
                     oldStderrCapture.close()
@@ -1860,6 +1850,8 @@ class BrowserProcessManager:
                     raise
                 except Exception as exc:
                     lastError = exc
+                    if isinstance(skipRuntimes, set):
+                        skipRuntimes.add(_normalize_browser_runtime(browserRuntime))
                     failureSummaries.append(_format_runtime_failure_detail(browserRuntime, exc))
                     self._stop_browser_process(removeProfile=not self._profileIsPersistent)
                     self._log_browser_runtime_failure(browserRuntime, exc, index < len(choices) - 1)
@@ -1916,7 +1908,7 @@ class BrowserProcessManager:
         reused = profileDir.exists()
         profileDir.mkdir(parents=True, exist_ok=True)
         if not usePersistentProfile:
-            for lockName in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+            for lockName in _PROFILE_LOCK_FILES:
                 with suppress(OSError):
                     (profileDir / lockName).unlink()
         with suppress(OSError):
@@ -2008,7 +2000,7 @@ class BrowserProcessManager:
                 profileReset = totalSize > PERSISTENT_PROFILE_MAX_BYTES
                 if profileReset:
                     lockHeld = False
-                    for lockName in ("lockfile", "SingletonLock"):
+                    for lockName in _PROFILE_SIZE_CHECK_LOCK_FILES:
                         lockPath = persistent / lockName
                         if lockPath.exists():
                             try:
@@ -2029,6 +2021,14 @@ class BrowserProcessManager:
             except OSError:
                 pass
 
+    def _detach_chrome_profile(self) -> tuple[Path | None, bool]:
+        profileDir = self._profileDir
+        profileIsPersistent = self._profileIsPersistent
+        self._profileDir = None
+        self._profileRuntime = None
+        self._profileIsPersistent = False
+        return profileDir, profileIsPersistent
+
     def _release_chrome_profile(self, *, cleanupLockFiles: bool = True) -> None:
         """Release the profile directory reference without deleting it.
 
@@ -2037,11 +2037,7 @@ class BrowserProcessManager:
         transient files (lock files, DevToolsActivePort) are cleaned up unless
         another browser process owns the persistent profile.
         """
-        profileDir = self._profileDir
-        profileIsPersistent = self._profileIsPersistent
-        self._profileDir = None
-        self._profileRuntime = None
-        self._profileIsPersistent = False
+        profileDir, profileIsPersistent = self._detach_chrome_profile()
         if profileDir is None:
             return
         if not profileIsPersistent:
@@ -2050,16 +2046,13 @@ class BrowserProcessManager:
             return
         if not cleanupLockFiles:
             return
-        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile", "DevToolsActivePort"):
+        for name in _PROFILE_TRANSIENT_FILES:
             with suppress(OSError):
                 (profileDir / name).unlink()
 
     def _remove_chrome_profile(self) -> None:
         """Fully delete the profile directory (used on browser startup failure)."""
-        profileDir = self._profileDir
-        self._profileDir = None
-        self._profileRuntime = None
-        self._profileIsPersistent = False
+        profileDir, _ = self._detach_chrome_profile()
         if profileDir is None:
             return
         try:
@@ -2377,17 +2370,45 @@ class WasmTtsEngineBridge:
         self.catalog = catalog
         self._lastStopSentAt = 0.0
         self._stopLock = threading.Lock()
+        self._activeOperationSeq = 0
         self._runtimeBusyLock = threading.Lock()
-        self._runtimeBusy = False
+        self._runtimeBusyCount = 0
+        self._activeSpeakCount = 0
+        self._activePreloadCancelEvents: set[threading.Event] = set()
+
+    @property
+    def _runtimeBusy(self) -> bool:
+        return self._runtimeBusyCount > 0
+
+    @_runtimeBusy.setter
+    def _runtimeBusy(self, value: bool) -> None:
+        self._runtimeBusyCount = 1 if value else 0
 
     @property
     def runtime_busy(self) -> bool:
         with self._runtimeBusyLock:
-            return self._runtimeBusy
+            return self._runtimeBusyCount > 0
 
     def _set_runtime_busy(self, busy: bool) -> None:
         with self._runtimeBusyLock:
-            self._runtimeBusy = busy
+            if busy:
+                self._runtimeBusyCount += 1
+            else:
+                self._runtimeBusyCount = max(0, self._runtimeBusyCount - 1)
+
+    def _begin_operation(self) -> int:
+        with self._stopLock:
+            self._activeOperationSeq += 1
+            self._lastStopSentAt = 0.0
+            return self._activeOperationSeq
+
+    def _send_fast_stop_for_operation(self, operationSeq: int, expectedSessionId: str | None = None) -> None:
+        if not self._cdp.is_connected():
+            return
+        with self._stopLock:
+            if self._activeOperationSeq != operationSeq:
+                return
+            self._send_fast_stop_locked(expectedSessionId)
 
     def enable_cdp_domains(self, cancelEvent: threading.Event | None = None) -> None:
         self._cdp.request("Runtime.enable", timeout=15, cancelEvent=cancelEvent)
@@ -2448,16 +2469,26 @@ class WasmTtsEngineBridge:
     def preload_voice(self, options: dict[str, Any], cancelEvent: threading.Event | None = None) -> dict[str, Any]:
         self._require_installed_package(options)
         _raise_if_cancelled(cancelEvent)
+        localCancel = threading.Event()
+        with self._runtimeBusyLock:
+            if self._activeSpeakCount > 0:
+                raise CdpCancelled()
+            _raise_if_cancelled(cancelEvent)
+            self._runtimeBusyCount += 1
+            self._activePreloadCancelEvents.add(localCancel)
+            opSeq = self._begin_operation()
+        effectiveCancel: Any = (
+            _CompositeCancelEvent(cancelEvent, localCancel) if cancelEvent is not None else localCancel
+        )
+        sessionId = f"preload-{time.monotonic_ns()}"
         payload = {
-            "sessionId": f"preload-{time.monotonic_ns()}",
+            "sessionId": sessionId,
             "voiceName": options["voiceName"],
             "lang": options["lang"],
             "text": str(options.get("warmupText") or " "),
         }
-        with self._stopLock:
-            self._lastStopSentAt = 0.0
-        self._set_runtime_busy(True)
         try:
+            _raise_if_cancelled(effectiveCancel)
             response = self._cdp.request(
                 "Runtime.evaluate",
                 {
@@ -2468,11 +2499,13 @@ class WasmTtsEngineBridge:
                     "timeout": 60000,
                 },
                 timeout=70,
-                cancelEvent=cancelEvent,
-                onCancelCallback=self.send_fast_stop,
+                cancelEvent=effectiveCancel,
+                onCancelCallback=lambda: self._send_fast_stop_for_operation(opSeq, sessionId),
             )
         finally:
-            self._set_runtime_busy(False)
+            with self._runtimeBusyLock:
+                self._activePreloadCancelEvents.discard(localCancel)
+                self._runtimeBusyCount = max(0, self._runtimeBusyCount - 1)
         value = ((response.get("result") or {}).get("result") or {}).get("value")
         return value if isinstance(value, dict) else {"success": True}
 
@@ -2623,10 +2656,15 @@ class WasmTtsEngineBridge:
                 fail_speech_event(detail)
 
         expression = f"window.googleTtsForNvdaSpeak({json.dumps(payload, ensure_ascii=False)})"
-        with self._stopLock:
-            self._lastStopSentAt = 0.0
-        self._set_runtime_busy(True)
+        with self._runtimeBusyLock:
+            _raise_if_cancelled(cancelEvent)
+            self._activeSpeakCount += 1
+            self._runtimeBusyCount += 1
+            for preloadCancel in tuple(self._activePreloadCancelEvents):
+                preloadCancel.set()
+            opSeq = self._begin_operation()
         try:
+            _raise_if_cancelled(cancelEvent)
             response = self._cdp.request(
                 "Runtime.evaluate",
                 {
@@ -2639,7 +2677,7 @@ class WasmTtsEngineBridge:
                 timeout=130,
                 eventHandler=handle_event,
                 cancelEvent=cancelEvent,
-                onCancelCallback=self.send_fast_stop,
+                onCancelCallback=lambda: self._send_fast_stop_for_operation(opSeq, sessionId),
             )
         except CdpCancelled:
             raise
@@ -2648,7 +2686,9 @@ class WasmTtsEngineBridge:
                 exc.audioStarted = True
             raise
         finally:
-            self._set_runtime_busy(False)
+            with self._runtimeBusyLock:
+                self._activeSpeakCount = max(0, self._activeSpeakCount - 1)
+                self._runtimeBusyCount = max(0, self._runtimeBusyCount - 1)
         result = (response.get("result") or {}).get("result") or {}
         if result.get("subtype") == "error":
             detail = str(result.get("description") or "Browser speech evaluation failed.")
@@ -2685,22 +2725,30 @@ class WasmTtsEngineBridge:
             return value
         return state
 
-    def send_fast_stop(self) -> None:
+    def _send_fast_stop_locked(self, expectedSessionId: str | None = None) -> None:
+        now = time.monotonic()
+        if now - self._lastStopSentAt < 0.02:
+            return
+        self._lastStopSentAt = now
+        expression = (
+            f"window.googleTtsForNvdaStop && window.googleTtsForNvdaStop({json.dumps(expectedSessionId)})"
+            if expectedSessionId
+            else STOP_EXPRESSION
+        )
+        self._cdp.send_command_async(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "awaitPromise": False,
+                "returnByValue": True,
+            },
+        )
+
+    def send_fast_stop(self, expectedSessionId: str | None = None) -> None:
         if not self._cdp.is_connected():
             return
         with self._stopLock:
-            now = time.monotonic()
-            if now - self._lastStopSentAt < 0.02:
-                return
-            self._lastStopSentAt = now
-            self._cdp.send_command_async(
-                "Runtime.evaluate",
-                {
-                    "expression": STOP_EXPRESSION,
-                    "awaitPromise": False,
-                    "returnByValue": True,
-                },
-            )
+            self._send_fast_stop_locked(expectedSessionId)
 
     def stop_runtime(self) -> None:
         try:
@@ -2744,13 +2792,16 @@ class ChromeTtsBridge:
         self._lock = threading.RLock()
         self._connectionLock = threading.Lock()
         self._activeConnectCancelEvent: threading.Event | None = None
+        self._lifecycleEpoch = 0
+        self._reset_recycle_state()
+
+    def _reset_recycle_state(self) -> None:
         self._needsRecycle = False
         self._recycleUrgent = False
         self._recycleReason = ""
         self._lastMemoryCheckAt = 0.0
         self._runtimeReadyAt = 0.0
         self._highMemorySampleCount = 0
-        self._lifecycleEpoch = 0
 
     def _set_engine_locked(self, engine: WasmTtsEngineBridge) -> None:
         engineRefLock = getattr(self, "_engineRefLock", None)
@@ -2851,12 +2902,7 @@ class ChromeTtsBridge:
         self._cdp_client.close()
         self._process_manager.terminate()
         self._set_engine_locked(WasmTtsEngineBridge(self._cdp_client, self.catalog))
-        self._needsRecycle = False
-        self._recycleUrgent = False
-        self._recycleReason = ""
-        self._lastMemoryCheckAt = 0.0
-        self._runtimeReadyAt = 0.0
-        self._highMemorySampleCount = 0
+        self._reset_recycle_state()
 
     def maybe_recycle_runtime(self, *, allowIdleRecycle: bool = True, checkMemory: bool = True) -> bool:
         with self._lock:
@@ -2895,7 +2941,7 @@ class ChromeTtsBridge:
                 self.maybe_recycle_runtime(allowIdleRecycle=True, checkMemory=False)
 
     def safe_for_standby_release(self) -> bool:
-        """Return whether standby may safely keep and reuse this runtime."""
+        """Return whether standby may keep and reuse this runtime."""
         with self._lock:
             return not self._needsRecycle and not self._engine.runtime_busy and self._cdp_client.is_connected()
 
@@ -2990,7 +3036,10 @@ class ChromeTtsBridge:
                     return
                 except CdpCancelled:
                     with self._lock:
-                        if getattr(self, "_lifecycleEpoch", 0) == startEpoch:
+                        if getattr(self, "_lifecycleEpoch", 0) != startEpoch:
+                            cdpClient.close()
+                            processManager.terminate()
+                        else:
                             cdpClient.close()
                             currentGetter = getattr(processManager, "chrome_process", None)
                             currentProc = currentGetter() if callable(currentGetter) else currentGetter
@@ -3021,10 +3070,10 @@ class ChromeTtsBridge:
                                 _append_technical_detail(exc, f"[stderr: {stderrSnippet}]")
                     with self._lock:
                         epochChanged = getattr(self, "_lifecycleEpoch", 0) != startEpoch
+                        cdpClient.close()
                         if not epochChanged:
-                            cdpClient.close()
                             runtime = runtime or processManager.profile_runtime
-                            processManager.terminate()
+                        processManager.terminate()
                     if epochChanged or effectiveCancelEvent.is_set():
                         raise CdpCancelled() from None
                     if gotWebsocketUrl and runtime:

@@ -12,7 +12,7 @@ import unicodedata
 from collections.abc import Callable, Collection
 from typing import Any
 
-from .language_utils import canonical_language_root, language_root
+from .language_utils import canonical_language_root, language_root, normalize_language
 from .unicode_data import (
     CLDR_ACTIVE_CURRENCIES,
     CLDR_UNIT_SYMBOLS,
@@ -636,9 +636,18 @@ def is_spelling_only_text(text: str) -> bool:
     return hasLetters
 
 
-def _candidate_roots_map(candidateLanguages: list[str]) -> dict[str, str]:
+def _candidate_roots_map(
+    candidateLanguages: list[str],
+    preferredLanguage: str | None = None,
+) -> dict[str, str]:
     """Map language roots to their highest-priority candidate locale."""
     roots: dict[str, str] = {}
+    if preferredLanguage:
+        prefKey = normalize_language(preferredLanguage)
+        for cand in candidateLanguages:
+            if normalize_language(cand) == prefKey:
+                roots.setdefault(language_root(cand), cand)
+                break
     for cand in candidateLanguages:
         roots.setdefault(language_root(cand), cand)
     return roots
@@ -717,7 +726,7 @@ def segment_mixed_text(
         lang = candidateLanguages[0] if candidateLanguages else (defaultLanguage or preferredLanguage)
         return [(normalizedText, lang)]
 
-    candidateRoots = _candidate_roots_map(candidateLanguages)
+    candidateRoots = _candidate_roots_map(candidateLanguages, preferredLanguage)
     prefRoot = language_root(preferredLanguage)
 
     # Single character reading (when not part of a multi-item utterance with an active defaultLanguage):
@@ -833,9 +842,17 @@ def segment_mixed_text(
         r for r in candidateRoots if "Latin" in SUPPORTED_LANGUAGE_SCRIPTS.get(canonical_language_root(r), ())
     ]
     latinCandidates = [cand for cand in candidateLanguages if language_root(cand) in latinCandidateRoots]
+    preferredExact = (
+        next(
+            (cand for cand in candidateLanguages if normalize_language(cand) == normalize_language(preferredLanguage)),
+            None,
+        )
+        if preferredLanguage
+        else None
+    )
     preferredLatin = (
-        preferredLanguage
-        if preferredLanguage in latinCandidates
+        preferredExact
+        if preferredExact in latinCandidates
         else candidateRoots.get(prefRoot)
         if prefRoot in latinCandidateRoots
         else None
@@ -870,15 +887,24 @@ def segment_mixed_text(
                 clauseText = " ".join(clauseWords)
                 exemplarWinner = latin_exemplar_signal(clauseText, latinCandidateRoots)
                 if exemplarWinner and exemplarWinner in candidateRoots:
-                    latinTarget = candidateRoots[exemplarWinner]
-                elif spellingOnlyUtterance and prefRoot in candidateRoots:
-                    latinTarget = candidateRoots[prefRoot]
+                    latinTarget = (
+                        preferredLatin
+                        if exemplarWinner == prefRoot and preferredLatin
+                        else candidateRoots[exemplarWinner]
+                    )
+                elif spellingOnlyUtterance and (preferredExact or prefRoot in candidateRoots):
+                    latinTarget = preferredExact or candidateRoots[prefRoot]
                 elif nonEnViLatin:
                     from . import language_detector
 
+                    orderedLatinCandidates = (
+                        [preferredLatin, *[c for c in latinCandidates if c != preferredLatin]]
+                        if preferredLatin in latinCandidates
+                        else latinCandidates
+                    )
                     detectedLatin = language_detector.detect_language(
                         clauseText,
-                        latinCandidates,
+                        orderedLatinCandidates,
                         preferredLanguage=None,
                     )
                     latinTarget = detectedLatin or preferredLatin or candidateRoots.get("en") or latinCandidates[0]

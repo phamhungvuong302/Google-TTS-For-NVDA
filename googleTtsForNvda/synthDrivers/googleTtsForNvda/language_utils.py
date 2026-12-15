@@ -259,7 +259,7 @@ def get_nvda_locale_for_language(lang_code: str | None) -> str:
     lowerLanguage = normalize_language(languageText)
     if lowerLanguage in _SPECIAL_NVDA_LOCALES_LOWER:
         return _SPECIAL_NVDA_LOCALES_LOWER[lowerLanguage]
-    if lowerLanguage.startswith(("cmn-hk", "cmn-mo")):
+    if lowerLanguage.startswith(("cmn-hk", "cmn-mo", "cmn-hant-hk", "cmn-hant-mo")):
         return "zh_HK"
     if lowerLanguage.startswith(("cmn-tw", "cmn-hant")):
         return "zh_TW"
@@ -566,7 +566,8 @@ def show_message_box(
             dialogType = dialogTypeEnum.STANDARD
         buttons: list[Any] = []
         cancelDefault = bool(
-            (style & int(getattr(wx, "CANCEL_DEFAULT", 0)))
+            (style & int(getattr(wx, "CANCEL", 0)))
+            and (style & int(getattr(wx, "CANCEL_DEFAULT", 0)))
             and not ((style & int(getattr(wx, "NO", 0))) and (style & int(getattr(wx, "NO_DEFAULT", 0))))
         )
         if style & (int(getattr(wx, "YES", 0)) | int(getattr(wx, "NO", 0))):

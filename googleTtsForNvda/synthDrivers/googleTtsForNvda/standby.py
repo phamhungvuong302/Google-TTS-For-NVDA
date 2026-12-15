@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -122,18 +123,39 @@ def _speakers_by_package(catalog: VoiceCatalog) -> dict[str, list[Any]]:
     return grouped
 
 
-def _speakers_for_language(catalog: VoiceCatalog, language: str | None) -> list[Any]:
+def _speakers_for_language_map(
+    speakersByLanguage: dict[str, list[Any]],
+    language: str | None,
+) -> list[Any]:
     if not language:
         return []
-    speakersByLanguage = catalog.voices_by_language()
     speakers = speakersByLanguage.get(language)
     if speakers is not None:
         return list(speakers)
+    normalizedLanguage = language_utils.normalize_language(language)
+    if normalizedLanguage:
+        for speakerLanguage, languageSpeakers in speakersByLanguage.items():
+            if language_utils.normalize_language(speakerLanguage) == normalizedLanguage:
+                return list(languageSpeakers)
+        aliasCandidates = set(language_detector._subtag_alias_candidates(normalizedLanguage))
+        if aliasCandidates:
+            aliasMatches: list[Any] = []
+            for speakerLanguage, languageSpeakers in speakersByLanguage.items():
+                if language_utils.normalize_language(speakerLanguage) in aliasCandidates:
+                    aliasMatches.extend(languageSpeakers)
+            if aliasMatches:
+                return aliasMatches
     matches: list[Any] = []
     for speakerLanguage, languageSpeakers in speakersByLanguage.items():
         if language_detector.language_matches(speakerLanguage, language):
             matches.extend(languageSpeakers)
     return matches
+
+
+def _speakers_for_language(catalog: VoiceCatalog, language: str | None) -> list[Any]:
+    if not language:
+        return []
+    return _speakers_for_language_map(catalog.voices_by_language(), language)
 
 
 def _available_languages(catalog: VoiceCatalog) -> list[str]:
@@ -221,6 +243,9 @@ def _auto_language_profile_for_language(language: str | None) -> dict[str, Any]:
     profile = profiles.get(languageKey)
     if profile is not None:
         return profile
+    matchedKey = language_detector._candidate_for_language(languageKey, list(profiles))
+    if matchedKey is not None:
+        return profiles[matchedKey]
     languageKeys = language_detector.language_match_keys(languageKey)
     for profileLanguage, profile in profiles.items():
         if language_detector.language_match_keys(profileLanguage).intersection(languageKeys):
@@ -314,15 +339,39 @@ def _voice_matches_language(catalog: VoiceCatalog, voice: str, language: str | N
     return language_detector.language_matches(voiceLanguage, language)
 
 
-def _voice_for_language(catalog: VoiceCatalog, language: str | None, fallbackVoice: str) -> str:
+def _voice_for_language(
+    catalog: VoiceCatalog,
+    language: str | None,
+    fallbackVoice: str,
+    *,
+    speakersByLanguage: dict[str, list[Any]] | None = None,
+    availableLanguages: set[str] | None = None,
+    defaultVoice: str | None = None,
+) -> str:
+    languageMap = catalog.voices_by_language() if speakersByLanguage is None else speakersByLanguage
     if not language:
-        return _speaker_for_voice_or_language(catalog, fallbackVoice)
+        return _speaker_for_voice_or_language(
+            catalog,
+            fallbackVoice,
+            speakersByLanguage=languageMap,
+            defaultVoice=defaultVoice,
+        )
     normalizedLanguage = language_utils.normalize_language(language)
     if not normalizedLanguage:
-        return _speaker_for_voice_or_language(catalog, fallbackVoice)
-    fallbackVoice = _speaker_for_voice_or_language(catalog, fallbackVoice)
+        return _speaker_for_voice_or_language(
+            catalog,
+            fallbackVoice,
+            speakersByLanguage=languageMap,
+            defaultVoice=defaultVoice,
+        )
+    fallbackVoice = _speaker_for_voice_or_language(
+        catalog,
+        fallbackVoice,
+        speakersByLanguage=languageMap,
+        defaultVoice=defaultVoice,
+    )
     if not fallbackVoice:
-        for speaker in _speakers_for_language(catalog, normalizedLanguage):
+        for speaker in _speakers_for_language_map(languageMap, normalizedLanguage):
             return speaker.id
         return ""
     try:
@@ -331,31 +380,40 @@ def _voice_for_language(catalog: VoiceCatalog, language: str | None, fallbackVoi
         fallbackSpeaker = None
     if fallbackSpeaker is not None and language_detector.language_matches(fallbackSpeaker.language, normalizedLanguage):
         return fallbackVoice
-    for speaker in _speakers_for_language(catalog, normalizedLanguage):
+    for speaker in _speakers_for_language_map(languageMap, normalizedLanguage):
         return speaker.id
     # Language redirect: map unsupported locale to best available alternative.
-    availableLanguages = set(catalog.voices_by_language())
-    redirected = language_detector.redirect_language(normalizedLanguage, availableLanguages)
+    knownLanguages = set(languageMap) if availableLanguages is None else availableLanguages
+    redirected = language_detector.redirect_language(normalizedLanguage, knownLanguages)
     if redirected:
-        for speaker in _speakers_for_language(catalog, redirected):
+        for speaker in _speakers_for_language_map(languageMap, redirected):
             return speaker.id
     rootLanguage = normalizedLanguage.split("-", 1)[0]
     if fallbackSpeaker is not None and language_utils.language_root(fallbackSpeaker.language) == rootLanguage:
         return fallbackVoice
-    for languageKey, speakers in catalog.voices_by_language().items():
+    for languageKey, speakers in languageMap.items():
         if language_utils.language_root(languageKey) == rootLanguage:
             return speakers[0].id
     return fallbackVoice
 
 
-def _speaker_for_voice_or_language(catalog: VoiceCatalog, value: str | None) -> str:
+def _speaker_for_voice_or_language(
+    catalog: VoiceCatalog,
+    value: str | None,
+    *,
+    speakersByLanguage: dict[str, list[Any]] | None = None,
+    defaultVoice: str | None = None,
+) -> str:
     if value:
         try:
             return catalog.speaker_for_voice(value).id
         except Exception:
             pass
-        for speaker in _speakers_for_language(catalog, value):
+        languageMap = catalog.voices_by_language() if speakersByLanguage is None else speakersByLanguage
+        for speaker in _speakers_for_language_map(languageMap, value):
             return speaker.id
+    if defaultVoice is not None:
+        return defaultVoice
     return catalog.speakers[0].id if catalog.speakers else ""
 
 
@@ -399,6 +457,9 @@ def _warmup_voice_ids_for_voice(
     catalog: VoiceCatalog,
     voiceId: str,
     seenPackages: set[str] | None = None,
+    *,
+    speakersByPackage: dict[str, list[Any]] | None = None,
+    logLabel: str = "standby preload",
 ) -> list[str]:
     if seenPackages is None:
         seenPackages = set()
@@ -406,55 +467,59 @@ def _warmup_voice_ids_for_voice(
         speaker = catalog.speaker_for_voice(voiceId)
         package = catalog.package_for_voice(voiceId)
     except Exception:
-        log.debugWarning("Could not resolve Google TTS standby preload voice %s.", voiceId, exc_info=True)
+        log.debugWarning("Could not resolve Google TTS %s voice %s.", logLabel, voiceId, exc_info=True)
         return []
     if package.id in seenPackages:
         return []
     seenPackages.add(package.id)
     voiceIds: list[str] = []
     if package.dependentVoiceId:
+        packageMap = _speakers_by_package(catalog) if speakersByPackage is None else speakersByPackage
         dependencyVoiceId = _voice_id_for_package(
             catalog,
-            _speakers_by_package(catalog),
+            packageMap,
             package.dependentVoiceId,
             speaker.speaker,
         )
         if dependencyVoiceId:
-            voiceIds.extend(_warmup_voice_ids_for_voice(catalog, dependencyVoiceId, seenPackages))
+            voiceIds.extend(
+                _warmup_voice_ids_for_voice(
+                    catalog,
+                    dependencyVoiceId,
+                    seenPackages,
+                    speakersByPackage=packageMap,
+                    logLabel=logLabel,
+                )
+            )
     if voiceId not in voiceIds:
         voiceIds.append(voiceId)
     return voiceIds
 
 
-def _warmup_voice_ids(catalog: VoiceCatalog, state: dict[str, Any]) -> list[str]:
-    currentVoice = str(state["voice"])
-    if not _auto_language_detection_enabled():
-        return _warmup_voice_ids_for_voice(catalog, currentVoice)
-    candidateLanguages = _auto_language_candidates_in_warmup_order(catalog, currentVoice)
+def _collect_warmup_voice_ids(
+    currentVoice: str,
+    candidateLanguages: list[str],
+    resolveProfileVoice: Callable[[str], str],
+    expandVoiceIds: Callable[[str], list[str]],
+    resolvePackageId: Callable[[str], str],
+    *,
+    logLabel: str = "standby preload",
+) -> list[str]:
     if not candidateLanguages:
-        return _warmup_voice_ids_for_voice(catalog, currentVoice)
-
+        return expandVoiceIds(currentVoice)
     voiceIds: list[str] = []
     seenPackages: set[str] = set()
     for language in candidateLanguages:
-        profile = _auto_language_profile(
-            catalog,
-            language,
-            currentVoice,
-            int(state["rate"]),
-            bool(state["rateBoost"]),
-            int(state["pitch"]),
-            int(state["volume"]),
-        )
-        voiceId = str(profile.get("voice") or "")
+        voiceId = resolveProfileVoice(language)
         if not voiceId:
             continue
-        for warmupVoiceId in _warmup_voice_ids_for_voice(catalog, voiceId):
+        for warmupVoiceId in expandVoiceIds(voiceId):
             try:
-                packageId = catalog.package_for_voice(warmupVoiceId).id
+                packageId = resolvePackageId(warmupVoiceId)
             except Exception:
                 log.debugWarning(
-                    "Could not resolve Google TTS standby preload package for %s.",
+                    "Could not resolve Google TTS %s package for %s.",
+                    logLabel,
                     warmupVoiceId,
                     exc_info=True,
                 )
@@ -464,6 +529,31 @@ def _warmup_voice_ids(catalog: VoiceCatalog, state: dict[str, Any]) -> list[str]
             seenPackages.add(packageId)
             voiceIds.append(warmupVoiceId)
     return voiceIds or [currentVoice]
+
+
+def _warmup_voice_ids(catalog: VoiceCatalog, state: dict[str, Any]) -> list[str]:
+    currentVoice = str(state["voice"])
+    if not _auto_language_detection_enabled():
+        return _warmup_voice_ids_for_voice(catalog, currentVoice)
+    candidateLanguages = _auto_language_candidates_in_warmup_order(catalog, currentVoice)
+    return _collect_warmup_voice_ids(
+        currentVoice,
+        candidateLanguages,
+        lambda language: str(
+            _auto_language_profile(
+                catalog,
+                language,
+                currentVoice,
+                int(state["rate"]),
+                bool(state["rateBoost"]),
+                int(state["pitch"]),
+                int(state["volume"]),
+            ).get("voice")
+            or ""
+        ),
+        lambda voiceId: _warmup_voice_ids_for_voice(catalog, voiceId),
+        lambda warmupVoiceId: catalog.package_for_voice(warmupVoiceId).id,
+    )
 
 
 def _speech_options(
@@ -489,24 +579,35 @@ def _speech_options(
     return options
 
 
+def _warmup_options_for_voice_ids(
+    voiceIds: list[str],
+    buildOptions: Callable[[str], dict[str, Any]],
+    *,
+    logLabel: str = "standby preload",
+) -> list[dict[str, Any]]:
+    optionsList: list[dict[str, Any]] = []
+    for voiceId in voiceIds:
+        try:
+            optionsList.append(buildOptions(voiceId))
+        except Exception:
+            log.debugWarning("Could not prepare Google TTS %s options for %s.", logLabel, voiceId, exc_info=True)
+    return optionsList
+
+
 def _warmup_options(catalog: VoiceCatalog) -> list[dict[str, Any]]:
     state = _current_speech_state(catalog)
-    optionsList: list[dict[str, Any]] = []
-    for voiceId in _warmup_voice_ids(catalog, state):
-        try:
-            optionsList.append(
-                _speech_options(
-                    catalog,
-                    int(state["rate"]),
-                    int(state["pitch"]),
-                    0,
-                    voiceId,
-                    bool(state["rateBoost"]),
-                ),
-            )
-        except Exception:
-            log.debugWarning("Could not prepare Google TTS standby preload options for %s.", voiceId, exc_info=True)
-    return optionsList
+    return _warmup_options_for_voice_ids(
+        _warmup_voice_ids(catalog, state),
+        lambda voiceId: _speech_options(
+            catalog,
+            int(state["rate"]),
+            int(state["pitch"]),
+            0,
+            voiceId,
+            bool(state["rateBoost"]),
+        ),
+        logLabel="standby preload",
+    )
 
 
 def _refresh_reason_requires_runtime_restart(reason: str) -> bool:
@@ -780,7 +881,7 @@ class _StandbyRuntimeManager:
                 with self._lock:
                     if generation == self._generation:
                         bridgeToTerminate = self._clear_standby_locked(cancelWorker=False)
-                        watcherToStop = self._start_watchers_locked()
+                        watcherToStop = self._finish_worker_and_start_watchers_locked(generation)
                 return
             signature = _catalog_signature(catalog)
             if cancelEvent.is_set():
@@ -796,7 +897,7 @@ class _StandbyRuntimeManager:
                         and self._signature == signature
                         and _is_bridge_healthy(self._bridge)
                     ):
-                        watcherToStop = self._start_watchers_locked()
+                        watcherToStop = self._finish_worker_and_start_watchers_locked(generation)
                         log.debug("Google TTS standby browser runtime already warm, skipping refresh.")
                         return
             with self._lock:
@@ -832,7 +933,7 @@ class _StandbyRuntimeManager:
                     bridgeToTerminate = self._clear_standby_locked(cancelWorker=False)
                     raise CdpCancelled()
                 self._ready = True
-                watcherToStop = self._start_watchers_locked()
+                watcherToStop = self._finish_worker_and_start_watchers_locked(generation)
             if reason:
                 log.debug("Google TTS standby browser runtime is ready: %s.", reason)
             else:
@@ -849,9 +950,9 @@ class _StandbyRuntimeManager:
             else:
                 log.debugWarning("Google TTS standby browser runtime refresh failed.", exc_info=True)
             with self._lock:
-                if generation == self._generation and self._bridge is bridgeForWorker:
+                if generation == self._generation and (bridgeForWorker is None or self._bridge is bridgeForWorker):
                     bridgeToTerminate = self._clear_standby_locked(cancelWorker=False)
-                    watcherToStop = self._start_watchers_locked()
+                    watcherToStop = self._finish_worker_and_start_watchers_locked(generation)
         finally:
             with self._lock:
                 if generation == self._generation and self._worker is threading.current_thread():
@@ -872,6 +973,11 @@ class _StandbyRuntimeManager:
         if self._cancelEvent is not None:
             self._cancelEvent.set()
         self._cancelEvent = None
+
+    def _finish_worker_and_start_watchers_locked(self, generation: int) -> DirectoryChangeWatcher | None:
+        if generation == self._generation and self._worker is threading.current_thread():
+            self._worker = None
+        return self._start_watchers_locked()
 
     def _start_watchers_locked(self) -> DirectoryChangeWatcher | None:
         oldWatcher = self._detach_watchers_locked()

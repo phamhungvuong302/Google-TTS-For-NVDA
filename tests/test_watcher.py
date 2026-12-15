@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -74,6 +73,15 @@ def _make_mock_kernel32(*, wait_side_effect: object = None) -> MagicMock:
     return kernel32
 
 
+def _patch_windll(kernel32: MagicMock | None = None):
+    return patch.object(
+        ctypes,
+        "WinDLL",
+        return_value=kernel32 if kernel32 is not None else _make_mock_kernel32(),
+        create=True,
+    )
+
+
 class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
     """Verify start / stop lifecycle and basic callback invocation."""
 
@@ -83,7 +91,7 @@ class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
             MagicMock(return_value=()),
             MagicMock(),
         )
-        with patch.object(ctypes, "WinDLL", return_value=_make_mock_kernel32()):
+        with _patch_windll():
             w.start()
             w.stop()
         self.assertIsNone(w._thread)
@@ -101,24 +109,26 @@ class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
 
         kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
 
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 MagicMock(),
             )
             w.start()
-            first_thread = w._thread
-            self.assertIsNotNone(first_thread)
-            self.assertTrue(first_thread.is_alive())
-            w.start()  # should be a no-op
-            self.assertIs(w._thread, first_thread)
-            block.set()
-            w.stop()
+            try:
+                first_thread = w._thread
+                self.assertIsNotNone(first_thread)
+                self.assertTrue(first_thread.is_alive())
+                w.start()  # should be a no-op
+                self.assertIs(w._thread, first_thread)
+            finally:
+                block.set()
+                w.stop()
             self.assertIsNone(w._thread)
 
     def test_stop_is_idempotent(self) -> None:
-        """Calling stop() twice does not raise."""
-        with patch.object(ctypes, "WinDLL", return_value=_make_mock_kernel32()):
+        """Calling stop() twice does not raise and leaves watcher stopped."""
+        with _patch_windll():
             w = watcher_mod.DirectoryChangeWatcher(
                 MagicMock(return_value=()),
                 MagicMock(),
@@ -126,6 +136,8 @@ class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
             w.start()
             w.stop()
             w.stop()  # should not raise
+            self.assertIsNone(w._thread)
+            self.assertIsNone(w._stopHandle)
 
     def test_stop_before_start(self) -> None:
         """stop() without start() is a no-op."""
@@ -134,6 +146,8 @@ class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
             MagicMock(),
         )
         w.stop()  # should not raise
+        self.assertIsNone(w._thread)
+        self.assertIsNone(w._stopHandle)
 
     def test_rapid_restart_does_not_clobber_new_stop_handle(self) -> None:
         """If stop(timeout=0) returns while the old thread's finally block has not run yet,
@@ -172,35 +186,69 @@ class DirectoryChangeWatcherLifecycleTests(unittest.TestCase):
         kernel32.CloseHandle.side_effect = _close_handle
         kernel32.WaitForMultipleObjects.side_effect = _wait
 
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 MagicMock(),
             )
+            first_thread = None
             w.start()
-            self.assertTrue(wait_started_1.wait(timeout=2))
-            first_handle = w._stopHandle
-            self.assertEqual(0x2001, first_handle)
+            try:
+                first_thread = w._thread
+                self.assertTrue(wait_started_1.wait(timeout=2))
+                first_handle = w._stopHandle
+                self.assertEqual(0x2001, first_handle)
 
-            # Stop with timeout=0 so thread 1 is still inside WaitForMultipleObjects.
-            w.stop(timeout=0.0)
-            # Immediately start thread 2 before thread 1 exits.
-            w.start()
-            self.assertTrue(wait_started_2.wait(timeout=2))
-            second_handle = w._stopHandle
-            self.assertEqual(0x2002, second_handle)
+                # Stop with timeout=0 so thread 1 is still inside WaitForMultipleObjects.
+                with self.assertLogs(watcher_mod.log, level="WARNING"):
+                    w.stop(timeout=0.0)
+                # Immediately start thread 2 before thread 1 exits.
+                w.start()
+                self.assertTrue(wait_started_2.wait(timeout=2))
+                second_handle = w._stopHandle
+                self.assertEqual(0x2002, second_handle)
 
-            # Now let thread 1 exit and run its finally block.
-            release_thread_1.set()
-            self.assertTrue(first_handle_closed.wait(timeout=2))
+                # Now let thread 1 exit and run its finally block.
+                release_thread_1.set()
+                self.assertTrue(first_handle_closed.wait(timeout=2))
+                if first_thread is not None:
+                    first_thread.join(timeout=2)
+                    self.assertFalse(first_thread.is_alive())
 
-            # Thread 1's finally block must NOT have cleared thread 2's _stopHandle!
-            self.assertEqual(second_handle, w._stopHandle)
-            self.assertIsNotNone(w._kernel32)
-
-            release_thread_2.set()
-            w.stop()
+                # Thread 1's finally block must NOT have cleared thread 2's _stopHandle!
+                self.assertEqual(second_handle, w._stopHandle)
+                self.assertIsNotNone(w._kernel32)
+            finally:
+                release_thread_1.set()
+                release_thread_2.set()
+                w.stop()
+                if first_thread is not None:
+                    first_thread.join(timeout=2)
             self.assertIsNone(w._stopHandle)
+
+
+def _make_signal_wait(
+    signalCount: int = 1,
+    *,
+    signalEvents: list[threading.Event] | None = None,
+    onStop: threading.Event | None = None,
+):
+    """Build a WaitForMultipleObjects side_effect returning notification `signalCount` times then stop."""
+    calls = 0
+
+    def _wait(*_args, **_kwargs):
+        nonlocal calls
+        idx = calls
+        calls += 1
+        if idx < signalCount:
+            if signalEvents is not None and idx < len(signalEvents):
+                signalEvents[idx].set()
+            return 1
+        if onStop is not None:
+            onStop.set()
+        return 0
+
+    return _wait
 
 
 class DirectoryChangeWatcherCallbackTests(unittest.TestCase):
@@ -209,24 +257,15 @@ class DirectoryChangeWatcherCallbackTests(unittest.TestCase):
     def test_callback_receives_correct_reason(self) -> None:
         cb = MagicMock()
         first_call = threading.Event()
-        call_count = [0]
+        kernel32 = _make_mock_kernel32(wait_side_effect=_make_signal_wait(1, signalEvents=[first_call]))
 
-        def _wait(*_args, **_kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                first_call.set()
-                return 1  # notification → fires callback
-            return 0  # stop → exit loop
-
-        kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
-
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
             )
             w.start()
-            first_call.wait(timeout=2)
+            self.assertTrue(first_call.wait(timeout=2))
             w.stop()
 
         cb.assert_called_once()
@@ -238,7 +277,7 @@ class DirectoryChangeWatcherCallbackTests(unittest.TestCase):
         """When WaitForMultipleObjects returns stop immediately, callback is not called."""
         cb = MagicMock()
 
-        with patch.object(ctypes, "WinDLL", return_value=_make_mock_kernel32()):
+        with _patch_windll():
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
@@ -252,26 +291,16 @@ class DirectoryChangeWatcherCallbackTests(unittest.TestCase):
         """Each notification signal invokes the callback independently."""
         cb = MagicMock()
         signal_events = [threading.Event() for _ in range(3)]
-        call_idx = [0]
+        kernel32 = _make_mock_kernel32(wait_side_effect=_make_signal_wait(3, signalEvents=signal_events))
 
-        def _wait(*_args, **_kwargs):
-            idx = call_idx[0]
-            call_idx[0] += 1
-            if idx < 3:
-                signal_events[idx].set()
-                return 1  # notification
-            return 0  # stop
-
-        kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
-
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
             )
             w.start()
             for evt in signal_events:
-                evt.wait(timeout=2)
+                self.assertTrue(evt.wait(timeout=2))
             w.stop()
 
         self.assertEqual(cb.call_count, 3)
@@ -281,22 +310,15 @@ class DirectoryChangeWatcherCallbackTests(unittest.TestCase):
         paths = MagicMock(return_value=(_REAL_DIR,))
         cb = MagicMock()
         ready = threading.Event()
+        kernel32 = _make_mock_kernel32(wait_side_effect=_make_signal_wait(2, onStop=ready))
 
-        def _wait(*_args, **_kwargs):
-            ready.set()
-            return 0  # stop
-
-        kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
-
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(paths, cb)
             w.start()
-            ready.wait(timeout=2)
+            self.assertTrue(ready.wait(timeout=2))
             w.stop()
 
-        # paths() is called once per iteration; with stop on first wait
-        # we get exactly one call.
-        self.assertGreaterEqual(paths.call_count, 1)
+        self.assertGreaterEqual(paths.call_count, 3)
 
 
 class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
@@ -311,7 +333,7 @@ class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
         kernel32.FindFirstChangeNotificationW.side_effect = None
         kernel32.FindFirstChangeNotificationW.return_value = ctypes.c_void_p(-1).value
 
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
@@ -327,7 +349,7 @@ class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
         """An empty paths tuple causes immediate exit."""
         cb = MagicMock()
 
-        with patch.object(ctypes, "WinDLL", return_value=_make_mock_kernel32()):
+        with _patch_windll():
             w = watcher_mod.DirectoryChangeWatcher(
                 MagicMock(return_value=()),
                 cb,
@@ -341,19 +363,9 @@ class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
         """Every FindFirstChangeNotification handle is closed in the finally block."""
         cb = MagicMock()
         callback_fired = threading.Event()
-        calls = 0
+        kernel32 = _make_mock_kernel32(wait_side_effect=_make_signal_wait(1, signalEvents=[callback_fired]))
 
-        def _wait(*_args, **_kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                callback_fired.set()
-                return 1  # notification → callback fires once
-            return 0  # stop event
-
-        kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
-
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
@@ -370,22 +382,12 @@ class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
     def test_find_next_failure_closes_handle_and_re_registers_instead_of_spinning(self) -> None:
         """If FindNextChangeNotification returns False, the loop closes handles instead of tight-looping."""
         cb = MagicMock()
-        waits = 0
         re_registered = threading.Event()
-
-        def _wait(*_args, **_kwargs):
-            nonlocal waits
-            waits += 1
-            if waits == 1:
-                return 1
-            re_registered.set()
-            return 0
-
-        kernel32 = _make_mock_kernel32(wait_side_effect=_wait)
+        kernel32 = _make_mock_kernel32(wait_side_effect=_make_signal_wait(1, onStop=re_registered))
         kernel32.FindNextChangeNotification.side_effect = None
         kernel32.FindNextChangeNotification.return_value = False
 
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 cb,
@@ -401,7 +403,7 @@ class DirectoryChangeWatcherEdgeCaseTests(unittest.TestCase):
         """CloseHandle is called for the stop event when _run exits."""
         kernel32 = _make_mock_kernel32()
 
-        with patch.object(ctypes, "WinDLL", return_value=kernel32):
+        with _patch_windll(kernel32):
             w = watcher_mod.DirectoryChangeWatcher(
                 lambda: (_REAL_DIR,),
                 MagicMock(),
@@ -426,20 +428,39 @@ class DirectoryChangeWatcherIntegrationTests(unittest.TestCase):
         """Load the watcher module fresh (not cached) to bypass mocks."""
         return load_fresh_driver_module("watcher")
 
+    @staticmethod
+    def _wait_until_watching(watcher: Any, expected_dirs: int) -> threading.Event:
+        """Wrap ``watcher._watch_path`` to signal once *expected_dirs* handles are open."""
+        ready = threading.Event()
+        watched = 0
+        orig_watch_path = watcher._watch_path
+
+        def _tracking_watch_path(kernel32: Any, path: Path) -> int | None:
+            nonlocal watched
+            handle = orig_watch_path(kernel32, path)
+            if handle:
+                watched += 1
+                if watched >= expected_dirs:
+                    ready.set()
+            return handle
+
+        watcher._watch_path = _tracking_watch_path
+        return ready
+
     def _run_integration_watch(self, trigger_action: Any) -> tuple[bool, MagicMock]:
         watcher_mod = self._load_real_watcher()
         cb = MagicMock()
         callback_fired = threading.Event()
 
         def _on_change(reason: str) -> None:
-            callback_fired.set()
             cb(reason)
+            callback_fired.set()
 
         w = watcher_mod.DirectoryChangeWatcher(lambda: (self._tmpdir,), _on_change)
+        watch_ready = self._wait_until_watching(w, 1)
         w.start()
         try:
-            # Give the thread time to set up the notification handle.
-            time.sleep(0.1)
+            self.assertTrue(watch_ready.wait(timeout=3), "Watcher did not open notification handle in time")
             trigger_action()
             fired = callback_fired.wait(timeout=3)
         finally:
@@ -485,9 +506,10 @@ class DirectoryChangeWatcherIntegrationTests(unittest.TestCase):
             lambda: (dir_a, dir_b),
             _on_change,
         )
+        watch_ready = self._wait_until_watching(w, 2)
         w.start()
         try:
-            time.sleep(0.1)
+            self.assertTrue(watch_ready.wait(timeout=3), "Watcher did not open handles for both dirs in time")
 
             (dir_a / "file_a.txt").write_text("a", encoding="utf-8")
             fired_a = dir_a_fired.wait(timeout=3)
@@ -509,15 +531,16 @@ class DirectoryChangeWatcherIntegrationTests(unittest.TestCase):
             lambda: (self._tmpdir,),
             cb,
         )
+        watch_ready = self._wait_until_watching(w, 1)
         w.start()
         try:
-            time.sleep(0.1)
+            self.assertTrue(watch_ready.wait(timeout=3), "Watcher did not open notification handle in time")
         finally:
             w.stop()
 
-        # Now create a file — callback should NOT fire.
+        self.assertIsNone(w._thread)
+        # Now create a file — callback should NOT fire because watcher thread has exited.
         (self._tmpdir / "late.txt").write_text("late", encoding="utf-8")
-        time.sleep(0.2)
 
         cb.assert_not_called()
 

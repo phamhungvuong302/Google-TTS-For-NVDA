@@ -19,7 +19,14 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from tests.test_support import FakeCdpClient, FakeEngine, FakeProcessManager, load_driver_module, make_fake_bridge
+from tests.test_support import (
+    FakeCdpClient,
+    FakeEngine,
+    FakeProcessManager,
+    load_driver_module,
+    make_fake_bridge,
+    make_test_voice_package,
+)
 
 bridge = load_driver_module("bridge")
 
@@ -70,45 +77,38 @@ class EnsureConnectionLockScopeTests(unittest.TestCase):
         pm = FakeProcessManager(urls=["ws://fail:1", "ws://ok:1"])
         bridge_instance = make_fake_bridge(cdp_client=cdp, process_manager=pm)
 
-        lock_held_event = threading.Event()
         allow_proceed = threading.Event()
         fallback_started = threading.Event()
+        terminate_done = threading.Event()
 
         original_connect = cdp.connect
 
         def slow_connect(ws_url):
             if ws_url == "ws://fail:1":
-                # First attempt: signal that we're inside a call, then block
                 fallback_started.set()
-                lock_held_event.set()
                 allow_proceed.wait(timeout=5)
                 raise bridge.CdpError("Connection refused", "refused")
             return original_connect(ws_url)
 
         cdp.connect = slow_connect
 
-        terminate_done = threading.Event()
-
         def run_ensure():
             with contextlib.suppress(Exception):
                 bridge_instance.ensure_connection()
-            terminate_done.set()
 
         def run_terminate():
-            # Wait until the first fallback attempt is inside slow_connect
             fallback_started.wait(timeout=5)
-            lock_held_event.wait(timeout=5)
             bridge_instance.terminate()
             terminate_done.set()
 
-        # Verify the lock is NOT held by ensure_connection during fallback.
-        # If the lock scope was correct, terminate() should complete quickly.
         t1 = threading.Thread(target=run_ensure)
         t2 = threading.Thread(target=run_terminate)
         t1.start()
         t2.start()
 
-        # Allow the slow connect to complete
+        # terminate() must complete while slow_connect() is still blocked.
+        self.assertTrue(fallback_started.wait(timeout=5), "slow_connect did not start")
+        self.assertTrue(terminate_done.wait(timeout=2), "terminate() was blocked by ensure_connection()")
         allow_proceed.set()
 
         t1.join(timeout=5)
@@ -124,28 +124,30 @@ class EnsureConnectionLockScopeTests(unittest.TestCase):
         bridge_instance = make_fake_bridge(cdp_client=cdp, process_manager=pm)
 
         cancel = threading.Event()
-        first_attempt_done = threading.Event()
+        attempted_urls: list[str] = []
 
         def failing_then_ok(ws_url):
+            attempted_urls.append(ws_url)
             if ws_url == "ws://fail:1":
-                first_attempt_done.set()
+                cancel.set()
                 raise bridge.CdpError("refused", "refused")
-            # Second attempt should never be reached because cancel fires
             raise AssertionError("Second attempt should not be reached")
 
         cdp.connect = failing_then_ok
 
-        def cancel_after_delay():
-            first_attempt_done.wait(timeout=5)
-            cancel.set()
-
-        t = threading.Thread(target=cancel_after_delay)
-        t.start()
-
-        with self.assertRaises(bridge.CdpCancelled):
+        with (
+            mock.patch.object(
+                bridge,
+                "_browser_choices",
+                side_effect=lambda skipRuntimes=None: tuple(
+                    (rt, f"/{rt}") for rt in ("chrome", "edge") if not skipRuntimes or rt not in skipRuntimes
+                ),
+            ),
+            self.assertRaises(bridge.CdpCancelled),
+        ):
             bridge_instance.ensure_connection(cancelEvent=cancel)
 
-        t.join(timeout=5)
+        self.assertEqual(["ws://fail:1"], attempted_urls)
 
     def test_ensure_connection_succeeds_on_first_try(self) -> None:
         """Normal path: connects on first attempt without extra iterations."""
@@ -320,6 +322,102 @@ class RuntimeBusyLockTests(unittest.TestCase):
         engine._set_runtime_busy(False)
         engine.cancel_current()
         self.assertEqual(1, engine.stop_calls)
+
+    def test_cancelled_preload_does_not_clear_speak_busy_or_stop_active_speak(self) -> None:
+        """A cancelled preload_voice() must not clear runtime_busy or send stop over an active speak()."""
+        stop_commands: list[str] = []
+        preload_in_request = threading.Event()
+        speak_entered = threading.Event()
+        allow_speak_finish = threading.Event()
+        preload_result: list[object] = []
+
+        class _CoordinatedCdp(FakeCdpClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.connected = True
+
+            def send_command_async(self, method: str, params: dict | None = None) -> None:
+                expr = (params or {}).get("expression", "")
+                stop_commands.append(str(expr))
+
+            def request(
+                self,
+                method: str,
+                params: dict | None = None,
+                *,
+                timeout: float = 30,
+                eventHandler=None,
+                cancelEvent=None,
+                onCancelCallback=None,
+            ) -> dict:
+                expr = str((params or {}).get("expression", ""))
+                if "googleTtsForNvdaPreload" in expr:
+                    preload_in_request.set()
+                    speak_entered.wait(timeout=5)
+                    if cancelEvent is not None:
+                        cancelEvent.wait(timeout=2.0)
+                    if onCancelCallback is not None:
+                        onCancelCallback()
+                    raise bridge.CdpCancelled()
+                speak_entered.set()
+                allow_speak_finish.wait(timeout=5)
+                return {"result": {"result": {"value": {"success": True}}}}
+
+        pkg = make_test_voice_package()
+        catalog = bridge.VoiceCatalog([pkg])
+        cdp = _CoordinatedCdp()
+        engine = bridge.WasmTtsEngineBridge(cdp, catalog)
+        options = {
+            "voiceId": catalog.speakers[0].id,
+            "voiceName": catalog.speakers[0].name,
+            "lang": catalog.speakers[0].language,
+            "rate": 1.0,
+            "pitch": 1.0,
+            "volume": 1.0,
+        }
+
+        def run_preload() -> None:
+            try:
+                engine.preload_voice(options)
+            except bridge.CdpCancelled as exc:
+                preload_result.append(exc)
+
+        with mock.patch.object(bridge.voice_store, "is_package_installed", return_value=True):
+            t_preload = threading.Thread(target=run_preload)
+            t_speak: threading.Thread | None = None
+            t_preload.start()
+            try:
+                self.assertTrue(preload_in_request.wait(timeout=2))
+
+                speak_error: list[BaseException] = []
+
+                def run_speak() -> None:
+                    try:
+                        engine.speak("Hello", options, lambda _pcm: None)
+                    except BaseException as exc:
+                        speak_error.append(exc)
+
+                t_speak = threading.Thread(target=run_speak)
+                t_speak.start()
+                self.assertTrue(speak_entered.wait(timeout=2))
+
+                t_preload.join(timeout=2)
+                self.assertFalse(t_preload.is_alive())
+                self.assertEqual(1, len(preload_result))
+                self.assertTrue(engine.runtime_busy, "preload exit must not clear runtime_busy while speak is active")
+                self.assertEqual([], stop_commands, "cancelled preload must not stop a newer active speak")
+
+                allow_speak_finish.set()
+                t_speak.join(timeout=2)
+                self.assertFalse(t_speak.is_alive())
+                self.assertEqual([], speak_error)
+                self.assertFalse(engine.runtime_busy)
+            finally:
+                speak_entered.set()
+                allow_speak_finish.set()
+                t_preload.join(timeout=2)
+                if t_speak is not None:
+                    t_speak.join(timeout=2)
 
     def test_speak_marks_engine_busy_without_cancel_event(self) -> None:
         """speak() keeps the engine busy during the request even with cancelEvent=None."""
@@ -610,11 +708,8 @@ class EnsureConnectionCancellationTests(unittest.TestCase):
 
         def slow_start(*, cancelEvent: Any = None, skipRuntimes: Any = None) -> str:
             entered.set()
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if cancelEvent is not None and cancelEvent.is_set():
-                    raise bridge.CdpCancelled()
-                time.sleep(0.01)
+            if cancelEvent is not None and cancelEvent.wait(timeout=3.0):
+                raise bridge.CdpCancelled()
             return "ws://first:1"
 
         pm.start_and_get_websocket_url = slow_start  # type: ignore[method-assign]
@@ -629,31 +724,48 @@ class EnsureConnectionCancellationTests(unittest.TestCase):
 
         t = threading.Thread(target=run_ensure)
         t.start()
-        self.assertTrue(entered.wait(timeout=2))
-        t0 = time.monotonic()
-        bridge_instance.terminate()
-        t.join(timeout=2)
-        self.assertLess(time.monotonic() - t0, 1.0)
-        self.assertFalse(t.is_alive())
-        self.assertEqual(1, len(outcomes))
-        self.assertIsInstance(outcomes[0], bridge.CdpCancelled)
-        self.assertEqual([], logCalls)
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            t0 = time.monotonic()
+            bridge_instance.terminate()
+            t.join(timeout=2)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(1, len(outcomes))
+            self.assertIsInstance(outcomes[0], bridge.CdpCancelled)
+            self.assertEqual([], logCalls)
+        finally:
+            bridge_instance.terminate()
+            t.join(timeout=2)
 
     def test_queued_ensure_connection_aborts_when_terminate_runs_while_waiting_on_lock(self) -> None:
         pm = FakeProcessManager(urls=["ws://first:1", "ws://should-not-launch:2"])
         cdp = FakeCdpClient()
         bridge_instance = make_fake_bridge(cdp_client=cdp, process_manager=pm)
         firstEntered = threading.Event()
+        secondWaitingOnLock = threading.Event()
         startCalls: list[int] = []
+
+        realConnLock = bridge_instance._connectionLock
+        acquires = [0]
+
+        class _SpyLock:
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                acquires[0] += 1
+                if acquires[0] >= 2:
+                    secondWaitingOnLock.set()
+                return realConnLock.acquire(blocking=blocking, timeout=timeout)
+
+            def release(self) -> None:
+                realConnLock.release()
+
+        bridge_instance._connectionLock = _SpyLock()  # type: ignore[assignment]
 
         def slow_start(*, cancelEvent: Any = None, skipRuntimes: Any = None) -> str:
             startCalls.append(1)
             firstEntered.set()
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if cancelEvent is not None and cancelEvent.is_set():
-                    raise bridge.CdpCancelled()
-                time.sleep(0.01)
+            if cancelEvent is not None and cancelEvent.wait(timeout=3.0):
+                raise bridge.CdpCancelled()
             return "ws://first:1"
 
         pm.start_and_get_websocket_url = slow_start  # type: ignore[method-assign]
@@ -667,22 +779,26 @@ class EnsureConnectionCancellationTests(unittest.TestCase):
                 outcomes.append((label, exc))
 
         t1 = threading.Thread(target=run_caller, args=("first",))
-        t1.start()
-        self.assertTrue(firstEntered.wait(timeout=2))
-
         t2 = threading.Thread(target=run_caller, args=("queued",))
-        t2.start()
-        time.sleep(0.05)
-
-        bridge_instance.terminate()
-        t1.join(timeout=2)
-        t2.join(timeout=2)
-        self.assertFalse(t1.is_alive())
-        self.assertFalse(t2.is_alive())
-        self.assertEqual(1, len(startCalls), "Queued caller must not launch a browser after terminate()")
-        self.assertEqual(2, len(outcomes))
-        for _label, exc in outcomes:
-            self.assertIsInstance(exc, bridge.CdpCancelled)
+        t1.start()
+        try:
+            self.assertTrue(firstEntered.wait(timeout=2))
+            t2.start()
+            self.assertTrue(secondWaitingOnLock.wait(timeout=2))
+            bridge_instance.terminate()
+            t1.join(timeout=2)
+            t2.join(timeout=2)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(1, len(startCalls), "Queued caller must not launch a browser after terminate()")
+            self.assertEqual(2, len(outcomes))
+            for _label, exc in outcomes:
+                self.assertIsInstance(exc, bridge.CdpCancelled)
+        finally:
+            bridge_instance.terminate()
+            t1.join(timeout=2)
+            if t2.is_alive():
+                t2.join(timeout=2)
 
     def test_ensure_connection_cancel_stops_replaced_process_and_update_catalog_marks_inflight_connect(self) -> None:
         # 1. If start_and_get_websocket_url replaced an existing process and then cancel fires, stop the new process.
@@ -976,6 +1092,59 @@ class RuntimeRecoveryTests(unittest.TestCase):
         ):
             pmReused.start_and_get_websocket_url()
         self.assertEqual([], stopCallsReused)
+
+    def test_preload_during_active_speak_preserves_speak_opseq_and_epoch_mismatch_cleans_up(self) -> None:
+        # 1. Rejected preload_voice() during an active speak() must not clobber _activeOperationSeq.
+        speaker, cdp_client, engine = _make_wasm_engine_fixture()
+        speak_entered = threading.Event()
+        allow_speak_finish = threading.Event()
+
+        def blocking_speak(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            speak_entered.set()
+            allow_speak_finish.wait(timeout=2.0)
+            return {"result": {"result": {"value": {"success": True}}}}
+
+        cdp_client.request = blocking_speak  # type: ignore[method-assign]
+        speak_errors: list[BaseException] = []
+
+        def run_speak() -> None:
+            try:
+                engine.speak("Hello", _speaker_speak_options(speaker), lambda _pcm: None)
+            except BaseException as exc:
+                speak_errors.append(exc)
+
+        with mock.patch.object(bridge.voice_store, "is_package_installed", return_value=True):
+            t_speak = threading.Thread(target=run_speak)
+            t_speak.start()
+            try:
+                self.assertTrue(speak_entered.wait(timeout=2.0))
+                seq_before = engine._activeOperationSeq
+                with self.assertRaises(bridge.CdpCancelled):
+                    engine.preload_voice({"voiceId": speaker.id, "voiceName": speaker.name, "lang": speaker.language})
+                self.assertEqual(seq_before, engine._activeOperationSeq)
+                self.assertTrue(engine.runtime_busy)
+            finally:
+                allow_speak_finish.set()
+                t_speak.join(timeout=2.0)
+        self.assertEqual([], speak_errors)
+        self.assertFalse(engine.runtime_busy)
+
+        # 2. If terminate() advances _lifecycleEpoch while ensure_connection() is failing/cancelling,
+        #    ensure_connection() still closes the cdpClient and terminates the processManager.
+        pm = FakeProcessManager(urls=["ws://stale:1"])
+        cdp = FakeCdpClient()
+        b = make_fake_bridge(cdp_client=cdp, process_manager=pm)
+
+        def fail_after_epoch_bump(*, cancelEvent: Any = None, skipRuntimes: Any = None) -> str:
+            with b._lock:
+                b._lifecycleEpoch += 1
+            raise bridge.CdpCancelled()
+
+        pm.start_and_get_websocket_url = fail_after_epoch_bump  # type: ignore[method-assign]
+        with self.assertRaises(bridge.CdpCancelled):
+            b.ensure_connection()
+        self.assertGreaterEqual(cdp.close_count, 1)
+        self.assertTrue(pm._terminated)
 
 
 if __name__ == "__main__":

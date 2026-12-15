@@ -183,9 +183,32 @@ class PathTraversalTests(unittest.TestCase):
             "nul.1.nvda-addon",
             "COM1.nvda-addon",
             "LPT9.nvda-addon",
+            "CON .foo.nvda-addon",
+            "nul .1.nvda-addon",
         ):
             with self.subTest(bad_name=bad_name), self.assertRaises(_updater.UpdateError):
                 _updater._safe_update_file_name(bad_name)
+
+    def test_fetch_update_manifest_rejects_symlink_before_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir)
+            manifest_path = dest_dir / "stable.json"
+            with (
+                mock.patch.object(_updater, "_update_download_dir", return_value=dest_dir),
+                mock.patch.object(_updater, "_is_reparse_or_symlink", side_effect=lambda p: p == manifest_path),
+                mock.patch.object(
+                    _updater.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("urlopen should not be called when manifest path is a symlink"),
+                ),
+                self.assertRaises(_updater.UpdateError),
+            ):
+                _updater.fetch_update_manifest("https://example.com/stable.json")
+
+    def test_missing_path_is_not_classified_as_reparse_point(self) -> None:
+        missing = Path(tempfile.gettempdir()) / "nonexistent-googleTts-reparse-probe-xyz"
+        self.assertFalse(missing.exists())
+        self.assertFalse(_updater._is_reparse_or_symlink(missing))
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +224,7 @@ class HttpsOnlyTests(unittest.TestCase):
         expected_sha256 = hashlib.sha256(payload).hexdigest()
         update = _make_update_info(
             url="https://example.com/update.nvda-addon",
+            fileName="update.nvda-addon",
             size=len(payload),
             sha256=expected_sha256,
         )
@@ -229,7 +253,14 @@ class HttpsOnlyTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 update = _make_update_info(url=url)
-                with self.assertRaises(_updater.UpdateError):
+                with (
+                    mock.patch.object(
+                        _updater.urllib.request,
+                        "urlopen",
+                        side_effect=AssertionError("urlopen should not be called for non-HTTPS URLs"),
+                    ),
+                    self.assertRaises(_updater.UpdateError),
+                ):
                     _updater.download_update(update)
 
     def test_https_redirect_handler_blocks_downgrade_to_http(self) -> None:
@@ -313,6 +344,16 @@ class ManifestParsingTests(unittest.TestCase):
         with self.assertRaises(_updater.UpdateError):
             _updater._parse_update_info(manifest, "en")
 
+    def test_parse_update_info_rejects_empty_channel_and_non_https_url(self) -> None:
+        empty_channel = self._valid_manifest()
+        empty_channel["channel"] = ""
+        with self.assertRaises(_updater.UpdateError):
+            _updater._parse_update_info(empty_channel, "en")
+        http_manifest = self._valid_manifest()
+        http_manifest["url"] = "http://example.com/googleTtsForNvda-1.2.nvda-addon"
+        with self.assertRaises(_updater.UpdateError):
+            _updater._parse_update_info(http_manifest, "en")
+
 
 # ---------------------------------------------------------------------------
 # Test 6: Update size limits
@@ -330,15 +371,75 @@ class UpdateSizeLimitTests(unittest.TestCase):
 
     def test_oversized_package_is_rejected(self) -> None:
         update = _make_update_info(size=_updater.MAX_UPDATE_PACKAGE_BYTES + 1)
-        with self.assertRaises(_updater.UpdateError) as ctx:
+        with (
+            mock.patch.object(
+                _updater.urllib.request,
+                "urlopen",
+                side_effect=AssertionError("urlopen should not be called for oversized packages"),
+            ),
+            self.assertRaises(_updater.UpdateError) as ctx,
+        ):
             _updater.download_update(update)
         self.assertIn("too large", str(ctx.exception))
 
     def test_non_positive_package_size_is_rejected(self) -> None:
         for bad_size in (0, -10):
             update = _make_update_info(size=bad_size)
-            with self.assertRaises(_updater.UpdateError):
+            with (
+                mock.patch.object(
+                    _updater.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("urlopen should not be called for non-positive sizes"),
+                ),
+                self.assertRaises(_updater.UpdateError),
+            ):
                 _updater.download_update(update)
+
+    def test_manifest_size_exceeding_max_package_bytes_is_rejected(self) -> None:
+        with self.assertRaises(_updater.UpdateError):
+            _updater._required_size({"size": _updater.MAX_UPDATE_PACKAGE_BYTES + 1})
+
+    def test_download_update_rechecks_target_symlink_before_replace_and_removes_broken_junction(self) -> None:
+        payload = b"valid-addon-archive-bytes"
+        expected_sha256 = hashlib.sha256(payload).hexdigest()
+        update = _make_update_info(
+            url="https://example.com/update.nvda-addon",
+            fileName="update.nvda-addon",
+            size=len(payload),
+            sha256=expected_sha256,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir)
+            target_path = dest_dir / update.fileName
+            symlink_checks = [0]
+
+            def flip_to_symlink(path: Path) -> bool:
+                if path == target_path:
+                    symlink_checks[0] += 1
+                    # Safe during initial pre-check, swapped to symlink right before os.replace().
+                    return symlink_checks[0] >= 2
+                return False
+
+            with (
+                mock.patch.object(_updater, "_update_download_dir", return_value=dest_dir),
+                mock.patch.object(_updater, "_is_reparse_or_symlink", side_effect=flip_to_symlink),
+                mock.patch.object(_updater.urllib.request, "urlopen", return_value=FakeHttpResponse(payload)),
+                self.assertRaises(_updater.UpdateError),
+            ):
+                _updater.download_update(update)
+            self.assertFalse(target_path.exists())
+            self.assertEqual([], list(dest_dir.glob("*.partial")))
+
+            # _remove_reparse_or_symlink falls back to os.rmdir when os.unlink raises PermissionError on a broken junction.
+            junction_path = dest_dir / "broken-junction"
+            rmdir_calls: list[Path] = []
+            with (
+                mock.patch.object(_updater, "_is_reparse_or_symlink", return_value=True),
+                mock.patch.object(_updater.os, "unlink", side_effect=PermissionError("directory junction")),
+                mock.patch.object(_updater.os, "rmdir", side_effect=rmdir_calls.append),
+            ):
+                _updater._remove_reparse_or_symlink(junction_path)
+            self.assertEqual([junction_path], rmdir_calls)
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +458,24 @@ class VersionComparisonTests(unittest.TestCase):
 
     def test_older_version_not_newer(self) -> None:
         self.assertFalse(_updater._is_newer_version("1.0", "2.0"))
+
+    def test_current_version_ignores_multiline_body_and_rejects_empty_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = Path(tmpdir) / "manifest.ini"
+            manifest_path.write_text(
+                'name = googleTtsForNvda\ndescription = """\nversion = 9.9\n"""\nversion = 1.2\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(_updater, "_addon_manifest_path", return_value=manifest_path):
+                self.assertEqual("1.2", _updater.current_version())
+
+            for bad_manifest in ('version = ""\n', "version = # comment\n", 'description = """\nversion = 9.9\n"""\n'):
+                manifest_path.write_text(bad_manifest, encoding="utf-8")
+                with (
+                    mock.patch.object(_updater, "_addon_manifest_path", return_value=manifest_path),
+                    self.assertRaises(_updater.UpdateError),
+                ):
+                    _updater.current_version()
 
     def test_three_part_version(self) -> None:
         self.assertTrue(_updater._is_newer_version("1.0.1", "1.0.0"))
@@ -547,25 +666,6 @@ class UpdateFileNameTests(unittest.TestCase):
         data = {"fileName": "evil.exe"}
         with self.assertRaises(_updater.UpdateError):
             _updater._update_file_name(data, "1.0")
-
-    def test_missing_path_is_not_classified_as_reparse_point(self) -> None:
-        missing = Path(tempfile.gettempdir()) / "nonexistent-googleTts-reparse-probe-xyz"
-        self.assertFalse(missing.exists())
-        self.assertFalse(_updater._is_reparse_or_symlink(missing))
-
-    def test_parse_update_info_rejects_empty_channel_and_non_https_url(self) -> None:
-        base = {
-            "version": "1.2",
-            "url": "https://example.com/googleTtsForNvda-1.2.nvda-addon",
-            "size": 1024,
-            "sha256": "a" * 64,
-            "minimumNVDAVersion": "2024.1",
-            "lastTestedNVDAVersion": "2026.2",
-        }
-        with self.assertRaises(_updater.UpdateError):
-            _updater._parse_update_info({**base, "channel": ""}, "en")
-        with self.assertRaises(_updater.UpdateError):
-            _updater._parse_update_info({**base, "url": "http://example.com/googleTtsForNvda-1.2.nvda-addon"}, "en")
 
 
 if __name__ == "__main__":

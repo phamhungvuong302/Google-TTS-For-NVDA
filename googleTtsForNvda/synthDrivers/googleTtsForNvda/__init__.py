@@ -83,7 +83,9 @@ from .speech_processing import (
     effective_chrome_rate,
     interpolate_byte_offset,
     is_complete_speech_result,
+    is_pause_punctuation_at,
     keep_silence_ms_for_rate,
+    mark_is_non_word_continuation,
     mark_starts_pause_punctuation,
     min_pause_trigger_ms_for_rate,
     pause_silence_noise_floor,
@@ -112,19 +114,12 @@ addonHandler.initTranslation()
 _SHORT_CACHE_MAX_ITEMS = 4096
 _SHORT_CACHE_MAX_BYTES = 150 * 1024 * 1024
 _SHORT_CACHE_STATS_LOG_INTERVAL = 256
-_OUTPUT_GAIN_MAKEUP = audio_math.OUTPUT_GAIN_MAKEUP
-# SeaNet can handle mild native speedup; keep JS tempo processing for higher rates.
-_PROTECTED_ENGINE_RATE = audio_math.PROTECTED_ENGINE_RATE
-_MIN_ARTIFICIAL_RATE = audio_math.MIN_ARTIFICIAL_RATE
-_MAX_ARTIFICIAL_RATE = audio_math.MAX_ARTIFICIAL_RATE
-_BREAK_RATE_FACTOR_MIN = audio_math.BREAK_RATE_FACTOR_MIN
-_BREAK_RATE_FACTOR_MAX = audio_math.BREAK_RATE_FACTOR_MAX
 _GOOGLE_TTS_LANG_CHANGE_ATTR = language_detector.GOOGLE_TTS_LANG_CHANGE_ATTR
 _MISSING_GOOGLE_TTS_LANGUAGE = language_detector.MISSING_GOOGLE_TTS_LANGUAGE
 _SpeechRequest = tuple[list[Any], str, int, bool, int, int, str, threading.Event]
 _IndexMarker = tuple[Any, int]
 _PRELOAD_RESUME_DELAY_SECONDS = 0.15
-_VOICE_WARMUP_TEXT = " "
+_VOICE_WARMUP_TEXT = standby._VOICE_WARMUP_TEXT
 _AUTO_LANGUAGE_NOTICE_ID = "notice"
 _AUTO_DETECT_MIN_SCORE = 2
 _AUTO_DETECT_MIN_MARGIN = 1
@@ -136,8 +131,6 @@ class ReadOnlyTextDriverSetting(DriverSetting):
     readOnlyText = True
 
 
-_BREAK_RATE_TABLE = audio_math.BREAK_RATE_TABLE
-_interpolate_rate_factor = audio_math.interpolate_rate_factor
 _break_rate_factor = audio_math.break_rate_factor
 
 
@@ -246,14 +239,17 @@ class _SyncedIndexDispatcher:
         }
 
         def on_chunk_done() -> None:
-            while True:
-                with state["lock"]:
-                    if not state["indexes"]:
-                        state["done"] = True
-                        return
-                    toNotify = list(state["indexes"])
-                    state["indexes"].clear()
-                self._fire_now(toNotify)
+            try:
+                while True:
+                    with state["lock"]:
+                        if not state["indexes"]:
+                            state["done"] = True
+                            return
+                        toNotify = list(state["indexes"])
+                        state["indexes"].clear()
+                    self._fire_now(toNotify)
+            finally:
+                self._driver._unregister_pending_feed_callback(on_chunk_done)
 
         self._lastFeedState = state
         queued = self._driver._feed_audio(pcm, onDone=on_chunk_done)
@@ -277,6 +273,12 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     _PAUSE_MODE_SETTING = DriverSetting(
         "pauseMode",
         _("&Pauses"),
+        defaultVal=_PAUSE_MODE_DO_NOT_SHORTEN,
+    )
+    _AUTO_LANGUAGE_PAUSE_MODE_SETTING = DriverSetting(
+        "pauseMode",
+        _PAUSE_MODE_SETTING.displayNameWithAccelerator,
+        availableInSettingsRing=True,
         defaultVal=_PAUSE_MODE_DO_NOT_SHORTEN,
     )
     _STANDARD_SUPPORTED_SETTINGS = (
@@ -310,6 +312,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         CharacterModeCommand,
         IndexCommand,
         LangChangeCommand,
+        language_detector.GoogleTtsProfileLangCommand,
         PhonemeCommand,
         RateCommand,
         PitchCommand,
@@ -321,8 +324,28 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     @property
     def supportedSettings(self) -> tuple[Any, ...]:
         if self._auto_language_detection_enabled():
-            return (self._AUTO_LANGUAGE_NOTICE_SETTING, self._PAUSE_MODE_SETTING)
+            return (self._AUTO_LANGUAGE_NOTICE_SETTING, self._AUTO_LANGUAGE_PAUSE_MODE_SETTING)
         return self._STANDARD_SUPPORTED_SETTINGS
+
+    def getConfigSpec(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        getSpecForSettings = getattr(self, "_getConfigSpecForSettings", None)
+        if callable(getSpecForSettings):
+            return dict(_call_compat(getSpecForSettings, self._STANDARD_SUPPORTED_SETTINGS, *args, **kwargs))
+        superGetSpec = getattr(super(), "getConfigSpec", None)
+        if callable(superGetSpec):
+            return dict(_call_compat(superGetSpec, *args, **kwargs))
+        return {
+            setting.id: getattr(setting, "configSpec", f"string(default={getattr(setting, 'defaultVal', None)})")
+            for setting in self._STANDARD_SUPPORTED_SETTINGS
+            if getattr(setting, "useConfig", True)
+        }
+
+    def _get_initialSettingsRingSetting(self, *args: Any, **kwargs: Any) -> int | None:
+        ringSettings = [s for s in self.supportedSettings if getattr(s, "availableInSettingsRing", False)]
+        for index, setting in enumerate(ringSettings):
+            if getattr(setting, "id", None) == "rate":
+                return index
+        return 0 if ringSettings else None
 
     def isSupported(self, settingID: str, *args: Any, **kwargs: Any) -> bool:
         # Always report voice support so NVDA's loadSettings() initializes the
@@ -429,10 +452,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         # Serialize WavePlayer stream writes (feed/sync/idle/recreate) separately from
         # _playerLock so cancel()/pause() can still invoke stop()/pause() without blocking.
         self._playerFeedLock = threading.RLock()
+        self._pendingFeedCallbacksLock = threading.Lock()
+        self._pendingFeedCallbacks: list[tuple[Callable[[], None], Any]] = []
+        self._pauseResumeEvent = threading.Event()
+        self._pauseResumeEvent.set()
         self._catalogLock = threading.RLock()
         self._warmupLock = threading.Lock()
         self._playerOutputDevice = self._current_output_device()
-        self._player = self._create_wave_player(self._playerOutputDevice)
+        self._player: WavePlayer | None = self._open_wave_player(self._playerOutputDevice)
         self._bridge = standby.claim_bridge(self.catalog) or ChromeTtsBridge(self.catalog)
         self._speechCondition = threading.Condition()
         self._speechQueue: deque[_SpeechRequest] = deque()
@@ -462,8 +489,10 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         self._pitch = 50
         self._volume = 100
         self._pauseMode = _PAUSE_MODE_DO_NOT_SHORTEN
+        self._lastAutoLanguageMode: bool | None = self._auto_language_detection_enabled()
         self._isPaused = False
         self._warmupThread: threading.Thread | None = None
+        self._warmupThreads: set[threading.Thread] = set()
         self._warmupCancelEvent = threading.Event()
         self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
         log.info(
@@ -555,29 +584,32 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         # restore the fallback synthesizer, and display its own warning message box.
         wx.CallLater(250, prompt_when_ready)
 
+    def _schedule_plugin_prompt(self, showPrompt: Callable[[], None], errorLogMessage: str) -> None:
+        def _show_prompt() -> None:
+            try:
+                showPrompt()
+            except Exception:
+                log.exception(errorLogMessage)
+
+        self._run_prompt_when_modal_dialogs_clear(_show_prompt)
+
     def _prompt_for_voice_install(self, message: str | None = None, unusable: bool = False) -> None:
         # Fallback for direct synth-driver loads when the global plugin did
         # not intercept synth selection before this constructor was reached.
-        def _show_prompt() -> None:
-            try:
-                from globalPlugins.googleTtsForNvda import show_missing_voices_prompt
+        def _open_prompt() -> None:
+            from globalPlugins.googleTtsForNvda import show_missing_voices_prompt
 
-                show_missing_voices_prompt(message, unusable=unusable)
-            except Exception:
-                log.exception("Could not show Google TTS voice install prompt.")
+            show_missing_voices_prompt(message, unusable=unusable)
 
-        self._run_prompt_when_modal_dialogs_clear(_show_prompt)
+        self._schedule_plugin_prompt(_open_prompt, "Could not show Google TTS voice install prompt.")
 
     def _prompt_for_edge_webview2_install(self) -> None:
-        def _show_prompt() -> None:
-            try:
-                from globalPlugins.googleTtsForNvda import show_edge_webview2_prompt
+        def _open_prompt() -> None:
+            from globalPlugins.googleTtsForNvda import show_edge_webview2_prompt
 
-                show_edge_webview2_prompt()
-            except Exception:
-                log.exception("Could not show Microsoft Edge WebView2 Runtime prompt.")
+            show_edge_webview2_prompt()
 
-        self._run_prompt_when_modal_dialogs_clear(_show_prompt)
+        self._schedule_plugin_prompt(_open_prompt, "Could not show Microsoft Edge WebView2 Runtime prompt.")
 
     def _engine_library_error_message(self, error: EngineLibraryError) -> str:
         return engine_library_error_message(error)
@@ -674,9 +706,19 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         self.cancel()
         with self._speechCondition:
             self._speechCondition.notify_all()
-        for threadAttr in ("_worker", "_warmupThread"):
-            thread = getattr(self, threadAttr, None)
-            if isinstance(thread, threading.Thread) and thread is not threading.current_thread() and thread.is_alive():
+        threadsToJoin: list[threading.Thread] = []
+        workerThread = getattr(self, "_worker", None)
+        if isinstance(workerThread, threading.Thread):
+            threadsToJoin.append(workerThread)
+        with self._warmup_lock():
+            warmupThreads = list(getattr(self, "_warmupThreads", ()))
+            latestWarmup = getattr(self, "_warmupThread", None)
+            if isinstance(latestWarmup, threading.Thread) and latestWarmup not in warmupThreads:
+                warmupThreads.append(latestWarmup)
+        threadsToJoin.extend(warmupThreads)
+        currentThread = threading.current_thread()
+        for thread in threadsToJoin:
+            if thread is not currentThread and thread.is_alive():
                 thread.join(timeout=1.5)
         bridgeReusable = self._bridge_safe_for_standby_release()
         bridgeReleased = False
@@ -719,9 +761,12 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         workerThread = getattr(self, "_worker", None)
         if workerThread is not None and workerThread.is_alive():
             return False
-        warmupThread = getattr(self, "_warmupThread", None)
-        if warmupThread is not None and warmupThread.is_alive():
-            return False
+        with self._warmup_lock():
+            warmupThread = getattr(self, "_warmupThread", None)
+            if warmupThread is not None and warmupThread.is_alive():
+                return False
+            if any(thread.is_alive() for thread in getattr(self, "_warmupThreads", ())):
+                return False
         if not self._bridge.safe_for_standby_release():
             return False
         with self._speechCondition:
@@ -736,17 +781,26 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         pitch = self._pitch
         volume = self._volume
         pauseMode = self._pauseMode
-        with suppress(Exception):
-            self._warmupCancelEvent.set()
         with self._speechCondition:
             if self._shutdownEvent.is_set():
                 return
             self._speechQueue.append((sequence, voice, rate, rateBoost, pitch, volume, pauseMode, cancelEvent))
             self._speechCondition.notify()
+        with self._warmup_lock(), suppress(Exception):
+            self._warmupCancelEvent.set()
+
+    def _pause_resume_event(self) -> threading.Event:
+        event = getattr(self, "_pauseResumeEvent", None)
+        if event is None:
+            event = threading.Event()
+            event.set()
+            self._pauseResumeEvent = event
+        return event
 
     def cancel(self, *args: Any, **kwargs: Any) -> None:
         with self._player_lock():
             self._isPaused = False
+            self._pause_resume_event().set()
         with self._speechCondition:
             if self._activeCancelEvent is not None:
                 self._activeCancelEvent.set()
@@ -760,11 +814,17 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if player is not None:
             with suppress(Exception):
                 player.stop()
+        self._clear_pending_feed_callbacks()
 
     def pause(self, switch: bool, *args: Any, **kwargs: Any) -> None:
         paused = bool(switch)
         with self._player_lock():
             self._isPaused = paused
+            pauseEvent = self._pause_resume_event()
+            if paused:
+                pauseEvent.clear()
+            else:
+                pauseEvent.set()
             player = getattr(self, "_player", None)
             if player is not None:
                 with suppress(Exception):
@@ -828,27 +888,81 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 except TypeError:
                     return _call_compat(WavePlayer, 1, SAMPLE_RATE, 16)
 
-    def _recreate_wave_player(self, outputDevice: str | None = None) -> None:
+    def _open_wave_player(self, outputDevice: str) -> WavePlayer | None:
+        try:
+            return self._create_wave_player(outputDevice)
+        except OSError:
+            # Audio output device may be unavailable (e.g., remote session without audio).
+            # Keep the driver alive without triggering browser-runtime fallback and retry later.
+            log.debugWarning(
+                "Could not open Google TTS audio output device %r; audio output is temporarily unavailable.",
+                outputDevice,
+                exc_info=True,
+            )
+            return None
+
+    def _pending_feed_callbacks_state(self) -> tuple[threading.Lock, list[tuple[Callable[[], None], Any]]]:
+        lock = getattr(self, "_pendingFeedCallbacksLock", None)
+        callbacks = getattr(self, "_pendingFeedCallbacks", None)
+        if lock is None or callbacks is None:
+            lock = threading.Lock()
+            callbacks = []
+            self._pendingFeedCallbacksLock = lock
+            self._pendingFeedCallbacks = callbacks
+        return lock, callbacks
+
+    def _register_pending_feed_callback(self, callback: Callable[[], None], player: Any) -> None:
+        lock, callbacks = self._pending_feed_callbacks_state()
+        with lock:
+            callbacks.append((callback, player))
+
+    def _unregister_pending_feed_callback(self, callback: Callable[[], None]) -> None:
+        lock, callbacks = self._pending_feed_callbacks_state()
+        with lock:
+            callbacks[:] = [(cb, pl) for cb, pl in callbacks if cb is not callback]
+
+    def _clear_pending_feed_callbacks(self) -> None:
+        lock, callbacks = self._pending_feed_callbacks_state()
+        with lock:
+            callbacks.clear()
+
+    def _flush_pending_feed_callbacks(self, *, forPlayer: Any = None) -> None:
+        lock, callbacks = self._pending_feed_callbacks_state()
+        with lock:
+            if forPlayer is None:
+                due = [cb for cb, _pl in callbacks]
+                callbacks.clear()
+            else:
+                due = [cb for cb, pl in callbacks if pl is forPlayer]
+                callbacks[:] = [(cb, pl) for cb, pl in callbacks if pl is not forPlayer]
+        for cb in due:
+            with suppress(Exception):
+                cb()
+
+    def _recreate_wave_player(self, outputDevice: str | None = None) -> bool:
         with self._player_feed_lock():
+            oldPlayer: Any = None
             with self._player_lock():
                 if self._is_shutting_down():
-                    return
+                    return False
                 targetDevice = self._current_output_device() if outputDevice is None else outputDevice
-                newPlayer = self._create_wave_player(targetDevice)
+                newPlayer = self._open_wave_player(targetDevice)
                 oldPlayer = getattr(self, "_player", None)
                 self._playerOutputDevice = targetDevice
                 self._player = newPlayer
-                if getattr(self, "_isPaused", False):
+                if newPlayer is not None and getattr(self, "_isPaused", False):
                     with suppress(Exception):
                         newPlayer.pause(True)
             if oldPlayer is not None:
                 with suppress(Exception):
                     oldPlayer.close()
+                self._flush_pending_feed_callbacks(forPlayer=oldPlayer)
+            return newPlayer is not None
 
     def _ensure_current_output_device(self) -> None:
         outputDevice = self._current_output_device()
         deviceError = self._audio_device_error()
-        if outputDevice == self._playerOutputDevice and not deviceError:
+        if self._current_player() is not None and outputDevice == self._playerOutputDevice and not deviceError:
             return
         self._recreate_wave_player(outputDevice)
 
@@ -888,14 +1002,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if not language:
             return []
         with self._catalog_lock():
-            speakers = self._speakersByLanguage.get(language)
-            if speakers is not None:
-                return list(speakers)
-            matches: list[Any] = []
-            for speakerLanguage, languageSpeakers in self._speakersByLanguage.items():
-                if self._language_matches(speakerLanguage, language):
-                    matches.extend(languageSpeakers)
-            return matches
+            return standby._speakers_for_language_map(self._speakersByLanguage, language)
 
     def _build_available_variants(self, language: str | None = None) -> OrderedDict[str, VoiceInfo]:
         with self._catalog_lock():
@@ -1002,6 +1109,23 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         except Exception:
             return
 
+        # Keep config specs for all standard settings populated even when the driver
+        # initialized with Automatic Language Profiles enabled, and evict stale
+        # unvalidated cache entries for newly added spec keys.
+        try:
+            spec = getattr(synthConfig, "spec", None)
+            if isinstance(spec, dict):
+                fullSpec = self.getConfigSpec()
+                missingKeys = [key for key in fullSpec if key not in spec]
+                if missingKeys:
+                    spec.update(fullSpec)
+                    cache = getattr(synthConfig, "_cache", None)
+                    if isinstance(cache, dict):
+                        for key in missingKeys:
+                            cache.pop(key, None)
+        except Exception:
+            log.debugWarning("Could not update Google TTS config spec.", exc_info=True)
+
         # Ensure default values for all standard supported settings that use config.
         # This prevents NVDA's synthDriverHandler.SynthDriver.loadSettings() from crashing
         # with KeyError when evaluating `c[s.id] is None` on older profiles or profiles
@@ -1058,7 +1182,51 @@ class SynthDriver(synthDriverHandler.SynthDriver):
 
     def loadSettings(self, onlyChanged: bool = False, *args: Any, **kwargs: Any) -> None:
         self._ensure_config_compat()
+        prevAutoLanguageMode = getattr(self, "_lastAutoLanguageMode", None)
+        currentAutoLanguageMode = self._auto_language_detection_enabled()
+        self._lastAutoLanguageMode = currentAutoLanguageMode
         _call_compat(super().loadSettings, onlyChanged, *args, **kwargs)
+        if currentAutoLanguageMode:
+            try:
+                synthConfig = config.conf["speech"][self.name]
+            except Exception:
+                synthConfig = None
+            if synthConfig is not None:
+                visibleIds = {getattr(s, "id", None) for s in self.supportedSettings}
+                for setting in self._STANDARD_SUPPORTED_SETTINGS:
+                    if not getattr(setting, "useConfig", True):
+                        continue
+                    settingId = getattr(setting, "id", None)
+                    if not settingId or settingId == "voice" or settingId in visibleIds:
+                        continue
+                    try:
+                        val = synthConfig.get(settingId)
+                        if val is None:
+                            continue
+                        if onlyChanged and getattr(self, settingId, None) == val:
+                            continue
+                        setattr(self, settingId, val)
+                    except Exception:
+                        log.debugWarning("Could not load hidden Google TTS setting %s.", settingId, exc_info=True)
+        try:
+            settingsRing = getattr(globalVars, "settingsRing", None)
+            if settingsRing is not None:
+                expectedRingIds = [s.id for s in self.supportedSettings if getattr(s, "availableInSettingsRing", False)]
+                ringSettings = getattr(settingsRing, "settings", None)
+                ringIdsMismatch = (
+                    isinstance(ringSettings, (list, tuple))
+                    and [getattr(getattr(item, "setting", None), "id", None) for item in ringSettings]
+                    != expectedRingIds
+                )
+                if (
+                    prevAutoLanguageMode is not None and currentAutoLanguageMode != prevAutoLanguageMode
+                ) or ringIdsMismatch:
+                    settingsRing.updateSupportedSettings(self)
+        except Exception:
+            log.debugWarning(
+                "Could not update NVDA settings ring after Google TTS profile switch.",
+                exc_info=True,
+            )
         self._reload_voice_dict()
 
     def _iter_speech_chunks(
@@ -1418,7 +1586,17 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     ) -> None:
         try:
             self._ensure_current_output_device()
+            if self._current_player() is None:
+                for item in speechSequence:
+                    if cancelEvent.is_set():
+                        return
+                    if isinstance(item, IndexCommand):
+                        synthIndexReached.notify(synth=self, index=item.index)
+                if not cancelEvent.is_set():
+                    synthDoneSpeaking.notify(synth=self)
+                return
             self._audioChunksSinceDeviceCheck = 0
+            hasEmittedAudio = False
             for kind, payload in self._iter_speech_chunks(
                 speechSequence,
                 voice,
@@ -1433,6 +1611,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     return
                 if kind == "text":
                     text, options, indexes, hiddenSegments, pauseShorteningMode = payload
+                    speakKwargs: dict[str, Any] = {}
+                    if pauseMode == _PAUSE_MODE_DO_NOT_SHORTEN and pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY:
+                        speakKwargs["shortenLeadingSilence"] = False
+                    if hasEmittedAudio:
+                        speakKwargs["syncLeadingIndexes"] = True
                     self._speak_text(
                         text,
                         options,
@@ -1440,9 +1623,12 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                         indexes,
                         hiddenSegments,
                         pauseShorteningMode,
+                        **speakKwargs,
                     )
+                    hasEmittedAudio = True
                 elif kind == "break":
                     self._feed_silence(payload)
+                    hasEmittedAudio = True
                 elif kind == "index":
                     self._sync_player()
                     if not cancelEvent.is_set():
@@ -1519,6 +1705,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         indexes: list[_IndexMarker] | None = None,
         hiddenSegments: list[str] | None = None,
         pauseShorteningMode: str = _PAUSE_MODE_DO_NOT_SHORTEN,
+        *,
+        shortenLeadingSilence: bool | None = None,
+        syncLeadingIndexes: bool = False,
     ) -> None:
         # Coalescing: if the request was already cancelled before we even start
         # the CDP round-trip, skip it entirely to avoid wasting browser resources.
@@ -1532,6 +1721,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         indexes = indexes or []
         leadingIndexes = [index for index, charOffset in indexes if charOffset <= 0]
         remainingIndexes = [(index, charOffset) for index, charOffset in indexes if charOffset > 0]
+        if leadingIndexes and syncLeadingIndexes:
+            self._sync_player()
         self._notify_indexes_immediately(leadingIndexes, cancelEvent)
         if cancelEvent.is_set():
             return
@@ -1542,6 +1733,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             options,
             originalHiddenSegments or None,
             pauseShorteningMode,
+            shortenLeadingSilence=shortenLeadingSilence,
         )
         segmentCacheKeys: list[tuple[Any, ...] | None] = []
         if len(originalHiddenSegments) > 1:
@@ -1559,6 +1751,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                             or not self._ends_with_pause_punctuation(originalHiddenSegments[segmentIndex - 1])
                         )
                     ),
+                    shortenLeadingSilence=shortenLeadingSilence if segmentIndex == 0 else None,
                 )
                 for segmentIndex, segment in enumerate(originalHiddenSegments)
             ]
@@ -1714,7 +1907,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         )
         needPunctuationMarks = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL and any(segmentHasInternalPunct)
         shortenInitialLeadingSilence = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL or (
-            pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY and cachedSegmentCount == 0
+            pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY
+            and cachedSegmentCount == 0
+            and shortenLeadingSilence is not False
         )
         silenceShortener = create_pcm_silence_shortener(
             effectiveShortenerMode,
@@ -1740,6 +1935,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             )
         pendingIndexes = sorted(remainingIndexes, key=lambda item: item[1])
         deferredMarkOffset = -1
+        prevMarkCharOffset: int | None = None
+        prevMarkSampleOffset: int | None = None
         boundarySegmentIndex = 0
         completedSegmentChars = 0
         dispatcher = _SyncedIndexDispatcher(self, cancelEvent)
@@ -1881,7 +2078,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 push_raw_pcm(payload[offsetInChunkBytes:payloadLen])
 
         def handle_mark_event(charOffset: int, sampleOffset: int | None) -> None:
-            nonlocal markTieSeq
+            nonlocal markTieSeq, prevMarkCharOffset, prevMarkSampleOffset
             if sampleOffset is None:
                 on_mark_impl(charOffset)
                 return
@@ -1891,7 +2088,28 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             clampedSample = max(0, int(sampleOffset))
             if silenceShortener is not None and effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL:
                 isPausePunct, _spanEnd = mark_starts_pause_punctuation(text, clampedOffset)
-                silenceShortener.note_timepoint(clampedSample, isPausePunctuation=isPausePunct)
+                if isPausePunct:
+                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=True)
+                elif not mark_is_non_word_continuation(text, clampedOffset):
+                    hadOpenPunct = silenceShortener.has_open_punctuation_window
+                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False)
+                    if (
+                        not hadOpenPunct
+                        and prevMarkCharOffset is not None
+                        and prevMarkSampleOffset is not None
+                        and clampedOffset > prevMarkCharOffset
+                        and any(is_pause_punctuation_at(text, pos) for pos in range(prevMarkCharOffset, clampedOffset))
+                    ):
+                        silenceShortener.note_punctuation_window(
+                            prevMarkSampleOffset,
+                            clampedSample,
+                            requireMinTrigger=True,
+                        )
+                else:
+                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False, isContinuation=True)
+                if prevMarkCharOffset is None or clampedOffset >= prevMarkCharOffset:
+                    prevMarkCharOffset = clampedOffset
+                    prevMarkSampleOffset = clampedSample
             if cacheKey is not None:
                 fullCharOffset = cachedPrefixCharacters + clampedOffset
                 if clampedSample <= rawSamplesReceived:
@@ -1913,12 +2131,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 )
 
         def on_segment_end_impl() -> None:
-            nonlocal boundarySegmentIndex, completedSegmentChars
+            nonlocal boundarySegmentIndex, completedSegmentChars, prevMarkCharOffset, prevMarkSampleOffset
             boundarySegment = (
                 synthesisSegments[boundarySegmentIndex] if boundarySegmentIndex < len(synthesisSegments) else ""
             )
             boundarySegmentIndex += 1
             completedSegmentChars += len(boundarySegment)
+            prevMarkCharOffset = None
+            prevMarkSampleOffset = None
             if silenceShortener is not None and not cancelEvent.is_set():
                 shortenBoundary = (
                     pauseShorteningMode == _PAUSE_MODE_SHORTEN_ALL
@@ -2132,10 +2352,20 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     ) -> bool:
         if not pcm or self._is_shutting_down() or self._active_cancel_set():
             return False
+        pauseEvent = self._pause_resume_event()
+        while not pauseEvent.is_set():
+            if self._is_shutting_down() or self._active_cancel_set():
+                return False
+            pauseEvent.wait(timeout=0.05)
 
         def call_feed(targetPlayer: Any) -> None:
             if onDone is not None and self._player_feed_supports_on_done(targetPlayer):
-                targetPlayer.feed(pcm, onDone=onDone)
+                self._register_pending_feed_callback(onDone, targetPlayer)
+                try:
+                    targetPlayer.feed(pcm, onDone=onDone)
+                except Exception:
+                    self._unregister_pending_feed_callback(onDone)
+                    raise
             else:
                 targetPlayer.feed(pcm)
 
@@ -2253,6 +2483,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             preferSync=True,
             failureMessage="WavePlayer sync/idle failed; recreating WavePlayer.",
         )
+        if not self._is_shutting_down() and not self._active_cancel_set():
+            self._flush_pending_feed_callbacks()
 
     def _has_queued_speech(self) -> bool:
         with self._speechCondition:
@@ -2270,7 +2502,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if not recycled:
             return
         self._clear_short_audio_cache()
-        if queueIdle and not self._shutdownEvent.is_set():
+        if not self._has_queued_speech() and not self._shutdownEvent.is_set():
             self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
 
     def _finish_request_audio(self) -> None:
@@ -2278,11 +2510,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             return
         if self._has_queued_speech():
             self._sync_player()
+            self._flush_pending_feed_callbacks()
             return
         self._drain_player(
             preferSync=False,
             failureMessage="WavePlayer.idle failed at end of request; recreating WavePlayer.",
         )
+        self._flush_pending_feed_callbacks()
 
     def _short_cache_key(
         self,
@@ -2290,8 +2524,16 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         options: dict[str, Any],
         hiddenSegments: list[str] | None = None,
         pauseShorteningMode: str = _PAUSE_MODE_DO_NOT_SHORTEN,
+        *,
+        shortenLeadingSilence: bool | None = None,
     ) -> tuple[Any, ...] | None:
-        return short_audio_cache_key(text, options, hiddenSegments, pauseShorteningMode)
+        return short_audio_cache_key(
+            text,
+            options,
+            hiddenSegments,
+            pauseShorteningMode,
+            shortenLeadingSilence=shortenLeadingSilence,
+        )
 
     def _segment_cache_key(
         self,
@@ -2302,6 +2544,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         hasPreviousSegment: bool,
         hasNextSegment: bool,
         trimLeadingSilence: bool = False,
+        shortenLeadingSilence: bool | None = None,
     ) -> tuple[Any, ...] | None:
         return segment_audio_cache_key(
             text,
@@ -2310,6 +2553,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             hasPreviousSegment=hasPreviousSegment,
             hasNextSegment=hasNextSegment,
             trimLeadingSilence=trimLeadingSilence,
+            shortenLeadingSilence=shortenLeadingSilence,
         )
 
     def _get_cached_audio(self, key: tuple[Any, ...]) -> bytes | None:
@@ -2437,7 +2681,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     ) -> dict[str, Any]:
         text = _normalize_mathematical_alphanumeric(text)
         # Unmarked commands can be NVDA's normalized copies of Google profile commands.
-        # External NVDA/app language changes are ignored by _speech_chunks when disabled.
+        # External NVDA/app language changes are ignored by _iter_speech_chunks when disabled.
         if not self._auto_language_detection_enabled():
             return self._speech_profile(activeVoice, rate, rateBoost, pitch, volume)
         candidateLanguages = self._auto_language_candidates()
@@ -2551,18 +2795,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             return standby._select_auto_language_preferred(candidateLanguages, fallbackVoice, self.catalog)
 
     def _auto_language_candidate_for_language(self, language: str | None, candidateLanguages: list[str]) -> str:
-        normalizedLanguage = self._normalize_language(language)
-        if normalizedLanguage:
-            for candidate in candidateLanguages:
-                if self._normalize_language(candidate) == normalizedLanguage:
-                    return candidate
+        if not language or not candidateLanguages:
+            return ""
+        matched = language_detector._candidate_for_language(language, candidateLanguages)
+        if matched is not None:
+            return matched
         languageKeys = self._language_match_keys(language)
         for candidate in candidateLanguages:
             if self._language_match_keys(candidate).intersection(languageKeys):
-                return candidate
-        languageRoot = self._language_root(language)
-        for candidate in candidateLanguages:
-            if self._language_root(candidate) == languageRoot:
                 return candidate
         return ""
 
@@ -2614,80 +2854,45 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         voice: str | None = None,
         rateBoost: bool | None = None,
     ) -> dict[str, Any]:
-        with self._catalog_lock():
-            speaker = self.catalog.speaker_for_voice(voice or self._current_speaker_id())
-            package = self.catalog.package_for_voice(speaker.id)
         rateBoostVal = bool(self._rateBoost if rateBoost is None else rateBoost)
-        options = audio_math.build_speech_options(
-            speaker_id=speaker.id,
-            speaker_name=speaker.name,
-            lang=speaker.language,
-            package_id=package.id,
-            rate=rate,
-            pitch=pitch,
-            volume=volume,
-            rateBoost=rateBoostVal,
-        )
-        return options
+        with self._catalog_lock():
+            return standby._speech_options(
+                self.catalog,
+                rate,
+                pitch,
+                volume,
+                voice or self._current_speaker_id(),
+                rateBoostVal,
+            )
 
     def _uses_protected_engine_rate(self, packageId: str) -> bool:
         return audio_math.uses_protected_engine_rate(packageId)
 
     def _voice_for_language(self, lang: str | None, fallbackVoice: str) -> str:
         with self._catalog_lock():
-            if not lang:
-                return self._speaker_for_voice_or_language(fallbackVoice)
-            normalizedLang = self._normalize_language(lang)
-            if not normalizedLang:
-                return self._speaker_for_voice_or_language(fallbackVoice)
-            fallbackVoice = self._speaker_for_voice_or_language(fallbackVoice)
-            if not fallbackVoice:
-                for speaker in self._speakers_for_language(normalizedLang):
-                    return speaker.id
-                return ""
-            try:
-                fallbackSpeaker = self.catalog.speaker_for_voice(fallbackVoice)
-            except Exception:
-                fallbackSpeaker = None
-            if fallbackSpeaker is not None and self._language_matches(fallbackSpeaker.language, normalizedLang):
-                return fallbackVoice
-            for speaker in self._speakers_for_language(normalizedLang):
-                return speaker.id
-            # Language redirect: map unsupported locale to best available alternative.
-            redirected = language_detector.redirect_language(normalizedLang, self.availableLanguages)
-            if redirected:
-                for speaker in self._speakers_for_language(redirected):
-                    return speaker.id
-            rootLang = normalizedLang.split("-", 1)[0]
-            if (
-                fallbackSpeaker is not None
-                and self._normalize_language(fallbackSpeaker.language).split("-", 1)[0] == rootLang
-            ):
-                return fallbackVoice
-            for language, speakers in self._speakersByLanguage.items():
-                if self._normalize_language(language).split("-", 1)[0] == rootLang:
-                    return speakers[0].id
-            return fallbackVoice
+            return standby._voice_for_language(
+                self.catalog,
+                lang,
+                fallbackVoice,
+                speakersByLanguage=self._speakersByLanguage,
+                availableLanguages=self.availableLanguages,
+                defaultVoice=self._current_speaker_id(),
+            )
 
     def _speaker_for_voice_or_language(self, value: str | None) -> str:
         with self._catalog_lock():
-            if value:
-                try:
-                    return self.catalog.speaker_for_voice(value).id
-                except Exception:
-                    pass
-                for speaker in self._speakers_for_language(value):
-                    return speaker.id
-            return self._current_speaker_id()
+            return standby._speaker_for_voice_or_language(
+                self.catalog,
+                value,
+                speakersByLanguage=self._speakersByLanguage,
+                defaultVoice=self._current_speaker_id(),
+            )
 
     def _normalize_language(self, lang: str | None) -> str:
         return language_utils.normalize_language(lang)
 
     def _language_match_keys(self, language: str | None) -> set[str]:
-        key = self._normalize_language(language)
-        if not key:
-            return set()
-        return language_detector.language_match_keys(key)
+        return language_detector.language_match_keys(language)
 
     def _language_matches(self, left: str | None, right: str | None) -> bool:
         return language_detector.language_matches(left, right)
@@ -2701,6 +2906,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     def _get_voice(self) -> str:
         return self.__voice
 
+    def _on_voice_or_variant_changed(self) -> None:
+        self._clear_short_audio_cache()
+        self._reload_voice_dict()
+        self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
+
     def _set_voice(self, value: str) -> None:
         with self._catalog_lock():
             if value not in self.availableVoices:
@@ -2709,9 +2919,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             self._availableVariants = self._build_available_variants(value)
             if getattr(self, "_SynthDriver__variant", "") not in self._availableVariants:
                 self.__variant = next(iter(self._availableVariants), "")
-        self._clear_short_audio_cache()
-        self._reload_voice_dict()
-        self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
+        self._on_voice_or_variant_changed()
 
     def _get_variant(self) -> str:
         return self._current_speaker_id()
@@ -2723,9 +2931,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 self.__variant = value
             else:
                 self.__variant = next(iter(variants), "")
-        self._clear_short_audio_cache()
-        self._reload_voice_dict()
-        self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
+        self._on_voice_or_variant_changed()
 
     def _reload_voice_dict(self) -> None:
         if speechDictHandler is None:
@@ -2755,37 +2961,29 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if not self._auto_language_detection_enabled():
             return self._warmup_voice_ids_for_voice(currentVoice)
         candidateLanguages = self._auto_language_candidates_in_warmup_order(currentVoice)
-        if not candidateLanguages:
-            return self._warmup_voice_ids_for_voice(currentVoice)
 
-        voiceIds: list[str] = []
-        seenPackages: set[str] = set()
-        for language in candidateLanguages:
-            profile = self._auto_language_profile(
-                language,
-                currentVoice,
-                self._rate,
-                self._rateBoost,
-                self._pitch,
-                self._volume,
-            )
-            voiceId = str(profile.get("voice") or "")
-            if not voiceId:
-                continue
-            for warmupVoiceId in self._warmup_voice_ids_for_voice(voiceId):
-                try:
-                    with self._catalog_lock():
-                        packageId = self.catalog.package_for_voice(warmupVoiceId).id
-                except Exception:
-                    log.debugWarning(
-                        "Could not resolve Google TTS preload package for %s.", warmupVoiceId, exc_info=True
-                    )
-                    continue
-                if packageId in seenPackages:
-                    continue
-                seenPackages.add(packageId)
-                voiceIds.append(warmupVoiceId)
-        return voiceIds or [currentVoice]
+        def _package_id_for_voice(warmupVoiceId: str) -> str:
+            with self._catalog_lock():
+                return self.catalog.package_for_voice(warmupVoiceId).id
+
+        return standby._collect_warmup_voice_ids(
+            currentVoice,
+            candidateLanguages,
+            lambda language: str(
+                self._auto_language_profile(
+                    language,
+                    currentVoice,
+                    self._rate,
+                    self._rateBoost,
+                    self._pitch,
+                    self._volume,
+                ).get("voice")
+                or ""
+            ),
+            self._warmup_voice_ids_for_voice,
+            _package_id_for_voice,
+            logLabel="preload",
+        )
 
     def _auto_language_candidates_in_warmup_order(self, currentVoice: str) -> list[str]:
         candidateLanguages = self._auto_language_candidates()
@@ -2797,39 +2995,25 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         )
 
     def _warmup_voice_ids_for_voice(self, voiceId: str, seenPackages: set[str] | None = None) -> list[str]:
-        if seenPackages is None:
-            seenPackages = set()
-        try:
-            with self._catalog_lock():
-                speaker = self.catalog.speaker_for_voice(voiceId)
-                package = self.catalog.package_for_voice(voiceId)
-        except Exception:
-            log.debugWarning("Could not resolve Google TTS preload voice %s.", voiceId, exc_info=True)
-            return []
-        if package.id in seenPackages:
-            return []
-        seenPackages.add(package.id)
-        voiceIds: list[str] = []
-        if package.dependentVoiceId:
-            dependencyVoiceId = self._voice_id_for_package(package.dependentVoiceId, speaker.speaker)
-            if dependencyVoiceId:
-                voiceIds.extend(self._warmup_voice_ids_for_voice(dependencyVoiceId, seenPackages))
-        if voiceId not in voiceIds:
-            voiceIds.append(voiceId)
-        return voiceIds
+        with self._catalog_lock():
+            return standby._warmup_voice_ids_for_voice(
+                self.catalog,
+                voiceId,
+                seenPackages,
+                speakersByPackage=self._speakersByPackage,
+                logLabel="preload",
+            )
 
     def _voice_id_for_package(self, packageId: str, preferredSpeaker: str | None = None) -> str:
         with self._catalog_lock():
             return standby._voice_id_for_package(self.catalog, self._speakersByPackage, packageId, preferredSpeaker)
 
     def _warmup_options_for_voice_ids(self, voiceIds: list[str]) -> list[dict[str, Any]]:
-        optionsList: list[dict[str, Any]] = []
-        for voiceId in voiceIds:
-            try:
-                optionsList.append(self._speech_options(self._rate, self._pitch, 0, voiceId, self._rateBoost))
-            except Exception:
-                log.debugWarning("Could not prepare Google TTS preload options for %s.", voiceId, exc_info=True)
-        return optionsList
+        return standby._warmup_options_for_voice_ids(
+            voiceIds,
+            lambda voiceId: self._speech_options(self._rate, self._pitch, 0, voiceId, self._rateBoost),
+            logLabel="preload",
+        )
 
     def _warm_current_voice_async(self, delay: float = 0.0) -> None:
         if self._shutdownEvent.is_set():
@@ -2839,12 +3023,16 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if not priorityOptionsList:
             return
         with self._warmup_lock():
-            if self._shutdownEvent.is_set():
+            if self._shutdownEvent.is_set() or self._has_queued_speech():
                 return
             with suppress(Exception):
                 self._warmupCancelEvent.set()
             cancelEvent = threading.Event()
             self._warmupCancelEvent = cancelEvent
+            warmupThreads = getattr(self, "_warmupThreads", None)
+            if warmupThreads is None:
+                warmupThreads = set()
+                self._warmupThreads = warmupThreads
 
             def preload_options(optionsList: list[dict[str, Any]]) -> bool:
                 for options in optionsList:
@@ -2892,11 +3080,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                         return
                     preload_options(priorityOptionsList)
                 finally:
+                    current = threading.current_thread()
                     with self._warmup_lock():
-                        if getattr(self, "_warmupThread", None) is threading.current_thread():
+                        warmupThreads.discard(current)
+                        if getattr(self, "_warmupThread", None) is current:
                             self._warmupThread = None
 
             thread = threading.Thread(name="googleTtsForNvda.preload", target=warm, daemon=True)
+            warmupThreads.add(thread)
             self._warmupThread = thread
             thread.start()
 

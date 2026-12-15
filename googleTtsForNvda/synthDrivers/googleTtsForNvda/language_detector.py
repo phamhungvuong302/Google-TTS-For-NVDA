@@ -22,15 +22,26 @@ GOOGLE_TTS_LANG_CHANGE_ATTR: str = "googleTtsForNvdaLanguage"
 MISSING_GOOGLE_TTS_LANGUAGE: object = object()
 
 try:
-    from speech.commands import SpeechCommand as _SpeechCommandBase
+    from speech.commands import SynthParamCommand as _SpeechCommandBase
 except Exception:  # pragma: no cover - NVDA is not available in local unit checks.
-    _SpeechCommandBase = object  # type: ignore[misc,assignment]
+    try:
+        from speech.commands import SpeechCommand as _SpeechCommandBase
+    except Exception:
+        _SpeechCommandBase = object  # type: ignore[misc,assignment]
 
 
 class GoogleTtsProfileLangCommand(_SpeechCommandBase):  # type: ignore[valid-type,misc]
     def __init__(self, language: str | None, *, spelling: bool = False) -> None:
         self.language = language
         self.spelling = bool(spelling)
+        self.isDefault = language is None
+
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        if isinstance(other, GoogleTtsProfileLangCommand):
+            return self.language == other.language and self.spelling == other.spelling
+        return super().__eq__(other)
 
     def __repr__(self) -> str:
         return f"GoogleTtsProfileLangCommand({self.language!r}, spelling={self.spelling!r})"
@@ -102,13 +113,15 @@ _LANGUAGE_REDIRECTS: dict[str, str] = {
     "pt-pt": "pt-br",
     "pt-ao": "pt-br",
     "pt-mz": "pt-br",
-    "es-es": "es-mx",
-    "es-ar": "es-mx",
-    "es-co": "es-mx",
-    "es-cl": "es-mx",
-    "es-ve": "es-mx",
-    "es-pe": "es-mx",
-    "es-ec": "es-mx",
+    "es-es": "es-us",
+    "es-ar": "es-us",
+    "es-co": "es-us",
+    "es-cl": "es-us",
+    "es-ve": "es-us",
+    "es-pe": "es-us",
+    "es-ec": "es-us",
+    "es-mx": "es-us",
+    "es-419": "es-us",
     "de-at": "de-de",
     "de-ch": "de-de",
     "en-ca": "en-us",
@@ -312,6 +325,7 @@ def _latin_fallback_candidate(
     normalizedText: str,
     candidateLanguages: list[str],
     candidateRoots: list[str],
+    preferredLanguage: str | None = None,
 ) -> str | None:
     """Resolve a Latin candidate when the text actually contains Latin letters."""
     from .language_profiles import get_character_script, is_letter_codepoint, latin_exemplar_signal
@@ -322,9 +336,9 @@ def _latin_fallback_candidate(
         return None
     exemplarWinner = latin_exemplar_signal(normalizedText, candidateRoots)
     if exemplarWinner:
-        return _candidate_for_language(exemplarWinner, candidateLanguages)
+        return _candidate_for_language(exemplarWinner, candidateLanguages, preferredLanguage)
     if "en" in candidateRoots and any(c.isascii() and is_letter_codepoint(ord(c)) for c in normalizedText):
-        return _candidate_for_language("en", candidateLanguages)
+        return _candidate_for_language("en", candidateLanguages, preferredLanguage)
     latinCandidates = [
         c for c in candidateLanguages if "Latin" in SUPPORTED_LANGUAGE_SCRIPTS.get(_canonical_language_root(c), ())
     ]
@@ -380,7 +394,7 @@ def detect_language(
     # CLD2 statistical detection
     result = _detector.detect(normalizedText)
     if result is not None:
-        candidate = _candidate_for_language(result.language, candidateLanguages)
+        candidate = _candidate_for_language(result.language, candidateLanguages, preferredLanguage)
         if candidate is not None and (result.isReliable or result.percent >= _MIN_RELIABLE_PERCENT):
             return candidate
 
@@ -388,10 +402,10 @@ def detect_language(
     # mixed text like "API の使い方" or "OK Привет" routes to its non-Latin script.
     scriptSignal = language_script_signal(normalizedText, candidateRoots)
     if scriptSignal:
-        return _candidate_for_language(scriptSignal, candidateLanguages)
+        return _candidate_for_language(scriptSignal, candidateLanguages, preferredLanguage)
 
     # Latin exemplar & plain Latin heuristics (guarded by actual Latin letter presence)
-    latinFallback = _latin_fallback_candidate(normalizedText, candidateLanguages, candidateRoots)
+    latinFallback = _latin_fallback_candidate(normalizedText, candidateLanguages, candidateRoots, preferredLanguage)
     if latinFallback:
         return latinFallback
 
@@ -401,27 +415,38 @@ def detect_language(
     return None
 
 
-def _candidate_for_language(language: str, candidateLanguages: list[str]) -> str | None:
+def _candidate_for_language(
+    language: str,
+    candidateLanguages: list[str],
+    preferredLanguage: str | None = None,
+) -> str | None:
     languageKey = _normalize_language(language)
     if not languageKey:
         return None
     for candidate in candidateLanguages:
         if _normalize_language(candidate) == languageKey:
             return candidate
+    orderedCandidates = candidateLanguages
+    if preferredLanguage:
+        prefKey = _normalize_language(preferredLanguage)
+        if prefKey:
+            preferredMatches = [c for c in candidateLanguages if _normalize_language(c) == prefKey]
+            if preferredMatches:
+                orderedCandidates = preferredMatches + [c for c in candidateLanguages if c not in preferredMatches]
     languageAliases = set(_subtag_alias_candidates(languageKey))
-    for candidate in candidateLanguages:
+    for candidate in orderedCandidates:
         if _normalize_language(candidate) in languageAliases:
             return candidate
     languageRoot = _language_root(languageKey)
-    for candidate in candidateLanguages:
+    for candidate in orderedCandidates:
         if _language_root(candidate) == languageRoot:
             return candidate
     canonicalRoot = _canonical_language_root(languageKey)
-    for candidate in candidateLanguages:
+    for candidate in orderedCandidates:
         if _canonical_language_root(candidate) == canonicalRoot:
             return candidate
     if _language_family(languageKey) == "zh":
-        for candidate in candidateLanguages:
+        for candidate in orderedCandidates:
             if _language_family(candidate) == "zh":
                 return candidate
     return None

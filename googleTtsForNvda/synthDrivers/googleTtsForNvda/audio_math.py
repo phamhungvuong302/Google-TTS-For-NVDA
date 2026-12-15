@@ -62,7 +62,7 @@ def end_of_utterance_rate_factor(rate: int) -> float:
 
 
 def clamp_int(value: Any, default: int = 50, minimum: int = 0, maximum: int = 100) -> int:
-    """Safely coerce a numeric/config value to a bounded integer, tolerating floats, strings, NaN, and infinity."""
+    """Coerce a numeric/config value to a bounded integer, tolerating floats, strings, NaN, and infinity."""
     try:
         fallback = max(minimum, min(maximum, int(default)))
     except (TypeError, ValueError, OverflowError):
@@ -79,7 +79,7 @@ def clamp_int(value: Any, default: int = 50, minimum: int = 0, maximum: int = 10
 
 
 def coerce_bool(value: Any, default: bool = False) -> bool:
-    """Safely coerce a boolean, string flag, or None config value to bool."""
+    """Coerce a boolean, string flag, or None config value to bool."""
     if isinstance(value, bool):
         return value
     if isinstance(value, str):

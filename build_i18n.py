@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
 import contextlib
 import copy
 import difflib
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -92,20 +94,30 @@ DEFAULT_NVDA_LOCALE_DIRS = (
     Path(r"C:\Program Files\NVDA\locale"),
     Path(r"C:\Program Files (x86)\NVDA\locale"),
 )
-POEDIT_MSGMERGE_RELATIVE_PATH = Path("Poedit") / "GettextTools" / "bin" / "msgmerge.exe"
-POEDIT_MSGFMT_RELATIVE_PATH = Path("Poedit") / "GettextTools" / "bin" / "msgfmt.exe"
+WINDOWS_GETTEXT_MSGMERGE_RELATIVE_PATH = Path("Poedit") / "GettextTools" / "bin" / "msgmerge.exe"
+WINDOWS_GETTEXT_MSGFMT_RELATIVE_PATH = Path("Poedit") / "GettextTools" / "bin" / "msgfmt.exe"
 MANIFEST_KEYS = ("summary", "description", "changelog")
 PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
-# Unnamed percent interpolations (e.g. %s, %d, %10.2f, %-5s, % d, but not %% or 50%+a)
+# Unnamed percent interpolations (e.g. %s, %d, %dMB, %10.2f, %-5s, % d, but not %%, 50%+a, or 50% a)
 RE_UNNAMED_PERCENT = re.compile(
     r"""
-    (?:(?<!\d)%|%(?![+-]))
-    [#0+\- ]*
-    \d*
-    (?:\.\d+)?
-    [hlL]?
-    [diouxXeEfFgGcrsa]
-    (?![A-Za-z])
+    (?:
+        (?:(?<!\d)%|%(?![+\- ]))
+        [#0+\-]*
+        \d*
+        (?:\.\d+)?
+        [hlL]?
+        [diouxXeEfFgGcrsa]
+    |
+        (?<!\d)%
+        (?=[#0+\- ]*\ )
+        [#0+\- ]+
+        \d*
+        (?:\.\d+)?
+        [hlL]?
+        [diouxXeEfFgGcrsa]
+        (?![A-Za-z])
+    )
     """,
     flags=re.VERBOSE,
 )
@@ -113,8 +125,9 @@ RE_UNNAMED_PERCENT = re.compile(
 RE_NAMED_PERCENT = re.compile(r"%\([^()]+\)[#0+\- ]*\d*(?:\.\d+)?[hlL]?[diouxXeEfFgGcrsa]")
 # Brace format interpolations (e.g. {name}, {name!r}, {name:format}, {0})
 RE_FORMAT = re.compile(r"\{([^{}:!]*)(?:![^{}:]*)?(?::[^{}]*)?\}")
-VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input", "meta", "link"})
-ALL_VOID_HTML_TAGS = VOID_HTML_TAGS | {"area", "base", "col", "embed", "param", "source", "track", "wbr"}
+ALL_VOID_HTML_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
 DANGEROUS_HTML_TAGS = frozenset(
     {
         "script",
@@ -286,6 +299,16 @@ def _decode_po_string(token: str) -> str:
         raise ValueError(f"malformed PO string {token!r}: expected double-quoted string")
     inner = token[1:-1]
     out: list[str] = []
+    byte_buf = bytearray()
+
+    def flush_bytes() -> None:
+        if byte_buf:
+            try:
+                out.append(byte_buf.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"malformed PO string {token!r}: invalid UTF-8 byte escape sequence") from exc
+            byte_buf.clear()
+
     idx = 0
     length = len(inner)
     while idx < length:
@@ -293,6 +316,7 @@ def _decode_po_string(token: str) -> str:
         if ch in ('"', "\n", "\r"):
             raise ValueError(f"malformed PO string {token!r}: unescaped {ch!r}")
         if ch != "\\":
+            flush_bytes()
             out.append(ch)
             idx += 1
             continue
@@ -301,6 +325,7 @@ def _decode_po_string(token: str) -> str:
             raise ValueError(f"malformed PO string {token!r}: trailing backslash")
         esc = inner[idx]
         if esc in _PO_SIMPLE_ESCAPES:
+            flush_bytes()
             out.append(_PO_SIMPLE_ESCAPES[esc])
             idx += 1
         elif esc in "01234567":
@@ -310,7 +335,7 @@ def _decode_po_string(token: str) -> str:
             val = int(inner[idx:end], 8)
             if val > 0xFF:
                 raise ValueError(f"malformed PO string {token!r}: octal escape out of range")
-            out.append(chr(val))
+            byte_buf.append(val)
             idx = end
         elif esc == "x":
             hex_start = idx + 1
@@ -319,10 +344,11 @@ def _decode_po_string(token: str) -> str:
                 hex_end += 1
             if hex_end == hex_start:
                 raise ValueError(f"malformed PO string {token!r}: invalid hex escape")
-            out.append(chr(int(inner[hex_start:hex_end], 16)))
+            byte_buf.append(int(inner[hex_start:hex_end], 16))
             idx = hex_end
         else:
             raise ValueError(f"malformed PO string {token!r}: unknown escape \\{esc}")
+    flush_bytes()
     return "".join(out)
 
 
@@ -335,134 +361,256 @@ def _match_po_keyword(line: str, keyword: str) -> str | None:
     return None
 
 
-def _iter_po_records(path: Path) -> list[tuple[str | None, str, str, bool]]:
-    entries: list[tuple[str | None, str, str, bool]] = []
-    msgctxt_parts: list[str] = []
-    msgid_parts: list[str] = []
-    msgstr_parts: list[str] = []
-    plural_parts: list[str] = []
-    has_msgctxt = False
-    has_msgid = False
-    has_msgstr = False
-    has_msgstr_zero = False
+@dataclass(frozen=True)
+class _PoRecord:
+    msgctxt: str | None
+    msgid: str
+    msgid_plural: str | None
+    msgstr: str
+    plural_msgstrs: tuple[str, ...]
+    is_fuzzy: bool
+
+
+def _file_has_utf8_bom(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(3) == b"\xef\xbb\xbf"
+    except OSError:
+        return False
+
+
+_PO_PLURAL_MSGSTR_RE = re.compile(r"^msgstr\[(\d+)\](?:\s*(.*))?$")
+
+
+@dataclass
+class _PoEntryState:
+    msgctxt_parts: list[str] = field(default_factory=list)
+    msgid_parts: list[str] = field(default_factory=list)
+    msgid_plural_parts: list[str] = field(default_factory=list)
+    msgstr_parts: list[str] = field(default_factory=list)
+    plural_map: dict[int, list[str]] = field(default_factory=dict)
+    has_msgctxt: bool = False
+    has_msgctxt_string: bool = False
+    has_msgid: bool = False
+    has_msgid_string: bool = False
+    has_msgid_plural: bool = False
+    has_msgid_plural_string: bool = False
+    has_singular_msgstr: bool = False
+    has_singular_msgstr_string: bool = False
     active: str | None = None
+    active_plural_idx: int | None = None
+    is_fuzzy: bool = False
+
+
+def _iter_po_full_records(path: Path) -> list[_PoRecord]:
+    entries: list[_PoRecord] = []
+    state = _PoEntryState()
     next_fuzzy = False
-    is_fuzzy = False
+
+    def _validate_active_field_has_string() -> None:
+        if state.active == "msgctxt" and not state.has_msgctxt_string:
+            raise ValueError(f"missing string literal after msgctxt in PO file {path.name}")
+        if state.active == "msgid" and not state.has_msgid_string:
+            raise ValueError(f"missing string literal after msgid in PO file {path.name}")
+        if state.active == "msgid_plural" and not state.has_msgid_plural_string:
+            raise ValueError(f"missing string literal after msgid_plural in PO file {path.name}")
+        if state.active == "msgstr" and not state.has_singular_msgstr_string:
+            raise ValueError(f"missing string literal after msgstr in PO file {path.name}")
+        if (
+            state.active == "msgstr_plural"
+            and state.active_plural_idx is not None
+            and not state.plural_map.get(state.active_plural_idx)
+        ):
+            raise ValueError(f"missing string literal after msgstr[{state.active_plural_idx}] in PO file {path.name}")
 
     def commit(*, reset_next_fuzzy: bool = False) -> None:
-        nonlocal msgctxt_parts, msgid_parts, msgstr_parts, plural_parts
-        nonlocal has_msgctxt, has_msgid, has_msgstr, has_msgstr_zero, active, is_fuzzy, next_fuzzy
-        if has_msgid:
-            if not has_msgstr:
-                msgid_preview = "".join(msgid_parts)[:60]
+        nonlocal state, next_fuzzy
+        _validate_active_field_has_string()
+        if state.has_msgid:
+            if not state.has_singular_msgstr and not state.plural_map:
+                msgid_preview = "".join(state.msgid_parts)[:60]
                 raise ValueError(f"missing msgstr for msgid {msgid_preview!r} in PO file {path.name}")
-            ctx = "".join(msgctxt_parts) if has_msgctxt else None
-            msgid = "".join(msgid_parts)
-            msgstr = "".join(msgstr_parts) if msgstr_parts else "".join(plural_parts)
-            entries.append((ctx, msgid, msgstr, is_fuzzy))
-        elif has_msgctxt:
+            if state.has_msgid_plural and state.has_singular_msgstr:
+                raise ValueError(f"msgid_plural requires msgstr[N] instead of msgstr in PO file {path.name}")
+            if state.plural_map and not state.has_msgid_plural:
+                raise ValueError(f"msgstr[...] requires msgid_plural in PO file {path.name}")
+            if state.plural_map:
+                sorted_indices = sorted(state.plural_map)
+                if sorted_indices != list(range(len(sorted_indices))):
+                    raise ValueError(f"non-contiguous msgstr[N] indices {sorted_indices} in PO file {path.name}")
+            ctx = "".join(state.msgctxt_parts) if state.has_msgctxt else None
+            msgid = "".join(state.msgid_parts)
+            msgid_plural = "".join(state.msgid_plural_parts) if state.has_msgid_plural else None
+            if state.has_singular_msgstr:
+                msgstr = "".join(state.msgstr_parts)
+                plural_msgstrs: tuple[str, ...] = ()
+            else:
+                msgstr = "".join(state.plural_map.get(0, ()))
+                plural_msgstrs = tuple("".join(state.plural_map[idx]) for idx in sorted(state.plural_map))
+            entries.append(_PoRecord(ctx, msgid, msgid_plural, msgstr, plural_msgstrs, state.is_fuzzy))
+        elif state.has_msgctxt:
             raise ValueError(f"msgctxt without msgid in PO file {path.name}")
-        msgctxt_parts = []
-        msgid_parts = []
-        msgstr_parts = []
-        plural_parts = []
-        has_msgctxt = False
-        has_msgid = False
-        has_msgstr = False
-        has_msgstr_zero = False
-        active = None
-        is_fuzzy = False
+        state = _PoEntryState()
         if reset_next_fuzzy:
             next_fuzzy = False
 
     for raw_line in _split_lf(path.read_text(encoding="utf-8-sig")):
         line = raw_line.strip()
         if not line:
-            commit(reset_next_fuzzy=True)
+            if state.has_msgctxt or state.has_msgid:
+                commit(reset_next_fuzzy=True)
             continue
         if line.startswith("#~"):
             commit(reset_next_fuzzy=True)
             continue
-        if line.startswith("#,") and re.search(r"\bfuzzy\b", line):
-            next_fuzzy = True
-            continue
         if line.startswith("#"):
+            if state.has_msgctxt or state.has_msgid:
+                if state.has_singular_msgstr or state.plural_map:
+                    commit(reset_next_fuzzy=True)
+                else:
+                    raise ValueError(f"unexpected comment inside incomplete PO entry in {path.name}: {line!r}")
+            if line.startswith("#,") and "fuzzy" in {flag.strip() for flag in line[2:].split(",")}:
+                next_fuzzy = True
             continue
         if (rest := _match_po_keyword(line, "msgctxt")) is not None:
             commit()
-            active = "msgctxt"
-            has_msgctxt = True
+            state.active = "msgctxt"
+            state.has_msgctxt = True
             if rest:
-                msgctxt_parts.append(_decode_po_string(rest))
+                state.msgctxt_parts.append(_decode_po_string(rest))
+                state.has_msgctxt_string = True
             continue
-        if line.startswith('"') and active == "msgctxt":
-            msgctxt_parts.append(_decode_po_string(line))
+        if line.startswith('"') and state.active == "msgctxt":
+            state.msgctxt_parts.append(_decode_po_string(line))
+            state.has_msgctxt_string = True
             continue
         if (rest := _match_po_keyword(line, "msgid_plural")) is not None:
-            if not has_msgid:
+            _validate_active_field_has_string()
+            if not state.has_msgid:
                 raise ValueError(f"msgid_plural without msgid in PO file {path.name}: {line!r}")
-            active = "msgid_plural"
+            if state.has_msgid_plural:
+                raise ValueError(f"duplicate msgid_plural in PO file {path.name}: {line!r}")
+            if state.has_singular_msgstr or state.plural_map:
+                raise ValueError(f"msgid_plural after msgstr in PO file {path.name}: {line!r}")
+            state.has_msgid_plural = True
+            state.active = "msgid_plural"
             if rest:
-                _decode_po_string(rest)
+                state.msgid_plural_parts.append(_decode_po_string(rest))
+                state.has_msgid_plural_string = True
             continue
-        if line.startswith('"') and active == "msgid_plural":
-            _decode_po_string(line)
+        if line.startswith('"') and state.active == "msgid_plural":
+            state.msgid_plural_parts.append(_decode_po_string(line))
+            state.has_msgid_plural_string = True
             continue
-        plural_match = re.match(r"^msgstr\[(\d+)\](?:\s*(.*))?$", line)
+        plural_match = _PO_PLURAL_MSGSTR_RE.match(line)
         if plural_match:
-            if not has_msgid:
+            _validate_active_field_has_string()
+            if not state.has_msgid:
                 raise ValueError(f"msgstr[...] without msgid in PO file {path.name}: {line!r}")
+            if state.has_singular_msgstr:
+                raise ValueError(f"mixed msgstr and msgstr[...] in PO file {path.name}: {line!r}")
             plural_idx = int(plural_match.group(1))
-            if plural_idx == 0 and has_msgstr_zero:
-                raise ValueError(f"duplicate msgstr[0] in PO file {path.name}: {line!r}")
-            active = "msgstr_0" if plural_idx == 0 else "msgstr_plural"
-            has_msgstr = True
+            if plural_idx in state.plural_map:
+                raise ValueError(f"duplicate msgstr[{plural_idx}] in PO file {path.name}: {line!r}")
+            state.plural_map[plural_idx] = []
+            state.active = "msgstr_plural"
+            state.active_plural_idx = plural_idx
             rest = (plural_match.group(2) or "").strip()
             if rest:
-                decoded = _decode_po_string(rest)
-                if plural_idx == 0:
-                    plural_parts.append(decoded)
-            if plural_idx == 0:
-                has_msgstr_zero = True
+                state.plural_map[plural_idx].append(_decode_po_string(rest))
             continue
-        if line.startswith('"') and active in ("msgstr_0", "msgstr_plural"):
-            decoded = _decode_po_string(line)
-            if active == "msgstr_0":
-                plural_parts.append(decoded)
+        if line.startswith('"') and state.active == "msgstr_plural" and state.active_plural_idx is not None:
+            state.plural_map[state.active_plural_idx].append(_decode_po_string(line))
             continue
         if (rest := _match_po_keyword(line, "msgid")) is not None:
-            if has_msgid:
+            if state.has_msgid:
                 commit()
-            active = "msgid"
-            has_msgid = True
-            is_fuzzy = next_fuzzy
+            else:
+                _validate_active_field_has_string()
+            state.active = "msgid"
+            state.has_msgid = True
+            state.is_fuzzy = next_fuzzy
             next_fuzzy = False
             if rest:
-                msgid_parts.append(_decode_po_string(rest))
+                state.msgid_parts.append(_decode_po_string(rest))
+                state.has_msgid_string = True
             continue
         if (rest := _match_po_keyword(line, "msgstr")) is not None:
-            if not has_msgid:
+            _validate_active_field_has_string()
+            if not state.has_msgid:
                 raise ValueError(f"msgstr without preceding msgid in PO file {path.name}: {line!r}")
-            if has_msgstr:
+            if state.has_singular_msgstr or state.plural_map:
                 raise ValueError(f"duplicate msgstr in PO file {path.name}: {line!r}")
-            active = "msgstr"
-            has_msgstr = True
+            state.active = "msgstr"
+            state.has_singular_msgstr = True
             if rest:
-                msgstr_parts.append(_decode_po_string(rest))
+                state.msgstr_parts.append(_decode_po_string(rest))
+                state.has_singular_msgstr_string = True
             continue
-        if line.startswith('"') and active == "msgid":
-            msgid_parts.append(_decode_po_string(line))
+        if line.startswith('"') and state.active == "msgid":
+            state.msgid_parts.append(_decode_po_string(line))
+            state.has_msgid_string = True
             continue
-        if line.startswith('"') and active == "msgstr":
-            msgstr_parts.append(_decode_po_string(line))
+        if line.startswith('"') and state.active == "msgstr":
+            state.msgstr_parts.append(_decode_po_string(line))
+            state.has_singular_msgstr_string = True
             continue
         raise ValueError(f"unexpected line in PO file {path.name}: {line!r}")
     commit(reset_next_fuzzy=True)
     return entries
 
 
+def _iter_po_records(path: Path) -> list[tuple[str | None, str, str, bool]]:
+    return [(rec.msgctxt, rec.msgid, rec.msgstr, rec.is_fuzzy) for rec in _iter_po_full_records(path)]
+
+
+def _build_mo_catalog_from_po(po_path: Path) -> dict[str, str]:
+    """Build binary .mo entries preserving msgctxt (\\x04) and plural forms (\\x00)."""
+    entries: dict[str, str] = {}
+    for rec in _iter_po_full_records(po_path):
+        if rec.is_fuzzy and not (rec.msgctxt is None and rec.msgid == ""):
+            continue
+        if rec.plural_msgstrs:
+            if not rec.plural_msgstrs[0]:
+                continue
+            key = rec.msgid if rec.msgid_plural is None else f"{rec.msgid}\x00{rec.msgid_plural}"
+            if rec.msgctxt is not None:
+                key = f"{rec.msgctxt}\x04{key}"
+            entries[key] = "\x00".join(rec.plural_msgstrs)
+        else:
+            if not rec.msgstr:
+                continue
+            key = f"{rec.msgctxt}\x04{rec.msgid}" if rec.msgctxt is not None else rec.msgid
+            entries[key] = rec.msgstr
+    return entries
+
+
 def _iter_po_entries(path: Path) -> list[tuple[str, str, bool]]:
     return [(msgid, msgstr, is_fuzzy) for _ctx, msgid, msgstr, is_fuzzy in _iter_po_records(path)]
+
+
+def _parse_po_details(path: Path) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Parse a PO file once into (all_entries, compiled_entries, fuzzy_msgids)."""
+    all_entries: dict[str, str] = {}
+    compiled_entries: dict[str, str] = {}
+    fuzzy_msgids: set[str] = set()
+    uncontextualized_msgids: set[str] = set()
+    for ctx, msgid, msgstr, is_fuzzy in _iter_po_records(path):
+        if is_fuzzy and msgid:
+            fuzzy_msgids.add(msgid)
+        if ctx is not None and msgid in uncontextualized_msgids:
+            continue
+        if ctx is None:
+            uncontextualized_msgids.add(msgid)
+        all_entries[msgid] = msgstr
+        if is_fuzzy and msgid != "":
+            if ctx is None:
+                compiled_entries.pop(msgid, None)
+        elif msgstr:
+            compiled_entries[msgid] = msgstr
+        elif ctx is None:
+            compiled_entries.pop(msgid, None)
+    return all_entries, compiled_entries, fuzzy_msgids
 
 
 def _parse_po(
@@ -471,14 +619,16 @@ def _parse_po(
     include_untranslated: bool = False,
     include_fuzzy: bool = True,
 ) -> dict[str, str]:
-    entries: dict[str, str] = {}
-    for msgid, msgstr, is_fuzzy in _iter_po_entries(path):
-        if is_fuzzy and not include_fuzzy and msgid != "":
-            if include_untranslated:
-                entries[msgid] = ""
-        elif msgstr or include_untranslated:
-            entries[msgid] = msgstr
-    return entries
+    all_entries, compiled_entries, _fuzzy_msgids = _parse_po_details(path)
+    if include_fuzzy:
+        if include_untranslated:
+            return all_entries
+        return {msgid: msgstr for msgid, msgstr in all_entries.items() if msgstr}
+    if include_untranslated:
+        return {
+            msgid: (compiled_entries.get(msgid, "") if msgid != "" else msgstr) for msgid, msgstr in all_entries.items()
+        }
+    return compiled_entries
 
 
 def _po_fuzzy_msgids(path: Path) -> set[str]:
@@ -502,7 +652,7 @@ def _translatable_source_messages() -> dict[str, list[str]]:
         messages.setdefault(value, []).append(f"manifest.ini:{key}")
     for source_dir in TRANSLATABLE_SOURCE_DIRS:
         for path in sorted(source_dir.rglob("*.py")):
-            if any(part in SKIPPED_SOURCE_PARTS for part in path.parts):
+            if any(part in SKIPPED_SOURCE_PARTS for part in path.relative_to(source_dir).parts):
                 continue
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
@@ -520,17 +670,21 @@ def _translatable_source_messages() -> dict[str, list[str]]:
                 message = node.args[0].value
                 if not message:
                     continue
-                location = _relative_to_addon(path).as_posix()
-                messages.setdefault(message, []).append(f"{location}:{node.lineno}")
+                location = f"{_relative_to_addon(path).as_posix()}:{node.lineno}"
+                refs = messages.setdefault(message, [])
+                if location not in refs:
+                    refs.append(location)
     return messages
 
 
 def _manifest_version() -> str:
     text = MANIFEST_SOURCE.read_text(encoding="utf-8-sig")
-    match = re.search(r"^version\s*=\s*([^\r\n#]+)", text, re.MULTILINE)
-    if match is None:
+    raw_version = _extract_manifest_field(text, "version")
+    if raw_version is None:
+        if re.search(r"^version[ \t]*=", text, re.MULTILINE):
+            raise ValueError(f"Manifest version is empty in {_relative_to_addon(MANIFEST_SOURCE)}")
         raise ValueError(f"Manifest version could not be read from {_relative_to_addon(MANIFEST_SOURCE)}")
-    version = match.group(1).strip().strip("\"'")
+    version = raw_version.strip()
     if not version:
         raise ValueError(f"Manifest version is empty in {_relative_to_addon(MANIFEST_SOURCE)}")
     return version
@@ -566,52 +720,143 @@ def _append_po_string(lines: list[str], keyword: str, value: str) -> None:
     lines.extend(quoted_lines[1:])
 
 
+_PO_HEADER_ORDERED_KEYS = (
+    "Project-Id-Version",
+    "Report-Msgid-Bugs-To",
+    "POT-Creation-Date",
+    "PO-Revision-Date",
+    "Last-Translator",
+    "Language-Team",
+    "Language",
+    "MIME-Version",
+    "Content-Type",
+    "Content-Transfer-Encoding",
+    "Plural-Forms",
+)
+_PO_HEADER_CANONICAL_KEYS = {key.casefold(): key for key in _PO_HEADER_ORDERED_KEYS}
+_PO_HEADER_OPTIONAL_DEFAULTS = (
+    ("Report-Msgid-Bugs-To", ""),
+    ("POT-Creation-Date", "YEAR-MO-DA HO:MI+ZONE"),
+    ("PO-Revision-Date", "YEAR-MO-DA HO:MI+ZONE"),
+    ("Last-Translator", "FULL NAME <EMAIL@ADDRESS>"),
+    ("Language-Team", "LANGUAGE <LL@li.org>"),
+)
+
+
+def _format_po_header_lines(
+    header_dict: dict[str, str],
+    language: str,
+    comments: list[str] | None = None,
+) -> list[str]:
+    version = _manifest_version()
+    resolved = dict(header_dict)
+    resolved["Project-Id-Version"] = f"Google TTS For NVDA {version}"
+    for key, default_value in _PO_HEADER_OPTIONAL_DEFAULTS:
+        resolved.setdefault(key, default_value)
+    resolved["Language"] = language
+    resolved["MIME-Version"] = "1.0"
+    resolved["Content-Type"] = "text/plain; charset=UTF-8"
+    resolved["Content-Transfer-Encoding"] = "8bit"
+
+    lines: list[str] = list(comments) if comments else []
+    lines.extend(['msgid ""', 'msgstr ""'])
+    for key in _PO_HEADER_ORDERED_KEYS:
+        if key in resolved:
+            lines.append(f'"{_po_escape(key)}: {_po_escape(resolved[key])}\\n"')
+    for key, value in resolved.items():
+        if key not in _PO_HEADER_ORDERED_KEYS:
+            lines.append(f'"{_po_escape(key)}: {_po_escape(value)}\\n"')
+    return lines
+
+
 def _build_po_header(
     comments: list[str] | None = None,
     language: str = "",
 ) -> list[str]:
-    version = _manifest_version()
-    lines: list[str] = []
-    if comments:
-        lines.extend(comments)
-    lines.extend(
-        [
-            'msgid ""',
-            'msgstr ""',
-            f'"Project-Id-Version: Google TTS For NVDA {_po_escape(version)}\\n"',
-            '"Report-Msgid-Bugs-To: \\n"',
-            '"POT-Creation-Date: YEAR-MO-DA HO:MI+ZONE\\n"',
-            '"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\\n"',
-            '"Last-Translator: FULL NAME <EMAIL@ADDRESS>\\n"',
-            '"Language-Team: LANGUAGE <LL@li.org>\\n"',
-            f'"Language: {_po_escape(language)}\\n"',
-            '"MIME-Version: 1.0\\n"',
-            '"Content-Type: text/plain; charset=UTF-8\\n"',
-            '"Content-Transfer-Encoding: 8bit\\n"',
-        ]
-    )
-    return lines
+    return _format_po_header_lines({}, language=language, comments=comments)
+
+
+def _read_po_header_block(po_path: Path) -> tuple[list[str], str] | None:
+    """Read leading header comments and msgstr payload from the initial msgid "" entry."""
+    if not po_path.is_file():
+        return None
+    try:
+        lines = _split_lf(po_path.read_text(encoding="utf-8-sig"))
+    except OSError:
+        return None
+    comments: list[str] = []
+    in_header_msgid = False
+    has_msgid_string = False
+    in_header_msgstr = False
+    has_msgstr_string = False
+    header_parts: list[str] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            if in_header_msgstr:
+                break
+            if in_header_msgid:
+                return None
+            continue
+        if line.startswith("#"):
+            if in_header_msgstr:
+                break
+            if in_header_msgid:
+                return None
+            if not line.startswith(("#:", "#,", "#|", "#~")):
+                comments.append(line)
+            continue
+        if not in_header_msgid:
+            rest = _match_po_keyword(line, "msgid")
+            if rest is None:
+                return None
+            if rest:
+                try:
+                    if _decode_po_string(rest) != "":
+                        return None
+                except ValueError:
+                    return None
+                has_msgid_string = True
+            in_header_msgid = True
+            continue
+        if not in_header_msgstr:
+            if line.startswith('"'):
+                try:
+                    if _decode_po_string(line) != "":
+                        return None
+                except ValueError:
+                    return None
+                has_msgid_string = True
+                continue
+            if not has_msgid_string:
+                return None
+            rest = _match_po_keyword(line, "msgstr")
+            if rest is None:
+                return None
+            in_header_msgstr = True
+            if rest:
+                try:
+                    header_parts.append(_decode_po_string(rest))
+                except ValueError:
+                    return None
+                has_msgstr_string = True
+            continue
+        if line.startswith('"'):
+            try:
+                header_parts.append(_decode_po_string(line))
+            except ValueError:
+                return None
+            has_msgstr_string = True
+            continue
+        break
+    if not in_header_msgstr or not has_msgstr_string:
+        return None
+    return comments, "".join(header_parts)
 
 
 def _extract_po_header_comments(po_path: Path) -> list[str]:
-    comments: list[str] = []
-    if not po_path.is_file():
-        return comments
-    try:
-        for raw_line in _split_lf(po_path.read_text(encoding="utf-8-sig")):
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("#"):
-                if not line.startswith(("#:", "#,", "#|", "#~")):
-                    comments.append(line)
-            else:
-                if not re.match(r'^msgid(?:\s+""|"")$', line):
-                    return []
-                break
-    except Exception:
-        pass
-    return comments
+    header = _read_po_header_block(po_path)
+    return header[0] if header is not None else []
 
 
 def _default_po_comments(description: str = "translation") -> list[str]:
@@ -629,79 +874,50 @@ def _merge_po_header(
     comments: list[str] | None = None,
     default_comments: list[str] | None = None,
 ) -> list[str]:
-    version = _manifest_version()
-    lines: list[str] = []
-    fallback_comments = default_comments or _default_po_comments("translation")
-    if comments:
-        lines.extend(comments)
-    else:
-        lines.extend(fallback_comments)
-    lines.extend(
-        [
-            'msgid ""',
-            'msgstr ""',
-        ]
-    )
+    resolved_comments = comments if comments else (default_comments or _default_po_comments("translation"))
     if not old_header_str:
-        return _build_po_header(comments=comments or fallback_comments, language=language)
+        return _format_po_header_lines({}, language=language, comments=resolved_comments)
 
-    ordered_keys = [
-        "Project-Id-Version",
-        "Report-Msgid-Bugs-To",
-        "POT-Creation-Date",
-        "PO-Revision-Date",
-        "Last-Translator",
-        "Language-Team",
-        "Language",
-        "MIME-Version",
-        "Content-Type",
-        "Content-Transfer-Encoding",
-        "Plural-Forms",
-    ]
-    canonical_keys = {key.casefold(): key for key in ordered_keys}
     header_dict: dict[str, str] = {}
     for hline in _split_lf(old_header_str):
         if ":" in hline:
             k, v = hline.split(":", 1)
             raw_key = k.strip()
-            header_dict[canonical_keys.get(raw_key.casefold(), raw_key)] = v.strip()
+            header_dict[_PO_HEADER_CANONICAL_KEYS.get(raw_key.casefold(), raw_key)] = v.strip()
+    return _format_po_header_lines(header_dict, language=language, comments=resolved_comments)
 
-    header_dict["Project-Id-Version"] = f"Google TTS For NVDA {version}"
-    header_dict.setdefault("Report-Msgid-Bugs-To", "")
-    header_dict.setdefault("POT-Creation-Date", "YEAR-MO-DA HO:MI+ZONE")
-    header_dict.setdefault("PO-Revision-Date", "YEAR-MO-DA HO:MI+ZONE")
-    header_dict.setdefault("Last-Translator", "FULL NAME <EMAIL@ADDRESS>")
-    header_dict.setdefault("Language-Team", "LANGUAGE <LL@li.org>")
-    header_dict["Language"] = language
-    header_dict["MIME-Version"] = "1.0"
-    header_dict["Content-Type"] = "text/plain; charset=UTF-8"
-    header_dict["Content-Transfer-Encoding"] = "8bit"
 
-    for k in ordered_keys:
-        if k in header_dict:
-            lines.append(f'"{_po_escape(k)}: {_po_escape(header_dict[k])}\\n"')
-    for k, v in header_dict.items():
-        if k not in ordered_keys:
-            lines.append(f'"{_po_escape(k)}: {_po_escape(v)}\\n"')
-    return lines
+def _format_po_document(
+    header_lines: list[str],
+    entries: list[tuple[str, list[str], str, bool]],
+) -> str:
+    lines = list(header_lines)
+    for msgid, comment_lines, msgstr, is_fuzzy in entries:
+        if not msgid:
+            continue
+        lines.append("")
+        if is_fuzzy:
+            lines.append("#, fuzzy")
+        lines.extend(comment_lines)
+        _append_po_string(lines, "msgid", msgid)
+        _append_po_string(lines, "msgstr", msgstr)
+    return "\n".join(lines) + "\n"
 
 
 def _write_pot(messages: dict[str, list[str]], pot_path: Path | None = None) -> Path:
     target_pot = POT_PATH if pot_path is None else pot_path
-    lines = _build_po_header(comments=_default_po_comments("translation template"))
-    for msgid, locations in sorted(messages.items(), key=lambda item: item[0].lower()):
-        lines.append("")
-        for location in sorted(locations):
-            lines.append(f"#: {location}")
-        _append_po_string(lines, "msgid", msgid)
-        lines.append('msgstr ""')
-    _atomic_write_text(target_pot, "\n".join(lines) + "\n", prefix=".nvda-pot-")
+    header_lines = _build_po_header(comments=_default_po_comments("translation template"))
+    entries = [
+        (msgid, [f"#: {location}" for location in sorted(set(locations))], "", False)
+        for msgid, locations in sorted(messages.items(), key=lambda item: item[0].lower())
+    ]
+    _atomic_write_text(target_pot, _format_po_document(header_lines, entries), prefix=".nvda-pot-")
     return target_pot
 
 
 def _find_gettext_tool(
     name: str,
-    poedit_rel_path: Path,
+    windows_rel_path: Path,
     configured_path: Path | None = None,
 ) -> Path | None:
     if configured_path is not None:
@@ -711,13 +927,21 @@ def _find_gettext_tool(
     if found:
         return Path(found).resolve()
     candidates: list[Path] = []
+    seen_candidates: set[str] = set()
+
+    def _add_candidate(candidate: Path) -> None:
+        key = os.path.normcase(str(candidate))
+        if key not in seen_candidates:
+            seen_candidates.add(key)
+            candidates.append(candidate)
+
     for variable_name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
         root = os.environ.get(variable_name)
         if root:
-            candidates.append(Path(root) / poedit_rel_path)
+            _add_candidate(Path(root) / windows_rel_path)
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        candidates.append(Path(local_app_data) / "Programs" / poedit_rel_path)
+        _add_candidate(Path(local_app_data) / "Programs" / windows_rel_path)
     for path in candidates:
         if path.is_file():
             return path.resolve()
@@ -725,11 +949,11 @@ def _find_gettext_tool(
 
 
 def _find_msgmerge(configured_path: Path | None = None) -> Path | None:
-    return _find_gettext_tool("msgmerge", POEDIT_MSGMERGE_RELATIVE_PATH, configured_path)
+    return _find_gettext_tool("msgmerge", WINDOWS_GETTEXT_MSGMERGE_RELATIVE_PATH, configured_path)
 
 
 def _find_msgfmt(configured_path: Path | None = None) -> Path | None:
-    return _find_gettext_tool("msgfmt", POEDIT_MSGFMT_RELATIVE_PATH, configured_path)
+    return _find_gettext_tool("msgfmt", WINDOWS_GETTEXT_MSGFMT_RELATIVE_PATH, configured_path)
 
 
 def _gettext_c_env() -> dict[str, str]:
@@ -749,57 +973,48 @@ def _run_msgfmt_command(msgfmt_path: Path, output_path: Path, po_path: Path) -> 
     )
 
 
+_MSGFMT_WARNING_RE = re.compile(r"^(?:cảnh báo|warning):\s|:\s*(?:cảnh báo|warning):\s", re.IGNORECASE)
+_PO_CHARSET_RE = re.compile(r"charset=([^\s;\\]+)", re.IGNORECASE)
+_MSGMERGE_CHARSET_ERROR_RE = re.compile(
+    r"doesn't contain a header entry with a charset specification|is not a portable encoding name",
+    re.IGNORECASE,
+)
+
+
+class _MsgmergeCharsetError(RuntimeError):
+    """Raised when msgmerge rejects a PO file due to a missing or placeholder charset."""
+
+
+def _po_header_charset(header_text: str) -> str | None:
+    match = _PO_CHARSET_RE.search(header_text)
+    return match.group(1) if match else None
+
+
 def _po_has_charset(po_path: Path) -> bool:
-    try:
-        lines = po_path.read_text(encoding="utf-8-sig").splitlines()
-    except OSError:
-        return False
-    in_header_msgid = False
-    in_header_msgstr = False
-    header_parts: list[str] = []
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            if in_header_msgstr:
-                break
+    header = _read_po_header_block(po_path)
+    return header is not None and _po_header_charset(header[1]) is not None
+
+
+def _filter_msgfmt_error_lines(stderr_text: str) -> list[str]:
+    """Filter msgfmt warning lines and their indented continuations when real errors exist."""
+    raw_lines = _split_lf(stderr_text)
+    error_lines: list[str] = []
+    skipping_warning = False
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            skipping_warning = False
             continue
-        if line.startswith("#"):
-            if in_header_msgstr:
-                break
+        if _MSGFMT_WARNING_RE.search(stripped):
+            skipping_warning = True
             continue
-        if not in_header_msgid:
-            if re.match(r"^msgid(?:\s|$)", line):
-                rest = line[len("msgid") :].strip()
-                if rest in ("", '""'):
-                    in_header_msgid = True
-                    continue
-            return False
-        if not in_header_msgstr:
-            if line.startswith('"'):
-                try:
-                    if _decode_po_string(line) != "":
-                        return False
-                except ValueError:
-                    return False
-                continue
-            if re.match(r"^msgstr(?:\s|$)", line):
-                in_header_msgstr = True
-                rest = line[len("msgstr") :].strip()
-                if rest:
-                    try:
-                        header_parts.append(_decode_po_string(rest))
-                    except ValueError:
-                        return False
-                continue
-            return False
-        if line.startswith('"'):
-            try:
-                header_parts.append(_decode_po_string(line))
-            except ValueError:
-                return False
+        if skipping_warning and raw_line[:1] in (" ", "\t"):
             continue
-        break
-    return "charset=" in "".join(header_parts).lower()
+        skipping_warning = False
+        error_lines.append(stripped)
+    if not error_lines:
+        error_lines = [line.strip() for line in raw_lines if line.strip()]
+    return error_lines
 
 
 def _check_po_syntax_with_msgfmt(
@@ -817,45 +1032,85 @@ def _check_po_syntax_with_msgfmt(
     try:
         result = _run_msgfmt_command(actual_msgfmt, Path(os.devnull), po_path)
         if result.returncode != 0:
-            output = result.stderr.strip().replace("\r\n", "\n")
+            output = result.stderr.strip()
             if output:
-                error_lines = [
-                    line.strip()
-                    for line in output.splitlines()
-                    if line.strip() and not line.strip().lower().startswith(("cảnh báo: ", "warning: "))
-                ]
-                if not error_lines:
-                    error_lines = [line.strip() for line in output.splitlines() if line.strip()]
-                return [f"{po_path.name}: msgfmt syntax error: {line}" for line in error_lines]
+                return [f"{po_path.name}: msgfmt syntax error: {line}" for line in _filter_msgfmt_error_lines(output)]
             return [f"{po_path.name}: msgfmt reported syntax error (exit code {result.returncode})"]
         return []
     except Exception as exc:
         return [f"{po_path.name}: could not run msgfmt: {exc}"]
 
 
+def _validate_po_header_charset(po_path: Path, header_text: str) -> list[str]:
+    charset = _po_header_charset(header_text)
+    if charset is None:
+        return []
+    if charset.upper() == "CHARSET":
+        return [f'{po_path.name}: PO header has placeholder charset "CHARSET"; expected UTF-8.']
+    try:
+        codecs.lookup(charset)
+    except LookupError:
+        return [f"{po_path.name}: unknown PO header charset {charset!r}."]
+    return []
+
+
 def _check_po_syntax(po_path: Path, msgfmt_path: Path | None = None) -> list[str]:
     """Check PO syntax using msgfmt when usable, falling back to pure-Python validation."""
     if not po_path.is_file():
         return []
+    if _file_has_utf8_bom(po_path):
+        return [f"{po_path.name}: PO file must be UTF-8 without BOM."]
+    header = _read_po_header_block(po_path)
+    header_has_charset = header is not None and _po_header_charset(header[1]) is not None
     actual_msgfmt = msgfmt_path if msgfmt_path is not None else _find_msgfmt()
-    if actual_msgfmt is not None and actual_msgfmt.is_file() and _po_has_charset(po_path):
-        return _check_po_syntax_with_msgfmt(po_path, actual_msgfmt, _verified_charset=True)
+    if actual_msgfmt is not None and actual_msgfmt.is_file() and header_has_charset:
+        assert header is not None
+        errors = _check_po_syntax_with_msgfmt(po_path, actual_msgfmt, _verified_charset=True)
+        if not errors:
+            errors.extend(_validate_po_header_charset(po_path, header[1]))
+        return errors
     return _check_po_syntax_fallback(po_path)
+
+
+def _check_po_newline_parity(po_name: str, source: str, translated: str, label: str) -> list[str]:
+    if not translated:
+        return []
+    errors: list[str] = []
+    if source.startswith("\n") != translated.startswith("\n"):
+        errors.append(f"{po_name}: leading newline mismatch between msgid and {label} for {_message_preview(source)!r}")
+    if source.endswith("\n") != translated.endswith("\n"):
+        errors.append(
+            f"{po_name}: trailing newline mismatch between msgid and {label} for {_message_preview(source)!r}"
+        )
+    return errors
 
 
 def _check_po_syntax_fallback(po_path: Path) -> list[str]:
     """Pure-Python PO syntax validation when msgfmt is unavailable."""
     if not po_path.is_file():
         return []
+    if _file_has_utf8_bom(po_path):
+        return [f"{po_path.name}: PO file must be UTF-8 without BOM."]
     errors: list[str] = []
     seen_keys: set[tuple[str | None, str]] = set()
     try:
-        for ctx, msgid, _msgstr, _fuzzy in _iter_po_records(po_path):
-            key = (ctx, msgid)
+        for rec in _iter_po_full_records(po_path):
+            key = (rec.msgctxt, rec.msgid)
             if key in seen_keys:
-                errors.append(f"{po_path.name}: duplicate message definition for {_message_preview(msgid)!r}")
+                errors.append(f"{po_path.name}: duplicate message definition for {_message_preview(rec.msgid)!r}")
             else:
                 seen_keys.add(key)
+            if rec.msgctxt is None and rec.msgid == "":
+                errors.extend(_validate_po_header_charset(po_path, rec.msgstr))
+                continue
+            if rec.is_fuzzy:
+                continue
+            if rec.plural_msgstrs:
+                for idx, plural_str in enumerate(rec.plural_msgstrs):
+                    src = rec.msgid if idx == 0 else (rec.msgid_plural if rec.msgid_plural is not None else rec.msgid)
+                    errors.extend(_check_po_newline_parity(po_path.name, src, plural_str, f"msgstr[{idx}]"))
+            else:
+                errors.extend(_check_po_newline_parity(po_path.name, rec.msgid, rec.msgstr, "msgstr"))
     except Exception as exc:
         errors.append(f"{po_path.name}: PO syntax error: {exc}")
     return errors
@@ -869,7 +1124,7 @@ def _purge_obsolete_po_entries(text: str) -> tuple[str, int]:
     if not text.strip():
         return "", 0
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    paragraphs = re.split(r"\n{2,}", normalized.strip())
+    paragraphs = re.split(r"\n[ \t]*\n+", normalized.strip())
     kept: list[str] = []
     removed = 0
     for paragraph in paragraphs:
@@ -909,29 +1164,57 @@ def _run_msgmerge(
     output_path: Path,
     label: str,
 ) -> int:
-    result = subprocess.run(
-        [
-            str(msgmerge_path),
-            "--no-fuzzy-matching",
-            "--output-file",
-            str(output_path),
-            str(po_path),
-            str(pot_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_gettext_c_env(),
-        check=False,
-    )
+    clean_input_path: Path | None = None
+    merge_input_path = po_path
+    pre_removed = 0
+    try:
+        has_bom = _file_has_utf8_bom(po_path)
+        raw_text = po_path.read_text(encoding="utf-8-sig")
+        if "#~" in raw_text:
+            cleaned_text, pre_removed = _purge_obsolete_po_entries(raw_text)
+        else:
+            cleaned_text = raw_text
+        if has_bom or pre_removed > 0:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=output_path.parent,
+                prefix=".msgmerge-clean-",
+                suffix=".po",
+                delete=False,
+            ) as tmp_in:
+                clean_input_path = Path(tmp_in.name)
+                tmp_in.write(cleaned_text)
+            merge_input_path = clean_input_path
+        result = subprocess.run(
+            [
+                str(msgmerge_path),
+                "--no-fuzzy-matching",
+                "--output-file",
+                str(output_path),
+                str(merge_input_path),
+                str(pot_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_gettext_c_env(),
+            check=False,
+        )
+    finally:
+        if clean_input_path is not None:
+            clean_input_path.unlink(missing_ok=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip() or f"exit code {result.returncode}"
+        if _MSGMERGE_CHARSET_ERROR_RE.search(detail):
+            raise _MsgmergeCharsetError(f"msgmerge failed for {label}: {detail}")
         raise RuntimeError(f"msgmerge failed for {label}: {detail}")
     merged_text = output_path.read_text(encoding="utf-8-sig")
     merged_text, removed_count = _purge_obsolete_po_entries(merged_text)
     output_path.write_text(merged_text, encoding="utf-8", newline="\n")
-    return removed_count
+    return pre_removed + removed_count
 
 
 def _verify_merged_po(
@@ -982,7 +1265,7 @@ def _update_po_from_template(
 
     def _build_ui_entries() -> list[tuple[str, list[str]]]:
         return [
-            (msgid, [f"#: {loc}" for loc in sorted(locations)])
+            (msgid, [f"#: {loc}" for loc in sorted(set(locations))])
             for msgid, locations in sorted(required_messages.items(), key=lambda item: item[0].lower())
             if msgid
         ]
@@ -1017,8 +1300,9 @@ def _merge_po_from_template(
     string_type: str,
     pre_seed_cb: Callable[[], None] | None = None,
 ) -> tuple[int, int, int]:
+    existed_before = po_path.is_file()
     seeded_blank_po = False
-    if not po_path.is_file():
+    if not existed_before:
         if pre_seed_cb is not None:
             pre_seed_cb()
         if not po_path.is_file():
@@ -1032,12 +1316,21 @@ def _merge_po_from_template(
 
     temporary_path: Path | None = None
     try:
-        old_catalog = _parse_po(po_path, include_untranslated=True, include_fuzzy=True)
+        old_uncontextualized: dict[str, str] = {}
+        old_uncontextualized_fuzzy: set[str] = set()
+        for ctx, msgid, msgstr, is_fuzzy in _iter_po_records(po_path):
+            if ctx is not None:
+                continue
+            old_uncontextualized[msgid] = msgstr
+            if is_fuzzy and msgid:
+                old_uncontextualized_fuzzy.add(msgid)
+            elif msgid:
+                old_uncontextualized_fuzzy.discard(msgid)
         if not pot_path.is_file():
             ensure_pot()
         entry_specs = build_entries()
         required_msgids = {msgid for msgid, _ in entry_specs if msgid}
-        old_msgids = set() if seeded_blank_po else (set(old_catalog) - {""})
+        old_msgids = set() if seeded_blank_po else (set(old_uncontextualized) - {""})
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -1048,28 +1341,36 @@ def _merge_po_from_template(
         ) as temporary_stream:
             temporary_path = Path(temporary_stream.name)
 
+        use_internal_merger = msgmerge_path is None
         if msgmerge_path is not None:
-            removed_count = _run_msgmerge(msgmerge_path, po_path, pot_path, temporary_path, language)
-        else:
+            try:
+                removed_count = _run_msgmerge(msgmerge_path, po_path, pot_path, temporary_path, language)
+            except _MsgmergeCharsetError:
+                use_internal_merger = True
+        if use_internal_merger:
             old_comments = _extract_po_header_comments(po_path)
-            lines = _merge_po_header(
-                old_catalog.get("", ""),
+            header_lines = _merge_po_header(
+                old_uncontextualized.get("", ""),
                 language=language,
                 comments=old_comments,
                 default_comments=default_comments,
             )
-            old_fuzzy_msgids = _po_fuzzy_msgids(po_path)
-            for msgid, comment_lines in entry_specs:
-                if not msgid:
-                    continue
-                lines.append("")
-                if msgid in old_fuzzy_msgids:
-                    lines.append("#, fuzzy")
-                lines.extend(comment_lines)
-                _append_po_string(lines, "msgid", msgid)
-                _append_po_string(lines, "msgstr", old_catalog.get(msgid, ""))
-            temporary_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-            removed_count = len(old_msgids - required_msgids)
+            merged_entries = [
+                (
+                    msgid,
+                    comment_lines,
+                    old_uncontextualized.get(msgid, ""),
+                    msgid in old_uncontextualized_fuzzy,
+                )
+                for msgid, comment_lines in entry_specs
+            ]
+            temporary_path.write_text(
+                _format_po_document(header_lines, merged_entries),
+                encoding="utf-8",
+                newline="\n",
+            )
+            _, pre_obsolete = _purge_obsolete_po_entries(po_path.read_text(encoding="utf-8-sig"))
+            removed_count = len(old_msgids - required_msgids) + pre_obsolete
 
         preserved_count, new_count = _verify_merged_po(
             temporary_path,
@@ -1083,7 +1384,7 @@ def _merge_po_from_template(
         temporary_path = None
         return preserved_count, new_count, removed_count
     except Exception:
-        if seeded_blank_po:
+        if not existed_before:
             po_path.unlink(missing_ok=True)
         raise
     finally:
@@ -1106,25 +1407,61 @@ def _format_set(message: str) -> set[str]:
     return fields
 
 
-def _collect_brace_fields(text: str, brace_formats: set[str], unnumbered: list[int]) -> None:
-    for _literal, field_name, format_spec, _conversion in string.Formatter().parse(text):
-        if field_name is None:
-            continue
-        root_name = _root_brace_field(field_name)
-        if root_name:
-            brace_formats.add("{" + root_name + "}")
-        else:
-            unnumbered[0] += 1
-        if format_spec:
-            _collect_brace_fields(format_spec, brace_formats, unnumbered)
+_STD_FORMAT_SPEC_RE = re.compile(r"^(?:[^}\n]?[<>=^])?[+\- ]?z?#?0?\d*[_,]?(?:\.\d+)?[bcdeEfFgGnosxX%]?$")
+_URL_PERCENT_RE = re.compile(r"(?:https?|ftps?)://(?:[^\s<>\"'()]|\([^()\s]*\))+|mailto:[^\s<>\"')]+")
 
 
-def _get_interpolations(text: str) -> tuple[list[str], set[str], set[str], int]:
-    cleaned_percent = re.sub(
-        r"(?:https?|ftps?)://(?:[^\s<>\"'()]|\([^()\s]*\))+|mailto:[^\s<>\"')]+",
+def _strip_escaped_and_url_percents(text: str) -> str:
+    return _URL_PERCENT_RE.sub(
         lambda m: re.sub(r"%[0-9A-Fa-f]{2}", "", m.group(0)),
         text.replace("%%", ""),
     )
+
+
+def _has_stray_percent(text: str) -> bool:
+    cleaned = _strip_escaped_and_url_percents(text)
+    cleaned = RE_NAMED_PERCENT.sub("", cleaned)
+    cleaned = RE_UNNAMED_PERCENT.sub("", cleaned)
+    return "%" in cleaned
+
+
+def _collect_brace_fields(
+    text: str,
+    brace_formats: set[str],
+    unnumbered: list[int],
+    format_specs: list[str] | None = None,
+) -> None:
+    for _literal, field_name, format_spec, conversion in string.Formatter().parse(text):
+        if field_name is None:
+            continue
+        if conversion is not None and conversion not in ("r", "s", "a"):
+            raise ValueError(f"invalid conversion specifier !{conversion}")
+        root_name = _root_brace_field(field_name)
+        if root_name:
+            brace_formats.add("{" + field_name + "}")
+        else:
+            unnumbered[0] += 1
+        if format_spec:
+            if format_specs is not None:
+                format_specs.append(format_spec)
+            _collect_brace_fields(format_spec, brace_formats, unnumbered, format_specs)
+
+
+def _has_invalid_standard_format_spec(text: str) -> bool:
+    specs: list[str] = []
+    try:
+        _collect_brace_fields(text, set(), [0], specs)
+    except ValueError:
+        return True
+    for spec in specs:
+        simplified = re.sub(r"\{[^{}]*\}", "1", spec)
+        if not _STD_FORMAT_SPEC_RE.match(simplified):
+            return True
+    return False
+
+
+def _get_interpolations(text: str) -> tuple[list[str], set[str], set[str], int]:
+    cleaned_percent = _strip_escaped_and_url_percents(text)
     unnamed_percent = RE_UNNAMED_PERCENT.findall(cleaned_percent)
     named_percent = set(RE_NAMED_PERCENT.findall(cleaned_percent))
     brace_formats: set[str] = set()
@@ -1136,9 +1473,9 @@ def _get_interpolations(text: str) -> tuple[list[str], set[str], set[str], int]:
         unnumbered_count[0] = 0
         cleaned_braces = text.replace("{{", "").replace("}}", "")
         for m in RE_FORMAT.finditer(cleaned_braces):
-            field_name = _root_brace_field(m.group(1))
-            if field_name:
-                brace_formats.add("{" + field_name + "}")
+            raw_field = m.group(1)
+            if _root_brace_field(raw_field):
+                brace_formats.add("{" + raw_field + "}")
             else:
                 unnumbered_count[0] += 1
     return unnamed_percent, named_percent, brace_formats, unnumbered_count[0]
@@ -1146,8 +1483,7 @@ def _get_interpolations(text: str) -> tuple[list[str], set[str], set[str], int]:
 
 def _has_malformed_braces(text: str) -> bool:
     try:
-        for _ in string.Formatter().parse(text):
-            pass
+        _collect_brace_fields(text, set(), [0])
     except ValueError:
         return True
     return False
@@ -1160,8 +1496,14 @@ def _check_format_interpolations(msgid: str, msgstr: str) -> list[str]:
     str_unnamed, str_named, str_braces, str_empty = _get_interpolations(msgstr)
     alerts: list[str] = []
 
-    if (id_braces or id_empty) and not _has_malformed_braces(msgid) and _has_malformed_braces(msgstr):
-        alerts.append("malformed brace format string: unmatched '{' or '}'")
+    if (id_braces or id_empty) and not _has_malformed_braces(msgid):
+        if _has_malformed_braces(msgstr):
+            alerts.append("malformed brace format string: unmatched '{', '}', or invalid conversion")
+        elif not _has_invalid_standard_format_spec(msgid) and _has_invalid_standard_format_spec(msgstr):
+            alerts.append("invalid brace format specifier")
+
+    if (id_unnamed or id_named) and not _has_stray_percent(msgid) and _has_stray_percent(msgstr):
+        alerts.append("unescaped '%' in percent-formatted string")
 
     if id_unnamed != str_unnamed:
         if id_unnamed:
@@ -1197,14 +1539,16 @@ def _check_html_tag_interpolations(msgid: str, msgstr: str) -> list[str]:
         return []
     alerts: list[str] = []
 
-    open_comments = len(re.findall(r"<!--", msgstr))
-    close_comments = len(re.findall(r"-->", msgstr))
-    msgid_close_comments = len(re.findall(r"-->", msgid))
-    if open_comments != close_comments and (open_comments > 0 or close_comments != msgid_close_comments):
-        alerts.append(f"unbalanced HTML comment: {open_comments} open vs {close_comments} close")
-
     msgid_clean = HTML_COMMENT_RE.sub("", msgid)
     msgstr_clean = HTML_COMMENT_RE.sub("", msgstr)
+
+    unclosed_comments = msgstr_clean.count("<!--")
+    stray_close_comments = msgstr_clean.count("-->")
+    msgid_stray_close_comments = msgid_clean.count("-->")
+    if unclosed_comments > 0 or (stray_close_comments > 0 and stray_close_comments != msgid_stray_close_comments):
+        open_comments = msgstr.count("<!--")
+        close_comments = msgstr.count("-->")
+        alerts.append(f"unbalanced HTML comment: {open_comments} open vs {close_comments} close")
 
     open_tags = OPEN_HTML_TAG_RE.findall(msgstr_clean)
     close_tags = CLOSE_HTML_TAG_RE.findall(msgstr_clean)
@@ -1216,17 +1560,28 @@ def _check_html_tag_interpolations(msgid: str, msgstr: str) -> list[str]:
 
     found_event_handler = False
     found_inline_style = False
+    unsafe_attr_alerts: list[str] = []
     for match in _FULL_OPEN_TAG_RE.finditer(msgstr_clean):
-        for attr_name, _attr_val in _iter_tag_attributes(match.group(2)):
+        tag_name = match.group(1).lower()
+        for attr_name, attr_val in _iter_tag_attributes(match.group(2)):
             cleaned_attr = _CONTROL_WS_RE.sub("", attr_name)
             if _EVENT_HANDLER_NAME_RE.match(cleaned_attr):
                 found_event_handler = True
             elif cleaned_attr == "style":
                 found_inline_style = True
+            elif (
+                cleaned_attr in ("src", "href", "action", "formaction")
+                and not (tag_name == "a" and cleaned_attr == "href")
+                and _is_unsafe_href(attr_val, unescape_first=True)
+            ):
+                unsafe_attr_alerts.append(
+                    f"unsafe <{tag_name}> {cleaned_attr} scheme: {html.unescape(attr_val).strip()!r}"
+                )
     if found_event_handler:
         alerts.append("disallowed inline event handler in HTML tag")
     if found_inline_style:
         alerts.append("disallowed inline style attribute in HTML tag")
+    alerts.extend(unsafe_attr_alerts)
 
     # 2. Balanced count check for each tag
     all_tag_names = set(t.lower() for t in open_tags + close_tags) - ALL_VOID_HTML_TAGS
@@ -1370,13 +1725,63 @@ def _check_catalog(
     return errors
 
 
+def _check_po_extra_interpolations(
+    po_path: Path,
+    lang_name: str,
+    checked_catalog: dict[str, str],
+    *,
+    context_phrase: str | None = None,
+    always_check_html: bool = False,
+) -> list[str]:
+    """Validate placeholders on plural forms (msgstr[1..]) and shadowed msgctxt entries."""
+    if not po_path.is_file():
+        return []
+    errors: list[str] = []
+    for rec in _iter_po_full_records(po_path):
+        if not rec.msgid:
+            continue
+        if rec.msgstr and checked_catalog.get(rec.msgid) != rec.msgstr:
+            label = (
+                f"{rec.msgctxt!r}:{_message_preview(rec.msgid)!r}"
+                if rec.msgctxt is not None
+                else repr(_message_preview(rec.msgid))
+            )
+            errors.extend(
+                _check_string_interpolations(
+                    rec.msgid,
+                    rec.msgstr,
+                    label,
+                    lang_name,
+                    context_phrase=context_phrase,
+                    always_check_html=always_check_html,
+                )
+            )
+        plural_source = rec.msgid_plural if rec.msgid_plural is not None else rec.msgid
+        for plural_idx, plural_str in enumerate(rec.plural_msgstrs[1:], start=1):
+            if plural_str:
+                errors.extend(
+                    _check_string_interpolations(
+                        plural_source,
+                        plural_str,
+                        f"{_message_preview(plural_source)!r} [plural {plural_idx}]",
+                        lang_name,
+                        context_phrase=context_phrase,
+                        always_check_html=always_check_html,
+                    )
+                )
+    return errors
+
+
 def _compile_mo(catalog: dict[str, str], output_path: Path) -> None:
     mo_catalog = dict(catalog)
     header = mo_catalog.get("", "")
-    if "charset=" not in header.lower():
+    header_charset = _po_header_charset(header)
+    if header_charset is None:
         if header and not header.endswith("\n"):
             header += "\n"
         mo_catalog[""] = header + "Content-Type: text/plain; charset=UTF-8\n"
+    elif header_charset.upper() != "UTF-8":
+        mo_catalog[""] = _PO_CHARSET_RE.sub("charset=UTF-8", header, count=1)
 
     encoded_entries = sorted((key.encode("utf-8"), mo_catalog[key].encode("utf-8")) for key in mo_catalog)
     ids = [k for k, _ in encoded_entries]
@@ -1446,12 +1851,20 @@ def _compile_mo_file(
                 tmp_mo.replace(output_mo_path)
                 tmp_mo = None
                 return
-        except Exception:
+            stderr_text = res.stderr.strip()
+            if _po_has_charset(po_path) and not _MSGMERGE_CHARSET_ERROR_RE.search(stderr_text):
+                detail = "; ".join(_filter_msgfmt_error_lines(stderr_text)) or f"exit code {res.returncode}"
+                raise ValueError(f"{po_path.name}: msgfmt failed: {detail}")
+        except OSError:
             pass
         finally:
             if tmp_mo is not None:
                 tmp_mo.unlink(missing_ok=True)
-    _compile_mo(catalog, output_mo_path)
+    fallback_catalog = catalog
+    if po_path.is_file():
+        with contextlib.suppress(Exception):
+            fallback_catalog = _build_mo_catalog_from_po(po_path)
+    _compile_mo(fallback_catalog, output_mo_path)
 
 
 def _unescape_manifest_value(value: str, *, multiline: bool = False) -> str:
@@ -1465,36 +1878,80 @@ def _unescape_manifest_value(value: str, *, multiline: bool = False) -> str:
     return re.sub(r"\\(.)", lambda m: escapes.get(m.group(1), m.group(0)), value)
 
 
+def _extract_manifest_field(text: str, key: str) -> str | None:
+    """Extract a top-level INI manifest field while skipping triple-quoted multiline values."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    pos = 0
+    length = len(normalized)
+    while pos < length:
+        line_end = normalized.find("\n", pos)
+        if line_end == -1:
+            line_end = length
+        line = normalized[pos:line_end]
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            pos = line_end + 1
+            continue
+        eq_idx = line.find("=")
+        field_name = line[:eq_idx].strip()
+        value_start = pos + eq_idx + 1
+        while value_start < line_end and normalized[value_start] in (" ", "\t"):
+            value_start += 1
+        if normalized.startswith('"""', value_start) or normalized.startswith("'''", value_start):
+            quote = normalized[value_start : value_start + 3]
+            scan = value_start + 3
+            raw_chars: list[str] = []
+            closed = False
+            while scan < length:
+                if normalized[scan] == "\\" and scan + 1 < length:
+                    raw_chars.append(normalized[scan : scan + 2])
+                    scan += 2
+                    continue
+                if normalized.startswith(quote, scan):
+                    closed = True
+                    scan += 3
+                    break
+                raw_chars.append(normalized[scan])
+                scan += 1
+            if field_name == key and closed:
+                return _unescape_manifest_value("".join(raw_chars), multiline=True)
+            next_nl = normalized.find("\n", scan)
+            pos = length if next_nl == -1 else next_nl + 1
+            continue
+        if field_name == key:
+            value_rest = normalized[value_start:line_end]
+            if value_rest and value_rest[0] in ('"', "'"):
+                quote_char = value_rest[0]
+                scan = 1
+                raw_chars = []
+                while scan < len(value_rest):
+                    if value_rest[scan] == "\\" and scan + 1 < len(value_rest):
+                        raw_chars.append(value_rest[scan : scan + 2])
+                        scan += 2
+                        continue
+                    if value_rest[scan] == quote_char:
+                        return _unescape_manifest_value("".join(raw_chars), multiline=False)
+                    raw_chars.append(value_rest[scan])
+                    scan += 1
+            unquoted = value_rest.split("#", 1)[0].strip()
+            if unquoted:
+                return unquoted
+        pos = line_end + 1
+    return None
+
+
 def _manifest_values() -> dict[str, str]:
     text = MANIFEST_SOURCE.read_text(encoding="utf-8-sig")
     values: dict[str, str] = {}
     for key in MANIFEST_KEYS:
-        match = re.search(
-            rf'^{re.escape(key)}[ \t]*=[ \t]*(?:"""((?:\\.|(?!"\"\").)*?)"""|\'\'\'((?:\\.|(?!\'\'\').)*?)\'\'\')',
-            text,
-            re.MULTILINE | re.DOTALL,
-        )
-        if match:
-            raw = match.group(1) if match.group(1) is not None else match.group(2)
-            values[key] = _unescape_manifest_value(raw, multiline=True)
-        else:
-            match_single = re.search(
-                rf'^{re.escape(key)}[ \t]*=[ \t]*(?:"((?:\\.|[^"\r\n\\])*)"|\'((?:\\.|[^\'\r\n\\])*)\')',
-                text,
-                re.MULTILINE,
-            )
-            if match_single:
-                raw = match_single.group(1) if match_single.group(1) is not None else match_single.group(2)
-                values[key] = _unescape_manifest_value(raw, multiline=False)
-            else:
-                match_unquoted = re.search(rf"^{re.escape(key)}[ \t]*=[ \t]*([^\s\r\n#][^\r\n#]*)", text, re.MULTILINE)
-                if match_unquoted:
-                    values[key] = match_unquoted.group(1).strip()
+        extracted = _extract_manifest_field(text, key)
+        if extracted is not None:
+            values[key] = extracted
     return values
 
 
 def _quote_manifest_value(value: str) -> str:
-    cleaned = value.replace("\r", "").replace("\n", " ")
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
     return '"' + cleaned.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -1587,6 +2044,8 @@ def _resolve_target_directories(
                     continue
                 if (
                     norm in (".", "..")
+                    or norm.startswith(".")
+                    or norm.endswith(".")
                     or _INVALID_LOCALE_DIR_CHARS_RE.search(norm)
                     or norm.split(".", 1)[0].rstrip(".").upper() in _WINDOWS_RESERVED_DIR_NAMES
                 ):
@@ -1708,8 +2167,14 @@ _OPTIONAL_DOC_CLOSE_TRIGGERS: dict[str, frozenset[str]] = {
             "h6",
             "ul",
             "ol",
+            "li",
             "dl",
+            "dt",
+            "dd",
             "table",
+            "tr",
+            "th",
+            "td",
             "blockquote",
             "pre",
             "hr",
@@ -1863,9 +2328,9 @@ class _DocHtmlExtractor(_BaseDocHtmlParser):
         self.current_start_line = self.getpos()[0]
 
     def close(self) -> None:
+        super().close()
         if self.current_data and self._in_translatable():
             self._flush_segment()
-        super().close()
 
 
 def _extract_doc_segments(html_text: str) -> list[tuple[int, str]]:
@@ -1920,9 +2385,9 @@ class _DocHtmlRebuilder(_BaseDocHtmlParser):
         super().handle_starttag(tag, attrs)
 
     def close(self) -> None:
+        super().close()
         if self.current_data:
             self._flush_segment()
-        super().close()
 
 
 def _doc_segment_locations(segments: list[tuple[int, str]], html_path: Path) -> tuple[str, dict[str, list[int]]]:
@@ -1950,15 +2415,12 @@ def _write_doc_pot(pot_path: Path | None = None) -> Path:
         raise RuntimeError(f"Could not parse {_relative_to_addon(DOC_EN_PATH)}: {exc}") from exc
 
     en_rel, aggregated = _doc_segment_locations(segments, DOC_EN_PATH)
-    lines = _build_po_header(comments=_default_po_comments("documentation translation template"))
-
-    for msgid, line_numbers in aggregated.items():
-        lines.append("")
-        lines.append(f"#: {_format_doc_location(en_rel, line_numbers)}")
-        _append_po_string(lines, "msgid", msgid)
-        lines.append('msgstr ""')
-
-    _atomic_write_text(target_pot, "\n".join(lines) + "\n", prefix=".doc-pot-")
+    header_lines = _build_po_header(comments=_default_po_comments("documentation translation template"))
+    entries = [
+        (msgid, [f"#: {_format_doc_location(en_rel, line_numbers)}"], "", False)
+        for msgid, line_numbers in aggregated.items()
+    ]
+    _atomic_write_text(target_pot, _format_po_document(header_lines, entries), prefix=".doc-pot-")
     return target_pot
 
 
@@ -1987,7 +2449,7 @@ def _check_doc_segments(
     en_segs: list[str],
     lang_segs: list[str],
     doc_name: str,
-    active_checks: set[str],
+    active_checks: set[str] | frozenset[str],
 ) -> list[str]:
     errors: list[str] = []
     if len(en_segs) != len(lang_segs) and CHECK_DOCS in active_checks:
@@ -2029,17 +2491,13 @@ def _extract_po_from_doc_html(en_html_path: Path, lang_html_path: Path, language
             if not catalog[en] and lang.strip():
                 catalog[en] = lang
 
-        lines = _build_po_header(comments=_default_po_comments("documentation translation"), language=language)
+        header_lines = _build_po_header(comments=_default_po_comments("documentation translation"), language=language)
         en_rel, aggregated = _doc_segment_locations(en_ext_segments, en_html_path)
-
-        for msgid, line_numbers in aggregated.items():
-            lines.append("")
-            lines.append(f"#: {_format_doc_location(en_rel, line_numbers)}")
-            _append_po_string(lines, "msgid", msgid)
-            msgstr = catalog.get(msgid, "")
-            _append_po_string(lines, "msgstr", msgstr)
-
-        _atomic_write_text(output_po_path, "\n".join(lines) + "\n", prefix=".extract-po-")
+        entries = [
+            (msgid, [f"#: {_format_doc_location(en_rel, line_numbers)}"], catalog.get(msgid, ""), False)
+            for msgid, line_numbers in aggregated.items()
+        ]
+        _atomic_write_text(output_po_path, _format_po_document(header_lines, entries), prefix=".extract-po-")
         return True
     except Exception:
         return False
@@ -2080,9 +2538,7 @@ def _build_doc_from_po(language: str, po_path: Path, output_html_path: Path) -> 
 
 
 def _remove_stale_doc_mo_files(doc_dir: Path) -> None:
-    if doc_dir.is_dir():
-        for stale_mo in doc_dir.glob("*.mo"):
-            stale_mo.unlink(missing_ok=True)
+    _check_or_clean_stale_doc_mo_files("", doc_dir, check_only=False)
 
 
 def _update_doc_po_from_template(
@@ -2099,9 +2555,9 @@ def _update_doc_po_from_template(
 
     def _pre_seed_doc_po() -> None:
         md_ok = True
-        if md_path.is_file() and language != "en":
+        if md_path.is_file():
             md_ok, _ = _convert_md_file_to_html(md_path, html_path, language)
-        if md_ok and html_path.is_file() and language != "en":
+        if md_ok and html_path.is_file():
             _extract_po_from_doc_html(DOC_EN_PATH, html_path, language, po_path)
 
     def _build_doc_entries() -> list[tuple[str, list[str]]]:
@@ -2137,6 +2593,7 @@ def _update_doc_po_from_template(
 
 _DOC_MARKDOWN_EXTENSIONS: tuple[str, ...] = (
     "markdown.extensions.extra",
+    "pymdownx.highlight",
     "pymdownx.superfences",
     "markdown.extensions.toc",
     "mdx_truly_sane_lists",
@@ -2148,10 +2605,49 @@ _DOC_MARKDOWN_EXTENSIONS_CONFIG: dict[str, dict[str, object]] = {
         "user": "phamhungvuong302",
         "repo": "Google-TTS-For-NVDA",
     },
+    "pymdownx.highlight": {
+        "use_pygments": False,
+    },
     "pymdownx.superfences": {
         "preserve_tabs": True,
     },
 }
+
+_DOC_MATHML_TAGS = frozenset(
+    {
+        "math",
+        "mrow",
+        "mfrac",
+        "mi",
+        "mn",
+        "mo",
+        "msub",
+        "msup",
+        "msqrt",
+        "mroot",
+        "msubsup",
+        "mover",
+        "munder",
+        "munderover",
+        "mtext",
+        "mspace",
+        "mtable",
+        "mtr",
+        "mtd",
+        "mfenced",
+        "mphantom",
+        "menclose",
+        "mpadded",
+        "mstyle",
+    }
+)
+_LXML_ALLOWED_HTML5_AND_MATHML_TAGS = (
+    DOC_STRUCTURAL_CONTAINER_TAGS
+    | TRANSLATABLE_DOC_TAGS
+    | _DOC_MATHML_TAGS
+    | frozenset({"mark", "time", "wbr", "bdi", "bdo", "ruby", "rt", "rtc", "rp", "data", "hgroup"})
+)
+_LXML_UNKNOWN_TAG_RE = re.compile(r"^Tag ([a-zA-Z][a-zA-Z0-9-]*) invalid$")
 
 
 def _create_doc_attribute_filter() -> dict[str, set[str]]:
@@ -2185,42 +2681,37 @@ def _doc_attribute_filter(tag: str, attr: str, value: str) -> str | None:
     return value
 
 
-def _create_doc_tag_filter() -> set[str]:
-    """Allowed HTML tags for documentation, explicitly supporting MathML, <kbd>, and document structure."""
+def _create_doc_tag_filter(*, allow_document_title: bool = False) -> set[str]:
+    """Allowed HTML tags for documentation, explicitly supporting MathML and <kbd>."""
     if not _NH3_AVAILABLE or nh3 is None:
         return set()
-    return nh3.ALLOWED_TAGS | {
-        "math",
-        "mrow",
-        "mfrac",
-        "mi",
-        "mn",
-        "mo",
-        "msub",
-        "msup",
-        "msqrt",
-        "mroot",
-        "msubsup",
-        "mover",
-        "munder",
-        "munderover",
-        "mtext",
-        "mspace",
-        "mtable",
-        "mtr",
-        "mtd",
-        "mfenced",
-        "kbd",
-        "html",
-        "head",
-        "body",
-        "title",
-        "meta",
-    }
+    allowed = nh3.ALLOWED_TAGS | _DOC_MATHML_TAGS | {"kbd"}
+    if allow_document_title:
+        allowed.add("title")
+    return allowed
+
+
+_DOC_SANITIZE_FILTERS_CACHE: tuple[int, dict[str, set[str]], set[str], set[str]] | None = None
+
+
+def _get_doc_sanitize_filters(*, allow_document_title: bool = False) -> tuple[set[str], dict[str, set[str]]]:
+    global _DOC_SANITIZE_FILTERS_CACHE
+    if not _NH3_AVAILABLE or nh3 is None:
+        return set(), {}
+    nh3_id = id(nh3)
+    if _DOC_SANITIZE_FILTERS_CACHE is None or _DOC_SANITIZE_FILTERS_CACHE[0] != nh3_id:
+        _DOC_SANITIZE_FILTERS_CACHE = (
+            nh3_id,
+            _create_doc_attribute_filter(),
+            _create_doc_tag_filter(allow_document_title=False),
+            _create_doc_tag_filter(allow_document_title=True),
+        )
+    _cached_id, attrs, body_tags, doc_tags = _DOC_SANITIZE_FILTERS_CACHE
+    return (doc_tags if allow_document_title else body_tags), attrs
 
 
 def _check_html_content_with_lxml(html_content: str, source_name: str = "HTML") -> list[str]:
-    """Validate HTML content syntax using lxml if available."""
+    """Validate HTML content syntax when an XML/HTML parser is available."""
     if not _LXML_AVAILABLE or lxml is None:
         return []
     try:
@@ -2229,6 +2720,10 @@ def _check_html_content_with_lxml(html_content: str, source_name: str = "HTML") 
         errors: list[str] = []
         for entry in parser.error_log:
             if entry.level_name in ("ERROR", "FATAL"):
+                if entry.type_name == "HTML_UNKNOWN_TAG":
+                    tag_match = _LXML_UNKNOWN_TAG_RE.match(entry.message.strip())
+                    if tag_match and tag_match.group(1).lower() in _LXML_ALLOWED_HTML5_AND_MATHML_TAGS:
+                        continue
                 errors.append(
                     f"{source_name}:{entry.line}:{entry.column}: HTML syntax error ({entry.type_name}): {entry.message}"
                 )
@@ -2237,18 +2732,43 @@ def _check_html_content_with_lxml(html_content: str, source_name: str = "HTML") 
         return [f"{source_name}: lxml failed to parse HTML: {exc}"]
 
 
-RE_INLINE_MARKDOWNLINT_COMMENT = re.compile(r"^(.*?)(?:\s*<!--\s*markdownlint.*-->)(\s*)$")
+RE_INLINE_MARKDOWNLINT_COMMENT = re.compile(r"[ \t]*<!--\s*markdownlint.*?-->")
 
 
 def _preprocess_markdown_text(md_text: str) -> str:
-    """Preprocess markdown lines such as removing inline linter comments."""
-    cleaned_lines = []
-    for line in md_text.splitlines():
-        cleaned_lines.append(RE_INLINE_MARKDOWNLINT_COMMENT.sub(r"\1\2", line))
+    """Preprocess markdown lines such as removing inline linter comments outside fenced code blocks."""
+    cleaned_lines: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in _split_lf(md_text):
+        event, fence_char, fence_len, _ = _update_code_fence(line.strip(), fence_char, fence_len)
+        if event in ("open", "close") or fence_char:
+            cleaned_lines.append(line)
+        else:
+            cleaned_lines.append(RE_INLINE_MARKDOWNLINT_COMMENT.sub("", line))
     return "\n".join(cleaned_lines)
 
 
 _FENCE_LINE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_CLOSING_HASHES_RE = re.compile(r"\s+#+$")
+_MD_HEADING_ANCHOR_RE = re.compile(r"\s+\{#([A-Za-z0-9_.:-]+)\}$")
+_MD_TITLE_COMMENT_RE = re.compile(r"^<!--\s*(?:KC:)?title:\s*(.+?)\s*-->$", re.IGNORECASE)
+
+
+def _parse_atx_heading(stripped: str) -> tuple[int, str, str | None] | None:
+    """Parse an ATX markdown heading line into (level, text, anchor_id)."""
+    match = _MD_HEADING_RE.match(stripped)
+    if not match:
+        return None
+    level = len(match.group(1))
+    heading_text = _MD_CLOSING_HASHES_RE.sub("", match.group(2).strip()).strip()
+    anchor_id: str | None = None
+    anchor_match = _MD_HEADING_ANCHOR_RE.search(heading_text)
+    if anchor_match:
+        anchor_id = anchor_match.group(1)
+        heading_text = heading_text[: anchor_match.start()].strip()
+    return level, heading_text, anchor_id
 
 
 def _update_code_fence(stripped: str, fence_char: str, fence_len: int) -> tuple[str, str, int, str]:
@@ -2268,21 +2788,21 @@ def _update_code_fence(stripped: str, fence_char: str, fence_len: int) -> tuple[
 
 def _get_title_from_markdown(md_text: str) -> str:
     """Extract document title from markdown heading or title comment."""
-    kc_re = re.compile(r"^<!--\s*(?:KC:)?title:\s*(.+?)\s*-->$", re.IGNORECASE)
     fence_char = ""
     fence_len = 0
-    for line in md_text.splitlines():
+    for line in _split_lf(md_text):
         stripped = line.strip()
         event, fence_char, fence_len, _ = _update_code_fence(stripped, fence_char, fence_len)
         if event in ("open", "close") or fence_char:
             continue
         if not stripped:
             continue
-        m = kc_re.match(stripped)
+        m = _MD_TITLE_COMMENT_RE.match(stripped)
         if m:
             return m.group(1).strip()
-        if stripped.startswith("#"):
-            return stripped.lstrip("#").strip()
+        parsed_heading = _parse_atx_heading(stripped)
+        if parsed_heading is not None:
+            return parsed_heading[1]
     return ""
 
 
@@ -2292,15 +2812,20 @@ _RESOLVED_DOC_MARKDOWN_EXTENSIONS: list[str] | None = None
 def _get_active_doc_markdown_extensions() -> list[object]:
     """Return active markdown extensions, validating available string extensions once and caching them."""
     global _RESOLVED_DOC_MARKDOWN_EXTENSIONS
+    if not _MARKDOWN_AVAILABLE or markdown is None:
+        return []
     if _RESOLVED_DOC_MARKDOWN_EXTENSIONS is None:
         resolved: list[str] = []
-        if _MARKDOWN_AVAILABLE and markdown is not None:
-            for ext_name in _DOC_MARKDOWN_EXTENSIONS:
-                try:
-                    markdown.markdown("", extensions=[ext_name])
-                    resolved.append(ext_name)
-                except Exception:
-                    continue
+        for ext_name in _DOC_MARKDOWN_EXTENSIONS:
+            try:
+                markdown.markdown(
+                    "",
+                    extensions=[ext_name],
+                    extension_configs=_DOC_MARKDOWN_EXTENSIONS_CONFIG,
+                )
+                resolved.append(ext_name)
+            except Exception:
+                continue
         _RESOLVED_DOC_MARKDOWN_EXTENSIONS = resolved
 
     active_extensions: list[object] = list(_RESOLVED_DOC_MARKDOWN_EXTENSIONS)
@@ -2330,11 +2855,14 @@ def _rewrite_table_cell_align_styles(html_text: str) -> str:
     return _TABLE_CELL_STYLE_ALIGN_RE.sub(_replace, html_text)
 
 
-def _sanitize_doc_html(html_text: str) -> str:
+def _sanitize_doc_html(html_text: str, *, allow_document_title: bool = False) -> str:
+    if not _NH3_AVAILABLE or nh3 is None:
+        return html_text
+    allowed_tags, allowed_attributes = _get_doc_sanitize_filters(allow_document_title=allow_document_title)
     return nh3.clean(
         html_text,
-        tags=_create_doc_tag_filter(),
-        attributes=_create_doc_attribute_filter(),
+        tags=allowed_tags,
+        attributes=allowed_attributes,
         attribute_filter=_doc_attribute_filter,
         link_rel=None,
         strip_comments=False,
@@ -2342,7 +2870,7 @@ def _sanitize_doc_html(html_text: str) -> str:
 
 
 def _generate_doc_html_body(md: str) -> str:
-    """Convert markdown text to sanitized HTML using markdown + nh3 pipeline."""
+    """Convert Markdown text to sanitized HTML."""
     if not (_MARKDOWN_AVAILABLE and markdown is not None and _NH3_AVAILABLE and nh3 is not None):
         return _fallback_markdown_to_html_body(md)
 
@@ -2386,20 +2914,23 @@ def _format_inline_code_span(code_text: str) -> str:
     return f"{fence}{code_text}{fence}"
 
 
+def _consume_backtick_span(text: str, pos: int) -> tuple[str, int]:
+    """Consume a backtick-delimited inline code span (or unmatched backtick run) starting at pos."""
+    tick_end, close_start = _scan_backtick_span(text, pos)
+    if close_start != -1:
+        close_end = close_start + (tick_end - pos)
+        return text[pos:close_end], close_end
+    return text[pos:tick_end], tick_end
+
+
 def _escape_table_cell_pipes(text: str) -> str:
     parts: list[str] = []
     pos = 0
     length = len(text)
     while pos < length:
         if text[pos] == "`":
-            tick_end, close_start = _scan_backtick_span(text, pos)
-            if close_start != -1:
-                close_end = close_start + (tick_end - pos)
-                parts.append(text[pos:close_end])
-                pos = close_end
-                continue
-            parts.append(text[pos:tick_end])
-            pos = tick_end
+            chunk, pos = _consume_backtick_span(text, pos)
+            parts.append(chunk)
             continue
         parts.append(r"\|" if text[pos] == "|" else text[pos])
         pos += 1
@@ -2408,8 +2939,27 @@ def _escape_table_cell_pipes(text: str) -> str:
 
 class _DocHtmlToMarkdown(HTMLParser):
     _BLOCK_CONTAINER_START_TAGS = frozenset(
-        {"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "dt", "dd", "ul", "ol", "dl", "table", "pre", "hr"}
+        {
+            "p",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "blockquote",
+            "li",
+            "dt",
+            "dd",
+            "ul",
+            "ol",
+            "dl",
+            "table",
+            "pre",
+            "hr",
+        }
     )
+    _PROSE_BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"})
     _END_TAG_IMPLICIT_CHILDREN: dict[str, tuple[str, ...]] = {
         **{container: ("p",) for container in DOC_STRUCTURAL_CONTAINER_TAGS},
         "li": ("p",),
@@ -2448,12 +2998,30 @@ class _DocHtmlToMarkdown(HTMLParser):
         self.table_rows: list[list[str]] = []
         self.table_alignments: list[str | None] = []
         self.current_table_row: list[str] = []
+        self.ignored_depth: int = 0
 
     def _in_cell(self) -> bool:
         return "td" in self.stack or "th" in self.stack
 
     def _quote_prefix(self) -> str:
         return "> " if "blockquote" in self.stack else ""
+
+    def _outer_list_quote_prefix(self) -> str:
+        for tag in self.stack:
+            if tag in ("ul", "ol"):
+                return ""
+            if tag == "blockquote":
+                return "> "
+        return ""
+
+    def _inner_list_quote_prefix(self) -> str:
+        seen_list = False
+        for tag in self.stack:
+            if tag in ("ul", "ol"):
+                seen_list = True
+            elif seen_list and tag == "blockquote":
+                return "> "
+        return ""
 
     def _flush_buf(self) -> str:
         text = "".join(self.current_buf)
@@ -2489,7 +3057,7 @@ class _DocHtmlToMarkdown(HTMLParser):
     def _emit_li_line(self, text: str, *, leading_newline: bool = False) -> None:
         if not text:
             return
-        q_prefix = self._quote_prefix()
+        q_prefix = self._outer_list_quote_prefix()
         if self.list_stack:
             info = self.list_stack[-1]
             indent = "  " * (len(self.list_stack) - 1)
@@ -2500,7 +3068,7 @@ class _DocHtmlToMarkdown(HTMLParser):
                 nl = f"{q_prefix.rstrip()}\n" if leading_newline else ""
                 self.output.append(f"{nl}{q_prefix}{indent}  {text}\n")
         else:
-            self.output.append(f"\n\n{q_prefix}{text}\n\n")
+            self.output.append(f"\n\n{self._quote_prefix()}{text}\n\n")
 
     def _flush_pending_li_text(self) -> None:
         text = self._flush_buf().strip()
@@ -2520,6 +3088,20 @@ class _DocHtmlToMarkdown(HTMLParser):
         if text:
             self._emit_blockquote_lines(text)
 
+    def _flush_block_context(self, parent_tag: str | None) -> None:
+        if parent_tag == "blockquote":
+            self._flush_blockquote_text()
+        elif "li" in self.stack and self.list_stack:
+            self._flush_pending_li_text()
+        elif parent_tag == "dd":
+            lead = self._flush_buf().strip()
+            if lead:
+                self.output.append(f":   {lead}\n\n")
+        else:
+            pending = self._flush_buf().strip()
+            if pending:
+                self.output.append(f"\n\n{pending}\n\n")
+
     def _emit_pre_block(self) -> None:
         self.in_pre = False
         code_text = "".join(self.pre_buf).strip("\r\n")
@@ -2535,20 +3117,23 @@ class _DocHtmlToMarkdown(HTMLParser):
 
         max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", code_text)), default=0)
         fence = "`" * max(3, max_ticks + 1)
-        q_prefix = self._quote_prefix()
         if self.list_stack:
+            q_prefix = self._outer_list_quote_prefix()
+            inner_q = self._inner_list_quote_prefix()
             info = self.list_stack[-1]
             indent = "  " * (len(self.list_stack) - 1)
             if not info.get("li_bullet_emitted", False):
                 bullet = self._consume_li_bullet(info, q_prefix, indent)
                 self.output.append(f"{bullet}\n")
-            block_indent = f"{q_prefix}{indent}  "
+            block_indent = f"{q_prefix}{indent}  {inner_q}"
+            blank_line = f"{q_prefix}{indent}  {inner_q.rstrip()}" if inner_q else q_prefix.rstrip()
             lines = [
-                f"{block_indent}{line}" if line else q_prefix.rstrip()
+                f"{block_indent}{line}" if line else blank_line
                 for line in f"{fence}{lang}\n{code_text}\n{fence}".split("\n")
             ]
             self.output.append("\n" + "\n".join(lines) + "\n\n")
             return
+        q_prefix = self._quote_prefix()
         if q_prefix:
             lines = [
                 f"{q_prefix}{line}" if line else ">" for line in f"{fence}{lang}\n{code_text}\n{fence}".split("\n")
@@ -2558,7 +3143,7 @@ class _DocHtmlToMarkdown(HTMLParser):
         self.output.append(f"\n\n{fence}{lang}\n{code_text}\n{fence}\n\n")
 
     def _emit_markdown_table(self) -> None:
-        if self._in_cell() or "td" in self.stack or "th" in self.stack:
+        if self._in_cell():
             for open_cell in ("td", "th"):
                 if open_cell in self.stack:
                     self.handle_endtag(open_cell)
@@ -2621,6 +3206,11 @@ class _DocHtmlToMarkdown(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_lower = tag.lower()
+        if tag_lower in ("script", "style"):
+            self.ignored_depth += 1
+            return
+        if self.ignored_depth > 0:
+            return
         attr_dict = dict(attrs)
         if self.in_pre:
             if tag_lower == "code":
@@ -2648,29 +3238,29 @@ class _DocHtmlToMarkdown(HTMLParser):
         if tag_lower in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "dt", "dd", "title", "caption"):
             if in_cell:
                 self._ensure_buf_space()
-            elif parent_tag == "blockquote" and tag_lower in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
-                self._flush_blockquote_text()
-            elif "li" in self.stack and tag_lower in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
-                self._flush_pending_li_text()
-            elif parent_tag == "dd" and tag_lower in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
-                lead = self._flush_buf().strip()
-                if lead:
-                    self.output.append(f":   {lead}\n\n")
+            elif tag_lower in self._PROSE_BLOCK_TAGS:
+                self._flush_block_context(parent_tag)
             else:
                 pending = self._flush_buf().strip()
                 if pending:
                     self.output.append(f"\n\n{pending}\n\n")
-            if tag_lower not in ALL_VOID_HTML_TAGS:
-                self.stack.append(tag_lower)
+            self.stack.append(tag_lower)
             return
 
         if tag_lower in ("ul", "ol"):
             if not in_cell:
-                if parent_tag == "blockquote":
-                    self._flush_blockquote_text()
-                elif "li" in self.stack:
-                    self._flush_pending_li_text()
-                self.list_stack.append({"type": tag_lower, "index": 1, "li_bullet_emitted": False})
+                self._flush_block_context(parent_tag)
+                start_index = 1
+                if tag_lower == "ol":
+                    raw_start = attr_dict.get("start")
+                    if raw_start is not None:
+                        try:
+                            parsed_start = int(raw_start.strip())
+                            if parsed_start >= 0:
+                                start_index = parsed_start
+                        except ValueError:
+                            pass
+                self.list_stack.append({"type": tag_lower, "index": start_index, "li_bullet_emitted": False})
             self.stack.append(tag_lower)
             return
 
@@ -2688,6 +3278,8 @@ class _DocHtmlToMarkdown(HTMLParser):
             if self.in_table:
                 self.table_depth += 1
             else:
+                if not in_cell:
+                    self._flush_block_context(parent_tag)
                 self.in_table = True
                 self.table_depth = 1
                 self.table_rows = []
@@ -2720,21 +3312,18 @@ class _DocHtmlToMarkdown(HTMLParser):
 
         if tag_lower == "pre":
             if not in_cell:
-                if parent_tag == "blockquote":
-                    self._flush_blockquote_text()
-                elif "li" in self.stack:
-                    self._flush_pending_li_text()
+                self._flush_block_context(parent_tag)
             self.in_pre = True
             self.pre_lang = ""
             self.pre_buf = []
             self.stack.append(tag_lower)
             return
 
-        if tag_lower not in ALL_VOID_HTML_TAGS:
-            self.stack.append(tag_lower)
-
         if self.in_inline_code:
             return
+
+        if tag_lower not in ALL_VOID_HTML_TAGS:
+            self.stack.append(tag_lower)
 
         if tag_lower in ("strong", "b"):
             self.current_buf.append("**")
@@ -2746,28 +3335,30 @@ class _DocHtmlToMarkdown(HTMLParser):
         elif tag_lower == "kbd":
             self.current_buf.append("<kbd>")
         elif tag_lower == "a":
-            href = attr_dict.get("href")
+            raw_href = attr_dict.get("href")
+            href = "#" if raw_href is not None and _is_unsafe_href(raw_href, unescape_first=True) else raw_href
             self.link_stack.append(href)
             if href is not None:
                 self.current_buf.append("[")
         elif tag_lower == "hr":
             if not in_cell:
-                if "li" in self.stack and self.list_stack:
-                    self._flush_pending_li_text()
-                else:
-                    pending = self._flush_buf().strip()
-                    if pending:
-                        self.output.append(f"\n\n{pending}\n\n")
+                self._flush_block_context(parent_tag)
                 self.output.append("\n\n---\n\n")
         elif tag_lower == "br":
             self.current_buf.append(" " if in_cell else "  \n")
         elif tag_lower == "img":
             alt = attr_dict.get("alt") or ""
-            src = attr_dict.get("src") or ""
+            raw_src = attr_dict.get("src") or ""
+            src = "" if _is_unsafe_href(raw_src, unescape_first=True) else raw_src
             self.current_buf.append(f"![{alt}]({src})")
 
     def handle_endtag(self, tag: str) -> None:
         tag_lower = tag.lower()
+        if tag_lower in ("script", "style"):
+            self.ignored_depth = max(0, self.ignored_depth - 1)
+            return
+        if self.ignored_depth > 0:
+            return
         if tag_lower in ALL_VOID_HTML_TAGS:
             return
 
@@ -2777,8 +3368,11 @@ class _DocHtmlToMarkdown(HTMLParser):
                 self._emit_pre_block()
             return
 
-        if tag_lower != "code" and self.in_inline_code and tag_lower in self._BLOCK_CONTAINER_START_TAGS:
-            self._close_inline_code()
+        if tag_lower != "code" and self.in_inline_code:
+            if tag_lower in self._BLOCK_CONTAINER_START_TAGS:
+                self._close_inline_code()
+            else:
+                return
 
         if tag_lower == "a":
             href = self.link_stack[-1] if self.link_stack else None
@@ -2855,7 +3449,7 @@ class _DocHtmlToMarkdown(HTMLParser):
             if self.table_depth <= 1:
                 if self.in_inline_code:
                     self._close_inline_code()
-                raw_cell = self._flush_buf().strip().replace("\r", "").replace("\n", " ")
+                raw_cell = self._flush_buf().strip().replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
                 self.current_table_row.append(_escape_table_cell_pipes(raw_cell))
         elif tag_lower == "tr":
             if not in_cell and self.table_depth <= 1:
@@ -2887,6 +3481,8 @@ class _DocHtmlToMarkdown(HTMLParser):
                 self.current_buf.append("</kbd>")
 
     def handle_data(self, data: str) -> None:
+        if self.ignored_depth > 0:
+            return
         if self.in_pre:
             self.pre_buf.append(data)
         elif self.in_inline_code:
@@ -2895,6 +3491,8 @@ class _DocHtmlToMarkdown(HTMLParser):
             self.current_buf.append(data)
 
     def handle_entityref(self, name: str) -> None:
+        if self.ignored_depth > 0:
+            return
         if self.in_pre:
             self.pre_buf.append(html.unescape(f"&{name};"))
         elif self.in_inline_code:
@@ -2905,6 +3503,8 @@ class _DocHtmlToMarkdown(HTMLParser):
             self.current_buf.append(html.unescape(f"&{name};"))
 
     def handle_charref(self, name: str) -> None:
+        if self.ignored_depth > 0:
+            return
         ch = html.unescape(f"&#{name};")
         if self.in_pre:
             self.pre_buf.append(ch)
@@ -2914,6 +3514,7 @@ class _DocHtmlToMarkdown(HTMLParser):
             self.current_buf.append(self._CHARREF_PROSE_ESCAPES.get(ch, ch))
 
     def close(self) -> None:
+        super().close()
         if self.in_inline_code:
             self._close_inline_code()
         if self.in_pre:
@@ -2928,20 +3529,25 @@ class _DocHtmlToMarkdown(HTMLParser):
                 else:
                     q_prefix = self._quote_prefix()
                     self.output.append(f"\n\n{q_prefix}{text}\n\n")
-        super().close()
 
     def get_markdown(self) -> str:
         text = "".join(self.output).replace("\r\n", "\n").replace("\r", "\n")
         out_lines: list[str] = []
         blank_run = 0
+        fence_char = ""
         fence_len = 0
+        fence_prefix = ""
         first_h = ""
         for line in text.split("\n"):
-            if not fence_len:
-                m = re.match(r"^(`{3,})(.*)$", line)
-                if m and "`" not in m.group(2):
+            if not fence_char:
+                stripped_prefix = line.lstrip(" \t>")
+                candidate_prefix = line[: len(line) - len(stripped_prefix)]
+                event, new_char, new_len, _ = _update_code_fence(stripped_prefix.strip(), "", 0)
+                if event == "open":
                     blank_run = 0
-                    fence_len = len(m.group(1))
+                    fence_char = new_char
+                    fence_len = new_len
+                    fence_prefix = candidate_prefix
                     out_lines.append(line)
                     continue
                 if not line:
@@ -2951,13 +3557,18 @@ class _DocHtmlToMarkdown(HTMLParser):
                 else:
                     blank_run = 0
                     out_lines.append(line)
-                    stripped = line.strip()
-                    if not first_h and stripped.startswith("#"):
-                        first_h = stripped.lstrip("#").strip()
+                    if not first_h:
+                        parsed_heading = _parse_atx_heading(line.strip())
+                        if parsed_heading is not None:
+                            first_h = parsed_heading[1]
             else:
                 out_lines.append(line)
-                if re.match(rf"^`{{{fence_len},}}[ \t]*$", line):
-                    fence_len = 0
+                if line.startswith(fence_prefix):
+                    event, fence_char, fence_len, _ = _update_code_fence(
+                        line[len(fence_prefix) :].rstrip(" \t"), fence_char, fence_len
+                    )
+                    if event == "close":
+                        fence_prefix = ""
         result = "\n".join(out_lines).strip() + "\n"
         if self.title and first_h != self.title:
             safe_title = re.sub(r"\s+", " ", self.title).strip().replace("-->", "--&gt;")
@@ -3005,9 +3616,9 @@ def _sanitize_href(url: str) -> str:
     return html.escape(_unescape_explicit_html_entities(url), quote=True)
 
 
-def _protect_code_and_kbd(text: str) -> tuple[str, list[str], list[str]]:
-    code_tokens: list[str] = []
-    kbd_tokens: list[str] = []
+def _protect_code_and_kbd(text: str) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
+    code_tokens: list[tuple[str, str]] = []
+    kbd_tokens: list[tuple[str, str]] = []
     out: list[str] = []
     pos = 0
     length = len(text)
@@ -3018,7 +3629,7 @@ def _protect_code_and_kbd(text: str) -> tuple[str, list[str], list[str]]:
                 inner = text[tick_end:close_start]
                 if len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip(" "):
                     inner = inner[1:-1]
-                code_tokens.append(f"<code>{html.escape(inner, quote=False)}</code>")
+                code_tokens.append((f"<code>{html.escape(inner, quote=False)}</code>", inner))
                 out.append(f"\x00CODE{len(code_tokens) - 1}\x00")
                 pos = close_start + (tick_end - pos)
                 continue
@@ -3030,7 +3641,7 @@ def _protect_code_and_kbd(text: str) -> tuple[str, list[str], list[str]]:
             close_match = re.search(r"</kbd>", text[pos + 5 :], re.IGNORECASE)
             if close_match is not None:
                 kbd_raw = text[pos + 5 : pos + 5 + close_match.start()]
-                kbd_tokens.append(f"<kbd>{_escape_html_preserving_entities(kbd_raw)}</kbd>")
+                kbd_tokens.append((f"<kbd>{_escape_html_preserving_entities(kbd_raw)}</kbd>", kbd_raw))
                 out.append(f"\x00KBD{len(kbd_tokens) - 1}\x00")
                 pos = pos + 5 + close_match.end()
                 continue
@@ -3038,6 +3649,27 @@ def _protect_code_and_kbd(text: str) -> tuple[str, list[str], list[str]]:
         out.append(text[pos])
         pos += 1
     return "".join(out), code_tokens, kbd_tokens
+
+
+def _unmask_plain_tokens(
+    text: str,
+    code_tokens: list[tuple[str, str]],
+    kbd_tokens: list[tuple[str, str]],
+    *,
+    escape_for_attr: bool = False,
+) -> str:
+    if escape_for_attr:
+        escaped = _escape_html_preserving_entities(text, quote=True)
+        for idx, (_html_tok, plain) in enumerate(code_tokens):
+            escaped = escaped.replace(f"\x00CODE{idx}\x00", html.escape(plain, quote=True))
+        for idx, (_html_tok, raw_kbd) in enumerate(kbd_tokens):
+            escaped = escaped.replace(f"\x00KBD{idx}\x00", _escape_html_preserving_entities(raw_kbd, quote=True))
+        return escaped
+    for idx, (_html_tok, plain) in enumerate(code_tokens):
+        text = text.replace(f"\x00CODE{idx}\x00", plain)
+    for idx, (_html_tok, raw_kbd) in enumerate(kbd_tokens):
+        text = text.replace(f"\x00KBD{idx}\x00", raw_kbd)
+    return text
 
 
 def _apply_balanced_em(pattern: str, text: str) -> str:
@@ -3080,11 +3712,19 @@ def _format_plain_inline(text: str) -> str:
     return _unmask_tokens(text, "ENT", entity_tokens)
 
 
-def _extract_markdown_target_and_title(match: re.Match[str]) -> tuple[str, str]:
+def _extract_markdown_target_and_title(
+    match: re.Match[str],
+    code_tokens: list[tuple[str, str]],
+    kbd_tokens: list[tuple[str, str]],
+) -> tuple[str, str]:
     raw_url = match.group(2) if match.group(2) is not None else (match.group(3) or "")
-    safe_url = _sanitize_href(raw_url)
+    safe_url = _sanitize_href(_unmask_plain_tokens(raw_url, code_tokens, kbd_tokens))
     raw_title = match.group(4) if match.group(4) is not None else match.group(5)
-    title_attr = f' title="{_escape_html_preserving_entities(raw_title, quote=True)}"' if raw_title else ""
+    title_attr = (
+        f' title="{_unmask_plain_tokens(raw_title, code_tokens, kbd_tokens, escape_for_attr=True)}"'
+        if raw_title
+        else ""
+    )
     return safe_url, title_attr
 
 
@@ -3094,8 +3734,8 @@ def _format_inline_markdown(text: str) -> str:
     img_tokens: list[str] = []
 
     def replace_image(m: re.Match[str]) -> str:
-        alt_text = _escape_html_preserving_entities(m.group(1), quote=True)
-        img_url, title_attr = _extract_markdown_target_and_title(m)
+        alt_text = _unmask_plain_tokens(m.group(1), code_tokens, kbd_tokens, escape_for_attr=True)
+        img_url, title_attr = _extract_markdown_target_and_title(m, code_tokens, kbd_tokens)
         img_tokens.append(f'<img src="{img_url}" alt="{alt_text}"{title_attr}>')
         return f"\x00IMG{len(img_tokens) - 1}\x00"
 
@@ -3105,7 +3745,7 @@ def _format_inline_markdown(text: str) -> str:
 
     def replace_link(m: re.Match[str]) -> str:
         link_text = _format_plain_inline(m.group(1))
-        link_url, title_attr = _extract_markdown_target_and_title(m)
+        link_url, title_attr = _extract_markdown_target_and_title(m, code_tokens, kbd_tokens)
         link_tokens.append(f'<a href="{link_url}"{title_attr}>{link_text}</a>')
         return f"\x00LINK{len(link_tokens) - 1}\x00"
 
@@ -3114,8 +3754,8 @@ def _format_inline_markdown(text: str) -> str:
 
     text = _unmask_tokens(text, "LINK", link_tokens)
     text = _unmask_tokens(text, "IMG", img_tokens)
-    text = _unmask_tokens(text, "KBD", kbd_tokens)
-    return _unmask_tokens(text, "CODE", code_tokens)
+    text = _unmask_tokens(text, "KBD", [html_tok for html_tok, _ in kbd_tokens])
+    return _unmask_tokens(text, "CODE", [html_tok for html_tok, _ in code_tokens])
 
 
 def _strip_outer_table_pipes(line: str) -> str:
@@ -3142,14 +3782,8 @@ def _split_table_row(line: str) -> list[str]:
     while idx < length:
         ch = cleaned[idx]
         if ch == "`":
-            tick_end, close_start = _scan_backtick_span(cleaned, idx)
-            if close_start != -1:
-                close_end = close_start + (tick_end - idx)
-                buf.append(cleaned[idx:close_end])
-                idx = close_end
-                continue
-            buf.append(cleaned[idx:tick_end])
-            idx = tick_end
+            chunk, idx = _consume_backtick_span(cleaned, idx)
+            buf.append(chunk)
             continue
         if ch == "\\" and idx + 1 < length:
             nxt = cleaned[idx + 1]
@@ -3171,6 +3805,9 @@ def _split_table_row(line: str) -> list[str]:
     return cells
 
 
+_TABLE_SEP_CELL_RE = re.compile(r"^(:?)-{1,}(:?)$")
+
+
 def _parse_table_separator(line: str) -> list[str | None] | None:
     stripped = line.strip()
     if not stripped or "|" not in stripped:
@@ -3180,9 +3817,8 @@ def _parse_table_separator(line: str) -> list[str | None] | None:
     if not cells:
         return None
     alignments: list[str | None] = []
-    sep_pattern = re.compile(r"^(:?)-{1,}(:?)$")
     for cell in cells:
-        m = sep_pattern.match(cell)
+        m = _TABLE_SEP_CELL_RE.match(cell)
         if not m:
             return None
         left, right = m.groups()
@@ -3204,25 +3840,24 @@ def _render_table_html(
 ) -> str:
     max_row_cols = max((len(r) for r in rows), default=0)
     num_cols = max(len(headers), len(alignments), max_row_cols)
-    parts: list[str] = ["\t<table>\n", "\t\t<thead>\n", "\t\t\t<tr>\n"]
-    for i in range(num_cols):
-        h_text = headers[i] if i < len(headers) else ""
-        align = alignments[i] if i < len(alignments) else None
-        align_attr = f' align="{align}"' if align else ""
-        formatted = _format_inline_markdown(h_text)
-        parts.append(f"\t\t\t\t<th{align_attr}>{formatted}</th>\n")
-    parts.extend(["\t\t\t</tr>\n", "\t\t</thead>\n"])
+    parts: list[str] = ["\t<table>\n", "\t\t<thead>\n"]
+
+    def _append_row(row: list[str], cell_tag: str) -> None:
+        parts.append("\t\t\t<tr>\n")
+        for i in range(num_cols):
+            cell_text = row[i] if i < len(row) else ""
+            align = alignments[i] if i < len(alignments) else None
+            align_attr = f' align="{align}"' if align else ""
+            formatted = _format_inline_markdown(cell_text)
+            parts.append(f"\t\t\t\t<{cell_tag}{align_attr}>{formatted}</{cell_tag}>\n")
+        parts.append("\t\t\t</tr>\n")
+
+    _append_row(headers, "th")
+    parts.append("\t\t</thead>\n")
     if rows:
         parts.append("\t\t<tbody>\n")
         for row in rows:
-            parts.append("\t\t\t<tr>\n")
-            for i in range(num_cols):
-                c_text = row[i] if i < len(row) else ""
-                align = alignments[i] if i < len(alignments) else None
-                align_attr = f' align="{align}"' if align else ""
-                formatted = _format_inline_markdown(c_text)
-                parts.append(f"\t\t\t\t<td{align_attr}>{formatted}</td>\n")
-            parts.append("\t\t\t</tr>\n")
+            _append_row(row, "td")
         parts.append("\t\t</tbody>\n")
     parts.append("\t</table>\n")
     return "".join(parts)
@@ -3241,18 +3876,18 @@ def _next_nonblank_line(lines: list[str], start_idx: int) -> str | None:
 _MD_LIST_LINE_RE = re.compile(r"^(?:\s*[*+-]\s+|\s*\d+\.\s+)")
 _MD_UL_RE = re.compile(r"^(\s*)[*+-]\s+(.*)$")
 _MD_OL_RE = re.compile(r"^(\s*)\d+\.\s+(.*)$")
-_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _MD_DL_DEF_RE = re.compile(r"^:\s+(.*)$")
 _MD_TABLE_STOP_PREFIX_RE = re.compile(r"^(?:`{3,}|~{3,}|#{1,6}\s+)")
 
 
 def _fallback_markdown_to_html_body(md_text: str) -> str:
-    """Fallback pure-Python markdown body generator used when markdown library is absent."""
-    lines = md_text.splitlines()
+    """Fallback pure-Python Markdown body generator used when optional HTML conversion packages are unavailable."""
+    lines = _split_lf(md_text)
     body_parts: list[str] = []
     in_code_block = False
     code_fence_char = ""
     code_fence_len = 0
+    code_block_indent = 0
     code_block_lines: list[str] = []
     code_block_lang = ""
     in_html_comment = False
@@ -3265,7 +3900,7 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
     paragraph_lines: list[str] = []
 
     def emit_code_block() -> None:
-        nonlocal in_code_block, code_fence_char, code_fence_len, code_block_lines, code_block_lang
+        nonlocal in_code_block, code_fence_char, code_fence_len, code_block_indent, code_block_lines, code_block_lang
         if in_code_block:
             escaped_code = html.escape("\n".join(code_block_lines))
             escaped_lang = html.escape(code_block_lang, quote=True)
@@ -3275,15 +3910,23 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
             code_block_lang = ""
             code_fence_char = ""
             code_fence_len = 0
+            code_block_indent = 0
             in_code_block = False
 
     def flush_paragraph() -> None:
         nonlocal paragraph_lines
         if paragraph_lines:
-            content = " ".join(line.strip() for line in paragraph_lines)
-            if content:
-                formatted = _format_inline_markdown(content)
-                body_parts.append(f"\t<p>{formatted}</p>\n")
+            segments: list[list[str]] = [[]]
+            for p_idx, p_line in enumerate(paragraph_lines):
+                has_hard_break = p_idx < len(paragraph_lines) - 1 and p_line.endswith("  ")
+                trimmed = p_line.strip()
+                if trimmed:
+                    segments[-1].append(trimmed)
+                if has_hard_break and segments[-1]:
+                    segments.append([])
+            formatted_segments = [_format_inline_markdown(" ".join(seg)) for seg in segments if seg]
+            if formatted_segments:
+                body_parts.append(f"\t<p>{'<br>'.join(formatted_segments)}</p>\n")
             paragraph_lines = []
 
     def flush_quote() -> None:
@@ -3311,55 +3954,57 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
 
     def flush_list() -> None:
         nonlocal in_list, list_items
-        if in_list and list_items:
-            stack: list[tuple[int, str]] = []
+        if in_list:
+            if list_items:
+                stack: list[tuple[int, str]] = []
 
-            def _open_list(tag: str, formatted: str, indent: int, *, nested: bool) -> None:
-                tabs = "\t" * (len(stack) + 1)
-                prefix = "\n" if nested else ""
-                body_parts.append(f"{prefix}{tabs}<{tag}>\n{tabs}\t<li>{formatted}")
-                stack.append((indent, tag))
+                def _open_list(tag: str, formatted: str, indent: int, *, nested: bool) -> None:
+                    tabs = "\t" * (len(stack) + 1)
+                    prefix = "\n" if nested else ""
+                    body_parts.append(f"{prefix}{tabs}<{tag}>\n{tabs}\t<li>{formatted}")
+                    stack.append((indent, tag))
 
-            def _close_list() -> None:
-                _top_indent, top_tag = stack.pop()
-                tabs = "\t" * (len(stack) + 1)
-                body_parts.append(f"</li>\n{tabs}</{top_tag}>\n")
+                def _close_list() -> None:
+                    _top_indent, top_tag = stack.pop()
+                    tabs = "\t" * (len(stack) + 1)
+                    body_parts.append(f"</li>\n{tabs}</{top_tag}>\n")
 
-            for indent, tag, item_text in list_items:
-                formatted = _format_inline_markdown(item_text)
-                if not stack:
-                    _open_list(tag, formatted, indent, nested=False)
-                elif indent > stack[-1][0]:
-                    _open_list(tag, formatted, indent, nested=True)
-                else:
-                    while len(stack) > 1 and indent < stack[-1][0]:
-                        _close_list()
-                    if indent > stack[-1][0]:
-                        _open_list(tag, formatted, indent, nested=True)
-                    elif stack[-1][1] != tag and (
-                        indent == stack[-1][0] or (len(stack) == 1 and indent < stack[-1][0])
-                    ):
-                        _close_list()
+                for indent, tag, item_text in list_items:
+                    formatted = _format_inline_markdown(item_text)
+                    if not stack:
                         _open_list(tag, formatted, indent, nested=False)
+                    elif indent > stack[-1][0]:
+                        _open_list(tag, formatted, indent, nested=True)
                     else:
-                        tabs = "\t" * (len(stack) + 1)
-                        body_parts.append(f"</li>\n{tabs}<li>{formatted}")
-            while stack:
-                _close_list()
+                        while len(stack) > 1 and indent < stack[-1][0]:
+                            _close_list()
+                        if indent > stack[-1][0]:
+                            _open_list(tag, formatted, indent, nested=True)
+                        elif stack[-1][1] != tag and (
+                            indent == stack[-1][0] or (len(stack) == 1 and indent < stack[-1][0])
+                        ):
+                            _close_list()
+                            _open_list(tag, formatted, indent, nested=False)
+                        else:
+                            tabs = "\t" * (len(stack) + 1)
+                            body_parts.append(f"</li>\n{tabs}<li>{formatted}")
+                while stack:
+                    _close_list()
             list_items = []
             in_list = False
 
     def flush_dl() -> None:
         nonlocal in_dl, dl_items
-        if in_dl and dl_items:
-            body_parts.append("\t<dl>\n")
-            for term, defs in dl_items:
-                term_fmt = _format_inline_markdown(term)
-                body_parts.append(f"\t\t<dt>{term_fmt}</dt>\n")
-                for definition in defs:
-                    def_fmt = _format_inline_markdown(definition)
-                    body_parts.append(f"\t\t<dd>{def_fmt}</dd>\n")
-            body_parts.append("\t</dl>\n")
+        if in_dl:
+            if dl_items:
+                body_parts.append("\t<dl>\n")
+                for term, defs in dl_items:
+                    term_fmt = _format_inline_markdown(term)
+                    body_parts.append(f"\t\t<dt>{term_fmt}</dt>\n")
+                    for definition in defs:
+                        def_fmt = _format_inline_markdown(definition)
+                        body_parts.append(f"\t\t<dd>{def_fmt}</dd>\n")
+                body_parts.append("\t</dl>\n")
             dl_items = []
             in_dl = False
 
@@ -3413,6 +4058,7 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
             in_code_block = True
             code_fence_char = new_char
             code_fence_len = new_len
+            code_block_indent = len(line) - len(line.lstrip(" "))
             code_block_lines = []
             code_block_lang = fence_info
             continue
@@ -3421,7 +4067,15 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
             continue
 
         if in_code_block:
-            code_block_lines.append(line)
+            if code_block_indent > 0:
+                if line.startswith(" " * code_block_indent):
+                    code_block_lines.append(line[code_block_indent:])
+                elif not line.strip():
+                    code_block_lines.append("")
+                else:
+                    code_block_lines.append(line)
+            else:
+                code_block_lines.append(line)
             continue
 
         if (
@@ -3459,41 +4113,35 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
             body_parts.append("\t<hr>\n")
             continue
 
-        h_match = _MD_HEADING_RE.match(stripped)
-        if h_match:
+        parsed_heading = _parse_atx_heading(stripped)
+        if parsed_heading is not None:
             flush_all()
-            level = len(h_match.group(1))
-            h_text = h_match.group(2).strip()
+            level, h_text, anchor_id = parsed_heading
             formatted_h = _format_inline_markdown(h_text)
-            body_parts.append(f"\t<h{level}>{formatted_h}</h{level}>\n")
+            id_attr = f' id="{html.escape(anchor_id, quote=True)}"' if anchor_id else ""
+            body_parts.append(f"\t<h{level}{id_attr}>{formatted_h}</h{level}>\n")
             continue
 
         if stripped.startswith(">"):
-            flush_paragraph()
             flush_list()
             flush_dl()
+            flush_paragraph()
             in_quote = True
             quote_lines.append(stripped.lstrip(">").strip())
             continue
 
-        ul_match = _MD_UL_RE.match(line)
-        if ul_match:
-            flush_paragraph()
+        list_match = _MD_UL_RE.match(line)
+        list_tag = "ul"
+        if not list_match:
+            list_match = _MD_OL_RE.match(line)
+            list_tag = "ol"
+        if list_match:
             flush_quote()
             flush_dl()
-            in_list = True
-            indent = len(ul_match.group(1))
-            list_items.append((indent, "ul", ul_match.group(2).strip()))
-            continue
-
-        ol_match = _MD_OL_RE.match(line)
-        if ol_match:
             flush_paragraph()
-            flush_quote()
-            flush_dl()
             in_list = True
-            indent = len(ol_match.group(1))
-            list_items.append((indent, "ol", ol_match.group(2).strip()))
+            indent = len(list_match.group(1))
+            list_items.append((indent, list_tag, list_match.group(2).strip()))
             continue
 
         dl_match = _MD_DL_DEF_RE.match(stripped)
@@ -3529,6 +4177,8 @@ def _fallback_markdown_to_html_body(md_text: str) -> str:
                 quote_lines.append(stripped)
                 continue
 
+        if in_list:
+            flush_list()
         paragraph_lines.append(line)
 
     flush_all()
@@ -3547,11 +4197,7 @@ def _markdown_to_doc_html(
 
     md_cleaned = _preprocess_markdown_text(md_text)
     doc_title = title or _get_title_from_markdown(md_cleaned) or "Google TTS For NVDA"
-
-    if _MARKDOWN_AVAILABLE and markdown is not None and _NH3_AVAILABLE and nh3 is not None:
-        html_body = _generate_doc_html_body(md_cleaned)
-    else:
-        html_body = _fallback_markdown_to_html_body(md_cleaned)
+    html_body = _generate_doc_html_body(md_cleaned)
 
     lang_attr = html.escape(language.replace("_", "-"), quote=True)
     dir_attr = ' dir="rtl"' if is_rtl else ""
@@ -3581,8 +4227,8 @@ def _convert_html_file_to_md(html_path: Path, md_path: Path) -> tuple[bool, str]
         lxml_errors = _check_html_content_with_lxml(raw_html, str(_relative_to_addon(html_path)))
         if lxml_errors:
             return False, f"HTML file has syntax errors: {'; '.join(lxml_errors)}"
-        if _NH3_AVAILABLE and nh3 is not None:
-            raw_html = _sanitize_doc_html(raw_html)
+        raw_html = _rewrite_table_cell_align_styles(raw_html)
+        raw_html = _sanitize_doc_html(raw_html, allow_document_title=True)
         converter = _DocHtmlToMarkdown()
         converter.feed(raw_html)
         converter.close()
@@ -3638,27 +4284,44 @@ def _build_doc_for_language(language: str) -> tuple[bool, str]:
     return False, f"{language}: no readme.po, readme.md, or readme.html found"
 
 
-def _check_doc_folder_health(language: str, check_only: bool) -> list[str]:
+_HTML_OPEN_TAG_RE = re.compile(r"<html\b([^>]*)>", re.IGNORECASE)
+
+
+def _html_root_has_rtl_dir(html_text: str) -> bool:
+    html_tag_match = _HTML_OPEN_TAG_RE.search(HTML_COMMENT_RE.sub("", html_text))
+    if not html_tag_match:
+        return False
+    return any(
+        attr_name == "dir" and attr_val.strip().lower() == "rtl"
+        for attr_name, attr_val in _iter_tag_attributes(html_tag_match.group(1))
+    )
+
+
+def _check_or_clean_stale_doc_mo_files(language: str, doc_dir: Path, *, check_only: bool) -> list[str]:
+    if not doc_dir.is_dir():
+        return []
     errors: list[str] = []
+    for stale_mo in sorted(doc_dir.glob("*.mo")):
+        if check_only:
+            errors.append(f"{language}: unexpected .mo file in documentation folder: {_relative_to_addon(stale_mo)}")
+        else:
+            stale_mo.unlink(missing_ok=True)
+    return errors
+
+
+def _check_doc_folder_health(language: str, check_only: bool, *, will_rebuild_docs: bool = False) -> list[str]:
     doc_dir = DOC_DIR / language
-    if doc_dir.is_dir():
-        for stale_mo in sorted(doc_dir.glob("*.mo")):
-            if check_only:
-                errors.append(
-                    f"{language}: unexpected .mo file in documentation folder: {_relative_to_addon(stale_mo)}"
-                )
-            else:
-                stale_mo.unlink(missing_ok=True)
+    errors = _check_or_clean_stale_doc_mo_files(language, doc_dir, check_only=check_only)
     html_path = doc_dir / "readme.html"
     po_path = doc_dir / "readme.po"
     md_path = doc_dir / "readme.md"
     if not html_path.is_file() and not po_path.is_file() and not md_path.is_file():
         errors.append(f"{language}: missing documentation file: {_relative_to_addon(html_path)}")
     elif html_path.is_file() and _is_rtl_language(language):
-        if not (not check_only and (po_path.is_file() or md_path.is_file())):
+        if not (will_rebuild_docs and (po_path.is_file() or md_path.is_file())):
             try:
                 content = html_path.read_text(encoding="utf-8-sig", errors="replace")
-                if 'dir="rtl"' not in content and "dir='rtl'" not in content:
+                if not _html_root_has_rtl_dir(content):
                     errors.append(
                         f'{language}: RTL documentation missing dir="rtl" attribute in {_relative_to_addon(html_path)}'
                     )
@@ -3671,7 +4334,7 @@ def _validate_doc_html_against_en(
     language: str,
     source_path: Path,
     doc_name: str,
-    active_checks: set[str],
+    active_checks: set[str] | frozenset[str],
     render_html: Callable[[str], str] | None = None,
 ) -> list[str]:
     try:
@@ -3708,9 +4371,8 @@ def _check_doc_language(
             errors.append(
                 f"en: unexpected readme.po in English source documentation folder: {_relative_to_addon(po_path)}"
             )
-        if (CHECK_DOCS in active_checks) and doc_dir.is_dir():
-            for stale_mo in sorted(doc_dir.glob("*.mo")):
-                errors.append(f"en: unexpected .mo file in documentation folder: {_relative_to_addon(stale_mo)}")
+        if CHECK_DOCS in active_checks:
+            errors.extend(_check_or_clean_stale_doc_mo_files("en", doc_dir, check_only=True))
         if html_path.is_file():
             try:
                 en_html_text = html_path.read_text(encoding="utf-8-sig")
@@ -3735,7 +4397,7 @@ def _check_doc_language(
         return errors
 
     if CHECK_DOCS in active_checks:
-        health_errors = _check_doc_folder_health(language, check_only)
+        health_errors = _check_doc_folder_health(language, check_only, will_rebuild_docs=not check_only)
         errors.extend(health_errors)
         if any("missing documentation file" in e for e in health_errors):
             return errors
@@ -3749,11 +4411,9 @@ def _check_doc_language(
         if syntax_errors:
             errors.extend(syntax_errors)
             return errors
-        fuzzy_msgids: set[str] = set()
         try:
-            catalog = _parse_po(po_path, include_untranslated=True, include_fuzzy=True)
-            if CHECK_FUZZY in active_checks:
-                fuzzy_msgids = _po_fuzzy_msgids(po_path)
+            catalog, _compiled_catalog, parsed_fuzzy_msgids = _parse_po_details(po_path)
+            fuzzy_msgids = parsed_fuzzy_msgids if CHECK_FUZZY in active_checks else set()
         except Exception as exc:
             errors.append(f"{language}: could not parse {_relative_to_addon(po_path)}: {exc}")
             return errors
@@ -3780,23 +4440,37 @@ def _check_doc_language(
             msgstr = catalog.get(m, "")
             if (CHECK_DOCS in active_checks) and not msgstr.strip():
                 errors.append(f"{language}: untranslated documentation string in readme.po: {_message_preview(m)!r}")
-            if msgstr and (CHECK_PLACEHOLDERS in active_checks):
-                errors.extend(
-                    _check_string_interpolations(
-                        m,
-                        msgstr,
-                        repr(_message_preview(m)),
-                        language,
-                        context_phrase="readme.po",
-                        always_check_html=True,
+
+        if CHECK_PLACEHOLDERS in active_checks:
+            for m in sorted(po_msgids):
+                msgstr = catalog.get(m, "")
+                if msgstr:
+                    errors.extend(
+                        _check_string_interpolations(
+                            m,
+                            msgstr,
+                            repr(_message_preview(m)),
+                            language,
+                            context_phrase="readme.po",
+                            always_check_html=True,
+                        )
                     )
-                )
 
         if CHECK_OBSOLETE in active_checks:
             for m in sorted(po_msgids - expected_msgids):
                 errors.append(f"{language}: obsolete documentation string in readme.po: {_message_preview(m)!r}")
+        if CHECK_PLACEHOLDERS in active_checks:
+            errors.extend(
+                _check_po_extra_interpolations(
+                    po_path,
+                    language,
+                    catalog,
+                    context_phrase="readme.po",
+                    always_check_html=True,
+                )
+            )
 
-    elif md_path.is_file() and language != "en":
+    elif md_path.is_file():
         errors.extend(
             _validate_doc_html_against_en(
                 language,
@@ -3809,7 +4483,7 @@ def _check_doc_language(
             )
         )
 
-    elif html_path.is_file() and language != "en":
+    elif html_path.is_file():
         errors.extend(_validate_doc_html_against_en(language, html_path, "readme.html", active_checks))
 
     elif CHECK_DOCS not in active_checks and (active_checks & {CHECK_OBSOLETE, CHECK_FUZZY, CHECK_PLACEHOLDERS}):
@@ -3840,7 +4514,7 @@ def _check_language_files(
     else:
         errors.extend(_check_po_syntax(po_path, msgfmt_path))
     if CHECK_DOCS in active_checks:
-        errors.extend(_check_doc_folder_health(language, check_only))
+        errors.extend(_check_doc_folder_health(language, check_only, will_rebuild_docs=False))
     if CHECK_SORT in active_checks:
         errors.extend(_check_language_sort_file(language_dir))
     return errors
@@ -3852,14 +4526,10 @@ def _check_language_sort_file(language_dir: Path) -> list[str]:
         return []
     language = language_dir.name
     errors: list[str] = []
-    try:
-        raw_bytes = path.read_bytes()
-    except OSError as exc:
-        return [f"{language}: languageSort.json could not be parsed: {exc}"]
-    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+    if _file_has_utf8_bom(path):
         return [f"{language}: languageSort.json must be UTF-8 without BOM."]
     try:
-        data = json.loads(raw_bytes.decode("utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"{language}: languageSort.json could not be parsed: {exc}"]
     if not isinstance(data, dict):
@@ -3986,7 +4656,7 @@ def _print_doc_run_summary(
 def _parse_checks(
     values: list[str] | None,
     strict: bool,
-    default_checks: set[str] | None = None,
+    default_checks: set[str] | frozenset[str] | None = None,
     valid_checks: set[str] | frozenset[str] | None = None,
 ) -> set[str]:
     checks = set(default_checks if default_checks is not None else DEFAULT_CHECKS)
@@ -4072,7 +4742,7 @@ def _prompt_languages(languages: list[str], allow_back: bool = True) -> list[str
 
 
 def _prompt_checks_generic(
-    default_checks: set[str],
+    default_checks: set[str] | frozenset[str],
     default_label: str,
     numbered_checks: list[tuple[str, str]],
     available_checks_str: str,
@@ -4120,7 +4790,7 @@ def _prompt_checks_generic(
 def _prompt_checks(default_checks: set[str], allow_back: bool = True) -> set[str] | _MenuBack:
     return _prompt_checks_generic(
         default_checks=default_checks,
-        default_label="Default checks (all categories)",
+        default_label="Default checks (all UI categories)",
         numbered_checks=[
             (CHECK_LANGUAGE, "NVDA language code only"),
             (CHECK_MANIFEST, "Manifest only"),
@@ -4136,7 +4806,10 @@ def _prompt_checks(default_checks: set[str], allow_back: bool = True) -> set[str
     )
 
 
-def _prompt_doc_checks(default_checks: set[str] | None = None, allow_back: bool = True) -> set[str] | _MenuBack:
+def _prompt_doc_checks(
+    default_checks: set[str] | frozenset[str] | None = None,
+    allow_back: bool = True,
+) -> set[str] | _MenuBack:
     base_checks = set(default_checks) if default_checks is not None else set(DEFAULT_DOC_CHECKS)
     return _prompt_checks_generic(
         default_checks=base_checks,
@@ -4170,82 +4843,102 @@ def _prompt_build_or_check_action() -> int:
     return _prompt_number("Choose 0-2: ", 0, 2)
 
 
+def _menu_result(
+    selected_languages: list[str] | None,
+    checks: set[str] | frozenset[str],
+    *,
+    check_only: bool = False,
+    extract_template: bool = False,
+    update_po: bool = False,
+    build_docs: bool = False,
+    extract_doc_template: bool = False,
+    update_doc_po: bool = False,
+    check_docs: bool = False,
+    html_to_md: bool = False,
+    md_to_html: bool = False,
+) -> tuple[list[str] | None, set[str], bool, bool, bool, bool, bool, bool, bool, bool, bool]:
+    return (
+        selected_languages,
+        set(checks),
+        check_only,
+        extract_template,
+        update_po,
+        build_docs,
+        extract_doc_template,
+        update_doc_po,
+        check_docs,
+        html_to_md,
+        md_to_html,
+    )
+
+
 def _interactive_options(
     default_checks: set[str],
 ) -> tuple[list[str] | None, set[str], bool, bool, bool, bool, bool, bool, bool, bool, bool] | None:
-    while True:
-        languages = _addon_languages()
-        doc_languages = _addon_doc_languages()
+    try:
+        while True:
+            languages = _addon_languages()
+            doc_languages = _addon_doc_languages()
 
-        print("Google TTS For NVDA translation tools")
-        print("")
-        print("Task:")
-        print("  1. Check or build UI translations (nvda.mo, manifest.ini)")
-        print("  2. Generate UI string template (locale\\nvda.pot)")
-        print("  3. Update UI PO files from the template (locale\\<lang>\\LC_MESSAGES\\nvda.po)")
-        print("  4. Check or build documentation translations (doc\\<lang>\\readme.html)")
-        print("  5. Generate documentation string template (doc\\readme.pot)")
-        print("  6. Update documentation PO files from the template (doc\\<lang>\\readme.po)")
-        print("  7. Convert documentation HTML to Markdown (doc\\<lang>\\readme.html -> readme.md)")
-        print("  8. Convert documentation Markdown to HTML (doc\\<lang>\\readme.md -> readme.html)")
-        print("  0. Exit")
-        task = _prompt_number("Choose 0-8: ", 0, 8)
-        if task == 0:
-            return None
-        if task == 2:
-            return None, set(default_checks), False, True, False, False, False, False, False, False, False
-        if task == 3:
+            print("Google TTS For NVDA translation tools")
+            print("")
+            print("Task:")
+            print("  1. Check or build UI translations (nvda.mo, manifest.ini)")
+            print("  2. Generate UI string template (locale\\nvda.pot)")
+            print("  3. Update UI PO files from the template (locale\\<lang>\\LC_MESSAGES\\nvda.po)")
+            print("  4. Check or build documentation translations (doc\\<lang>\\readme.html)")
+            print("  5. Generate documentation string template (doc\\readme.pot)")
+            print("  6. Update documentation PO files from the template (doc\\<lang>\\readme.po)")
+            print("  7. Convert documentation HTML to Markdown (doc\\<lang>\\readme.html -> readme.md)")
+            print("  8. Convert documentation Markdown to HTML (doc\\<lang>\\readme.md -> readme.html)")
+            print("  0. Exit")
+            task = _prompt_number("Choose 0-8: ", 0, 8)
+            if task == 0:
+                return None
+            if task == 2:
+                return _menu_result(None, default_checks, extract_template=True)
+            if task == 3:
+                selected_languages = _prompt_locale_choice(languages)
+                if isinstance(selected_languages, _MenuBack):
+                    continue
+                return _menu_result(selected_languages, default_checks, update_po=True)
+            if task == 4:
+                selected_languages = _prompt_locale_choice(doc_languages)
+                if isinstance(selected_languages, _MenuBack):
+                    continue
+                checks = _prompt_doc_checks(DEFAULT_DOC_CHECKS, allow_back=True)
+                if isinstance(checks, _MenuBack):
+                    continue
+                action = _prompt_build_or_check_action()
+                if action == 0:
+                    continue
+                return _menu_result(selected_languages, checks, build_docs=action != 1, check_docs=action == 1)
+            if task == 5:
+                return _menu_result(None, default_checks, extract_doc_template=True)
+            if task == 6:
+                selected_languages = _prompt_locale_choice(doc_languages)
+                if isinstance(selected_languages, _MenuBack):
+                    continue
+                return _menu_result(selected_languages, default_checks, update_doc_po=True)
+            if task in (7, 8):
+                conv_languages = (["en"] if (DOC_DIR / "en").is_dir() else []) + doc_languages
+                selected_languages = _prompt_locale_choice(conv_languages)
+                if isinstance(selected_languages, _MenuBack):
+                    continue
+                return _menu_result(selected_languages, default_checks, html_to_md=task == 7, md_to_html=task == 8)
+
             selected_languages = _prompt_locale_choice(languages)
             if isinstance(selected_languages, _MenuBack):
                 continue
-            return selected_languages, set(default_checks), False, False, True, False, False, False, False, False, False
-        if task == 4:
-            selected_languages = _prompt_locale_choice(doc_languages)
-            if isinstance(selected_languages, _MenuBack):
-                continue
-            checks = _prompt_doc_checks(DEFAULT_DOC_CHECKS, allow_back=True)
+            checks = _prompt_checks(default_checks, allow_back=True)
             if isinstance(checks, _MenuBack):
                 continue
             action = _prompt_build_or_check_action()
             if action == 0:
                 continue
-            return selected_languages, checks, False, False, False, action != 1, False, False, action == 1, False, False
-        if task == 5:
-            return None, set(default_checks), False, False, False, False, True, False, False, False, False
-        if task == 6:
-            selected_languages = _prompt_locale_choice(doc_languages)
-            if isinstance(selected_languages, _MenuBack):
-                continue
-            return selected_languages, set(default_checks), False, False, False, False, False, True, False, False, False
-        if task in (7, 8):
-            conv_languages = (["en"] if (DOC_DIR / "en").is_dir() else []) + doc_languages
-            selected_languages = _prompt_locale_choice(conv_languages)
-            if isinstance(selected_languages, _MenuBack):
-                continue
-            return (
-                selected_languages,
-                set(default_checks),
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                task == 7,
-                task == 8,
-            )
-
-        selected_languages = _prompt_locale_choice(languages)
-        if isinstance(selected_languages, _MenuBack):
-            continue
-        checks = _prompt_checks(default_checks, allow_back=True)
-        if isinstance(checks, _MenuBack):
-            continue
-        action = _prompt_build_or_check_action()
-        if action == 0:
-            continue
-        return selected_languages, checks, action == 1, False, False, False, False, False, False, False, False
+            return _menu_result(selected_languages, checks, check_only=action == 1)
+    except (EOFError, KeyboardInterrupt):
+        return None
 
 
 def _print_errors(errors: list[str]) -> int:
@@ -4265,14 +4958,52 @@ def _resolve_nvda_locale_support(
     return supported_languages, found_locale_dirs
 
 
-def _print_msgmerge_discovery(configured_msgmerge: Path | None) -> Path | None:
-    msgmerge_path = _find_msgmerge(configured_msgmerge)
+def _print_msgmerge_discovery(configured_msgmerge: Path | None, *, resolved_path: Path | None = None) -> Path | None:
+    msgmerge_path = resolved_path if resolved_path is not None else _find_msgmerge(configured_msgmerge)
     if msgmerge_path:
         print(f"msgmerge: {msgmerge_path}")
     else:
         print("[INFO] msgmerge was not found; using internal PO merger.")
     print("")
     return msgmerge_path
+
+
+def _run_extract_template(write_template: Callable[[], Path], label: str) -> int:
+    try:
+        template_path = write_template()
+        print(f"Updated {label}: {_relative_to_addon(template_path)}")
+        return 0
+    except (RuntimeError, ValueError, OSError) as exc:
+        return _print_errors([str(exc)])
+
+
+def _run_update_po_batch(
+    targets: list[Any],
+    *,
+    template_path: Path,
+    template_label: str,
+    configured_msgmerge: Path | None,
+    resolved_msgmerge: Path | None,
+    update_target: Callable[[Any, Path | None], tuple[int, int, int]],
+    po_path_for: Callable[[Any], Path],
+    preserved_label: str,
+    added_label: str,
+) -> int:
+    print(f"Updated {template_label}: {_relative_to_addon(template_path)}")
+    msgmerge_path = _print_msgmerge_discovery(configured_msgmerge, resolved_path=resolved_msgmerge)
+    all_errors: list[str] = []
+    for target in targets:
+        try:
+            preserved, added, removed = update_target(target, msgmerge_path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            all_errors.append(str(exc))
+            continue
+        po_path = po_path_for(target)
+        print(f"Updated {_relative_to_addon(po_path)}")
+        print(f"  Preserved current {preserved_label}: {preserved}")
+        print(f"  Added untranslated {added_label}: {added}")
+        print(f"  Removed obsolete entries: {removed}")
+    return _print_errors(all_errors)
 
 
 def _run_doc_conversion(selected_languages: list[str] | None, *, to_markdown: bool) -> int:
@@ -4386,12 +5117,12 @@ def main() -> int:
     parser.add_argument(
         "--msgmerge",
         type=Path,
-        help="Path to msgmerge for --update-po and --update-doc-po. Defaults to PATH or a standard Poedit installation.",
+        help="Path to msgmerge for --update-po and --update-doc-po. Defaults to PATH or standard Windows gettext installation paths.",
     )
     parser.add_argument(
         "--msgfmt",
         type=Path,
-        help="Path to msgfmt for PO syntax checking and MO compilation. Defaults to PATH or a standard Poedit installation.",
+        help="Path to msgfmt for PO syntax checking and MO compilation. Defaults to PATH or standard Windows gettext installation paths.",
     )
     parser.add_argument(
         "-l",
@@ -4423,17 +5154,18 @@ def main() -> int:
         action="append",
         help=(
             "Comma-separated checks to run: all, language, manifest, docs, ui, placeholders, sort, obsolete, fuzzy. "
-            "Defaults to all checks."
+            "Defaults to UI checks (all except docs) for UI commands, or documentation checks for doc commands."
         ),
     )
     args = parser.parse_args()
     if args.language and args.all_languages:
         parser.error("--language and --all-languages cannot be used together.")
-    msgfmt_path = _find_msgfmt(args.msgfmt)
+    msgfmt_path = _find_msgfmt(args.msgfmt) if args.msgfmt is not None else None
     if args.msgfmt is not None and msgfmt_path is None:
         parser.error(f"--msgfmt path does not exist or is not a valid file: {args.msgfmt}")
 
-    if args.msgmerge is not None and _find_msgmerge(args.msgmerge) is None:
+    resolved_msgmerge = _find_msgmerge(args.msgmerge) if args.msgmerge is not None else None
+    if args.msgmerge is not None and resolved_msgmerge is None:
         parser.error(f"--msgmerge path does not exist or is not a valid file: {args.msgmerge}")
 
     selected_languages = None if args.all_languages else args.language
@@ -4525,8 +5257,7 @@ def main() -> int:
         if not doc_check_only and selection_errors:
             return _print_errors(selection_errors)
         if not DOC_EN_PATH.is_file():
-            print(f"[ERROR] English source document missing: {_relative_to_addon(DOC_EN_PATH)}")
-            return 1
+            return _print_errors([f"English source document missing: {_relative_to_addon(DOC_EN_PATH)}"])
         supported_languages, found_locale_dirs = _resolve_nvda_locale_support(args.nvda_locale_dir, checks)
         if not doc_check_only:
             try:
@@ -4576,40 +5307,31 @@ def main() -> int:
         return _print_errors(all_errors)
 
     if extract_doc_template:
-        try:
-            pot_path = _write_doc_pot()
-            print(f"Updated documentation string template: {_relative_to_addon(pot_path)}")
-            return 0
-        except (RuntimeError, ValueError, OSError) as exc:
-            return _print_errors([str(exc)])
+        return _run_extract_template(_write_doc_pot, "documentation string template")
 
     if update_doc_po:
         if not using_menu and not args.all_languages and selected_languages is None:
             parser.error("--update-doc-po requires --language or --all-languages.")
+        try:
+            pot_path = _write_doc_pot()
+        except (RuntimeError, ValueError, OSError) as exc:
+            return _print_errors([str(exc)])
         target_languages, selection_errors = _doc_target_languages(
             selected_languages, allow_create=True, include_en=False
         )
         if selection_errors:
             return _print_errors(selection_errors)
-        try:
-            pot_path = _write_doc_pot()
-        except (RuntimeError, ValueError, OSError) as exc:
-            return _print_errors([str(exc)])
-        print(f"Updated documentation string template: {_relative_to_addon(pot_path)}")
-        msgmerge_path = _print_msgmerge_discovery(args.msgmerge)
-        all_errors = []
-        for lang in target_languages:
-            try:
-                preserved, added, removed = _update_doc_po_from_template(lang, msgmerge_path)
-            except (OSError, RuntimeError, ValueError) as exc:
-                all_errors.append(str(exc))
-                continue
-            doc_po = DOC_DIR / lang / "readme.po"
-            print(f"Updated {_relative_to_addon(doc_po)}")
-            print(f"  Preserved current translations: {preserved}")
-            print(f"  Added untranslated doc strings: {added}")
-            print(f"  Removed obsolete entries: {removed}")
-        return _print_errors(all_errors)
+        return _run_update_po_batch(
+            target_languages,
+            template_path=pot_path,
+            template_label="documentation string template",
+            configured_msgmerge=args.msgmerge,
+            resolved_msgmerge=resolved_msgmerge,
+            update_target=_update_doc_po_from_template,
+            po_path_for=lambda lang: DOC_DIR / lang / "readme.po",
+            preserved_label="translations",
+            added_label="doc strings",
+        )
 
     if html_to_md or md_to_html:
         if not using_menu and not args.all_languages and selected_languages is None:
@@ -4617,45 +5339,36 @@ def main() -> int:
             parser.error(f"{flag_name} requires --language or --all-languages.")
         return _run_doc_conversion(selected_languages, to_markdown=bool(html_to_md))
 
+    if extract_template:
+        return _run_extract_template(lambda: _write_pot(_translatable_source_messages()), "source string template")
+
     if update_po:
         if not using_menu and not args.all_languages and selected_languages is None:
             parser.error("--update-po requires --language or --all-languages.")
-
-    if extract_template:
         try:
-            template_path = _write_pot(_translatable_source_messages())
-            print(f"Updated source string template: {_relative_to_addon(template_path)}")
-            return 0
+            required_messages = _translatable_source_messages()
         except (ValueError, OSError) as exc:
             return _print_errors([str(exc)])
-    if update_po:
         language_dirs, selection_errors = _language_dirs(selected_languages, allow_create=True)
         if selection_errors:
             return _print_errors(selection_errors)
         try:
-            required_messages = _translatable_source_messages()
             template_path = _write_pot(required_messages)
         except (ValueError, OSError) as exc:
             return _print_errors([str(exc)])
-        print(f"Updated source string template: {_relative_to_addon(template_path)}")
-        msgmerge_path = _print_msgmerge_discovery(args.msgmerge)
-        all_errors = []
-        for language_dir in language_dirs:
-            try:
-                preserved, added, removed = _update_po_from_template(
-                    language_dir,
-                    msgmerge_path,
-                    required_messages,
-                )
-            except (OSError, RuntimeError, ValueError) as exc:
-                all_errors.append(str(exc))
-                continue
-            po_path = language_dir / "LC_MESSAGES" / "nvda.po"
-            print(f"Updated {_relative_to_addon(po_path)}")
-            print(f"  Preserved current source strings: {preserved}")
-            print(f"  Added untranslated source strings: {added}")
-            print(f"  Removed obsolete entries: {removed}")
-        return _print_errors(all_errors)
+        return _run_update_po_batch(
+            language_dirs,
+            template_path=template_path,
+            template_label="source string template",
+            configured_msgmerge=args.msgmerge,
+            resolved_msgmerge=resolved_msgmerge,
+            update_target=lambda language_dir, msgmerge: _update_po_from_template(
+                language_dir, msgmerge, required_messages
+            ),
+            po_path_for=lambda language_dir: language_dir / "LC_MESSAGES" / "nvda.po",
+            preserved_label="source strings",
+            added_label="source strings",
+        )
 
     language_dirs, selection_errors = _language_dirs(selected_languages)
     if not check_only and selection_errors:
@@ -4672,11 +5385,14 @@ def main() -> int:
     all_errors = list(selection_errors)
     if not check_only:
         try:
-            template_path = _write_pot(source_messages or _translatable_source_messages())
+            template_path = _write_pot(
+                source_messages if source_messages is not None else _translatable_source_messages()
+            )
             print(f"Updated source string template: {_relative_to_addon(template_path)}")
         except (ValueError, OSError) as exc:
             return _print_errors([str(exc)])
     _print_run_summary(language_dirs, checks, check_only, found_locale_dirs)
+    compile_msgfmt_path = msgfmt_path if msgfmt_path is not None else (None if check_only else _find_msgfmt())
     for language_dir in language_dirs:
         file_errors = _check_language_files(
             language_dir,
@@ -4690,26 +5406,27 @@ def main() -> int:
             continue
         po_path = language_dir / "LC_MESSAGES" / "nvda.po"
         try:
-            check_catalog = _parse_po(po_path, include_untranslated=True)
-            fuzzy_msgids = _po_fuzzy_msgids(po_path) if CHECK_FUZZY in checks else None
+            check_catalog, compiled_catalog, parsed_fuzzy_msgids = _parse_po_details(po_path)
+            fuzzy_msgids = parsed_fuzzy_msgids if CHECK_FUZZY in checks else None
         except Exception as exc:
             all_errors.append(f"{language_dir.name}: could not parse {_relative_to_addon(po_path)}: {exc}")
             continue
         errors = _check_catalog(language_dir, check_catalog, checks, source_messages, fuzzy_msgids)
+        if CHECK_PLACEHOLDERS in checks:
+            errors.extend(_check_po_extra_interpolations(po_path, language_dir.name, check_catalog))
         if errors:
             all_errors.extend(errors)
             continue
         if not check_only:
             try:
-                catalog = _parse_po(po_path, include_fuzzy=False)
                 _compile_mo_file(
                     po_path,
                     language_dir / "LC_MESSAGES" / "nvda.mo",
-                    catalog,
-                    msgfmt_path=msgfmt_path,
+                    compiled_catalog,
+                    msgfmt_path=compile_msgfmt_path,
                 )
-                _write_translated_manifest(language_dir, catalog)
-                generated_items = ["LC_MESSAGES\\nvda.mo", "manifest.ini"]
+                _write_translated_manifest(language_dir, compiled_catalog)
+                generated_items = ["LC_MESSAGES/nvda.mo", "manifest.ini"]
                 print(f"Updated {_relative_to_addon(language_dir)}")
                 print(f"  Passed: {_describe_checks(checks)}")
                 print(f"  Generated: {', '.join(generated_items)}")

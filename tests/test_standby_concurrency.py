@@ -12,13 +12,13 @@ import logging
 import sys
 import threading
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from tests.test_support import (
     DRIVER_DIR,
-    _test_driver_package,
+    ensure_test_driver_package,
     is_lock_free_from_other_thread,
     load_driver_module,
     load_module_from_path,
@@ -29,13 +29,11 @@ bridge_module = load_driver_module("bridge")
 
 def _load_standby_module() -> ModuleType:
     """Load the real standby module with temporary NVDA stubs."""
-    package = _test_driver_package()
+    package = ensure_test_driver_package()
     qualname = f"{package.__name__}.standby"
     existing = sys.modules.get(qualname)
     if existing is not None:
         return existing
-
-    from types import SimpleNamespace
 
     saved = {name: sys.modules.get(name) for name in ("config", "globalVars", "logHandler")}
     fakeConfig = ModuleType("config")
@@ -288,7 +286,7 @@ class ClaimBridgeTests(unittest.TestCase):
 
     def test_claim_returns_none_when_shutdown(self) -> None:
         """claim_bridge returns None when shutdown is active."""
-        standby, mgr = _new_manager(initialized=False)
+        _, mgr = _new_manager(initialized=False)
         fakeBridge = _FakeBridge()
         mgr._bridge = fakeBridge
 
@@ -558,6 +556,109 @@ class StandbyRefreshLockSafetyTests(unittest.TestCase):
         self.assertIsNone(mgrCancel._bridge)
         self.assertFalse(mgrCancel._ready)
         self.assertEqual(1, cancelledBridge.terminate_calls)
+
+    def test_watcher_callback_during_refresh_teardown_is_not_dropped(self) -> None:
+        """Starting watchers inside _run_refresh must clear _worker first so immediate callbacks trigger refresh."""
+        standby, mgr = _new_manager()
+        emptyCatalog = standby.VoiceCatalog([])
+        freshBridge = _FakeBridge()
+        mgr._generation = 1
+        refresh_calls: list[tuple[str, bool]] = []
+        original_refresh_async = mgr.refresh_async
+
+        def spy_refresh_async(reason: str = "", *, force: bool = False) -> None:
+            refresh_calls.append((reason, force))
+            # Confirm _worker is already cleared when the watcher callback runs.
+            self.assertIsNone(mgr._worker)
+            original_refresh_async(reason, force=force)
+
+        class _ImmediateFiringWatcher(_FakeStandbyWatcher):
+            def __init__(self, paths: Any = None, callback: Any = None) -> None:
+                super().__init__(paths, callback)
+                self._cb = callback
+
+            def start(self) -> None:
+                super().start()
+                if callable(self._cb):
+                    self._cb("watched directory changed: voices")
+
+        class _DummyWorkerThread:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.started = False
+
+            def start(self) -> None:
+                self.started = True
+
+            def is_alive(self) -> bool:
+                return False
+
+        mgr._worker = threading.current_thread()
+        try:
+            with (
+                mock.patch.object(standby, "keep_browser_runtime_ready_enabled", return_value=True),
+                mock.patch.object(standby, "DirectoryChangeWatcher", _ImmediateFiringWatcher),
+                mock.patch.object(standby, "_installed_catalog", return_value=emptyCatalog),
+                mock.patch.object(standby, "_catalog_signature", return_value=("sig", 0)),
+                mock.patch.object(standby, "_warmup_options", return_value=[]),
+                mock.patch.object(standby, "ChromeTtsBridge", return_value=freshBridge),
+                mock.patch.object(standby.threading, "Thread", _DummyWorkerThread),
+                mock.patch.object(mgr, "refresh_async", side_effect=spy_refresh_async),
+            ):
+                mgr._run_refresh(1, threading.Event(), "initial")
+        finally:
+            mgr.terminate()
+        self.assertEqual([("watched directory changed: voices", False)], refresh_calls)
+
+    def test_run_refresh_early_exception_restarts_watcher_and_clears_stale_bridge(self) -> None:
+        """An early catalog/signature failure clears an existing bridge and restarts directory watchers."""
+        standby, mgr = _new_manager()
+        staleBridge = _FakeBridge()
+        mgr._generation = 3
+        mgr._bridge = staleBridge
+        mgr._signature = ("old", 1)
+        mgr._ready = True
+        createdWatchers: list[_FakeStandbyWatcher] = []
+
+        def make_watcher(*args: Any, **kwargs: Any) -> _FakeStandbyWatcher:
+            w = _FakeStandbyWatcher(*args, **kwargs)
+            createdWatchers.append(w)
+            return w
+
+        try:
+            with (
+                mock.patch.object(standby, "keep_browser_runtime_ready_enabled", return_value=True),
+                mock.patch.object(standby, "DirectoryChangeWatcher", side_effect=make_watcher),
+                mock.patch.object(standby, "_installed_catalog", side_effect=RuntimeError("catalog boom")),
+            ):
+                mgr._run_refresh(3, threading.Event(), "early failure")
+            self.assertIsNone(mgr._bridge)
+            self.assertIsNone(mgr._signature)
+            self.assertFalse(mgr._ready)
+            self.assertEqual(1, staleBridge.terminate_calls)
+            self.assertEqual(1, len(createdWatchers))
+            self.assertTrue(createdWatchers[0].started)
+        finally:
+            mgr.terminate()
+
+    def test_chinese_regional_profile_and_speaker_lookup_prefers_exact_alias(self) -> None:
+        """zh-HK and zh-TW resolve to yue-HK and cmn-TW rather than cmn-CN."""
+        standby, _ = _new_manager()
+        speakers_map = {
+            "cmn-CN": [SimpleNamespace(id="cmn-cn:s1")],
+            "cmn-TW": [SimpleNamespace(id="cmn-tw:s1")],
+            "yue-HK": [SimpleNamespace(id="yue-hk:s1")],
+        }
+        self.assertEqual(["yue-hk:s1"], [s.id for s in standby._speakers_for_language_map(speakers_map, "zh-HK")])
+        self.assertEqual(["cmn-tw:s1"], [s.id for s in standby._speakers_for_language_map(speakers_map, "zh-TW")])
+
+        profiles = {
+            "cmn-cn": {"voice": "cmn-cn:s1"},
+            "cmn-tw": {"voice": "cmn-tw:s1"},
+            "yue-hk": {"voice": "yue-hk:s1"},
+        }
+        with mock.patch.object(standby, "_auto_language_profiles", return_value=profiles):
+            self.assertEqual("yue-hk:s1", standby._auto_language_profile_for_language("zh-HK").get("voice"))
+            self.assertEqual("cmn-tw:s1", standby._auto_language_profile_for_language("zh-TW").get("voice"))
 
 
 if __name__ == "__main__":

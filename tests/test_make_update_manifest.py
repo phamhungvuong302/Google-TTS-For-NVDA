@@ -107,7 +107,7 @@ class FindAddonPackageTests(unittest.TestCase):
                 _sample_manifest(version="1.2"),
                 buildInfo={"schema": 1, "baseVersion": "1.2", "updateBuild": 3},
             )
-            self.assertNotEqual(pkgOld, pkgBuild1)
+            self.assertTrue(pkgOld.is_file() and pkgBuild1.is_file() and pkgBuild3.is_file())
             selected = make_update_manifest._find_addon_package(root)
             self.assertEqual(pkgBuild3.resolve(), selected.resolve())
 

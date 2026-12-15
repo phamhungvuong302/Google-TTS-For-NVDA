@@ -202,17 +202,21 @@ class SentenceSplitFuzzTests(unittest.TestCase):
             splits = segmenter.find_sentence_splits(text)
             self.assertTrue(splits, f"Expected sentence split for {text!r}")
             punct_pos = text.index(chr(cp)) + 1
-            self.assertGreaterEqual(splits[0], punct_pos)
+            self.assertEqual([punct_pos], splits)
 
     def test_ellipsis_doesnt_over_split(self) -> None:
         """Ellipsis should be treated as sentence terminal but not cause excessive splits."""
         text = "First thought… Second thought. Third thought… Fourth."
         splits = segmenter.find_sentence_splits(text)
-        # Should split at … and . but not inside words
-        self.assertGreaterEqual(len(splits), 2)
+        expected_units = ["First thought…", "Second thought.", "Third thought…", "Fourth."]
+        boundaries = [0, *splits, len(text)]
+        units = [text[start:end].strip() for start, end in zip(boundaries, boundaries[1:], strict=False)]
+        self.assertEqual(expected_units, units)
+        self.assertEqual(3, len(splits))
         for idx in splits:
             self.assertGreater(idx, 0)
             self.assertLess(idx, len(text))
+            self.assertTrue(text[idx - 1].isspace() or text[idx - 1] in "….", f"Unexpected split at {idx}: {text!r}")
 
 
 if __name__ == "__main__":

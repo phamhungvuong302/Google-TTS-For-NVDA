@@ -73,7 +73,7 @@ class NewestBundledEngineDirTests(unittest.TestCase):
         self.assertIsNotNone(engineDir)
         assert engineDir is not None
         self.assertTrue(engineDir.is_dir(), engineDir)
-        self.assertEqual("voices.json", (engineDir / "voices.json").name)
+        self.assertRegex(engineDir.name, r"^\d{8}\.\d+$")
         self.assertTrue((engineDir / "voices.json").is_file(), engineDir)
 
 
@@ -120,6 +120,7 @@ class EngineVersionAlignmentTests(unittest.TestCase):
 
     def test_newer_bundled_engine_requires_a_version_bump(self) -> None:
         message = generate_voices_json.check_engine_version_alignment("20260820.1", "20260625.1")
+        self.assertIsNotNone(message)
         assert message is not None
         self.assertIn("20260820.1", message)
         self.assertIn("20260625.1", message)
@@ -127,17 +128,20 @@ class EngineVersionAlignmentTests(unittest.TestCase):
 
     def test_newer_configured_engine_requires_a_bundle(self) -> None:
         message = generate_voices_json.check_engine_version_alignment("20260820.1", "20260920.1")
+        self.assertIsNotNone(message)
         assert message is not None
         self.assertIn("20260920.1", message)
         self.assertIn("no bundled engine directory", message)
 
     def test_unreadable_engine_version_is_reported(self) -> None:
         message = generate_voices_json.check_engine_version_alignment("20260820.1", "")
+        self.assertIsNotNone(message)
         assert message is not None
         self.assertIn("Could not read ENGINE_VERSION", message)
 
     def test_missing_bundled_engine_is_reported(self) -> None:
         message = generate_voices_json.check_engine_version_alignment("", "20260820.1")
+        self.assertIsNotNone(message)
         assert message is not None
         self.assertIn("No bundled WasmTtsEngine version directory", message)
 

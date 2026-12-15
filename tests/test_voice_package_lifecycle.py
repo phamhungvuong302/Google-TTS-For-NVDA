@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -57,23 +58,28 @@ def _isolated_voice_store() -> Iterator[Path]:
             yield voices_dir
 
 
-class _FakePackage:
-    """Minimal stand-in for VoicePackage."""
-
-    def __init__(
-        self,
-        package_id: str = "en-us-x-multi",
-        file_name: str | None = None,
-        sha256: str = "",
-        compressed_size: int = 0,
-        url: str = "https://example.com/fake.zvoice",
-    ) -> None:
-        self.id = package_id
-        self.fileName = file_name or f"{package_id}.zvoice"
-        self.sha256Checksum = sha256
-        self.compressedSize = compressed_size
-        self.url = url
-        self.dependentVoiceId = ""
+def _make_package(
+    package_id: str = "en-us-x-multi",
+    file_name: str | None = None,
+    sha256: str = "",
+    compressed_size: int = 0,
+    url: str = "https://example.com/fake.zvoice",
+    dependent_voice_id: str = "",
+    remote: bool = False,
+    speakers: tuple[dict[str, Any], ...] = (),
+) -> Any:
+    """Create a real catalog.VoicePackage for lifecycle tests."""
+    file_id = file_name.removesuffix(".zvoice") if file_name else package_id
+    return make_test_voice_package(
+        package_id=package_id,
+        file_id=file_id,
+        url=url,
+        sha256=sha256,
+        compressed_size=compressed_size,
+        remote=remote,
+        dependent_voice_id=dependent_voice_id,
+        speakers=speakers,
+    )
 
 
 def _make_package_with_file(
@@ -83,9 +89,9 @@ def _make_package_with_file(
     file_name: str | None = None,
     sha256: str | None = None,
     compressed_size: int | None = None,
-) -> tuple[_FakePackage, Path]:
-    """Create a _FakePackage and write a matching payload file in *target_dir*."""
-    pkg = _FakePackage(
+) -> tuple[Any, Path]:
+    """Create a VoicePackage and write a matching payload file in *target_dir*."""
+    pkg = _make_package(
         sha256=_sha256_of_bytes(content) if sha256 is None else sha256,
         compressed_size=len(content) if compressed_size is None else compressed_size,
     )
@@ -178,15 +184,12 @@ class CatalogLoadingTests(unittest.TestCase):
         """Unsupported package families (locomel, darwinnrio) are detected while CPU lemonbalm is allowed."""
 
         def make_pkg(pkgId: str, dependentVoiceId: str = "") -> Any:
-            return catalog_module.VoicePackage(
-                id=pkgId,
-                fileId="f",
+            return _make_package(
+                package_id=pkgId,
+                file_name="f.zvoice",
                 url="",
-                sha256Checksum="",
-                compressedSize=0,
                 remote=True,
-                speakers=(),
-                dependentVoiceId=dependentVoiceId,
+                dependent_voice_id=dependentVoiceId,
             )
 
         for supportedId in (
@@ -243,7 +246,7 @@ class PackageVerificationTests(unittest.TestCase):
     def test_is_package_installed_returns_false_for_missing_file(self) -> None:
         """is_package_installed returns False when file doesn't exist."""
         with _isolated_voice_store():
-            pkg = _FakePackage()
+            pkg = _make_package()
             self.assertFalse(voice_store.is_package_installed(pkg))
 
     def test_is_package_installed_returns_true_for_valid_file(self) -> None:
@@ -284,7 +287,7 @@ class PackageRemovalTests(unittest.TestCase):
         """remove_package deletes the .zvoice file."""
         with _isolated_voice_store() as voices_dir:
             content = b"test voice data content"
-            pkg = _FakePackage(sha256=_sha256_of_bytes(content))
+            pkg = _make_package(sha256=_sha256_of_bytes(content))
             pkg_path = voices_dir / pkg.fileName
             _create_fake_zvoice(pkg_path, content)
             self.assertTrue(pkg_path.exists())
@@ -293,11 +296,13 @@ class PackageRemovalTests(unittest.TestCase):
             self.assertFalse(pkg_path.exists())
 
     def test_remove_package_handles_missing_file(self) -> None:
-        """remove_package doesn't raise when file is already gone."""
-        with _isolated_voice_store():
-            pkg = _FakePackage()
-            # Should not raise
+        """remove_package doesn't raise when file is already gone and clears cache."""
+        with _isolated_voice_store() as voices_dir:
+            pkg = _make_package()
+            voice_store._verifiedPackageCache[pkg.id] = (0, 0, "abc")
             voice_store.remove_package(pkg)
+            self.assertNotIn(pkg.id, voice_store._verifiedPackageCache)
+            self.assertFalse((voices_dir / pkg.fileName).exists())
 
 
 # ---------------------------------------------------------------------------
@@ -354,8 +359,13 @@ class PackageDownloadGuardTests(unittest.TestCase):
     def test_rejects_non_https_download_url(self) -> None:
         """Insecure download links are refused before any network access."""
         with _isolated_voice_store():
-            pkg = _FakePackage(url="http://example.com/fake.zvoice")
+            pkg = _make_package(url="http://example.com/fake.zvoice")
             with (
+                patch.object(
+                    voice_store.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("urlopen should not be called for non-HTTPS URLs"),
+                ),
                 patch.object(voice_store, "_", side_effect=lambda text: f"[TR] {text}", create=True),
                 self.assertRaises(voice_store.VoicePackageError) as context,
             ):
@@ -381,7 +391,7 @@ class PackageDownloadGuardTests(unittest.TestCase):
     def test_rejects_declared_size_over_download_limit(self) -> None:
         """A package whose catalog size exceeds the limit is refused before downloading."""
         with _isolated_voice_store():
-            pkg = _FakePackage(compressed_size=voice_store.VOICE_PACKAGE_MAX_BYTES + 1)
+            pkg = _make_package(compressed_size=voice_store.VOICE_PACKAGE_MAX_BYTES + 1)
             with (
                 patch.object(voice_store, "_", side_effect=lambda text: f"[TR] {text}", create=True),
                 self.assertRaises(voice_store.VoicePackageError) as context,
@@ -393,7 +403,7 @@ class PackageDownloadGuardTests(unittest.TestCase):
     def test_rejects_response_larger_than_limit(self) -> None:
         """A Content-Length above the limit aborts the download and removes the partial file."""
         with _isolated_voice_store() as voices_dir:
-            pkg = _FakePackage()
+            pkg = _make_package()
             response = FakeHttpResponse(b"partial", content_length=voice_store.VOICE_PACKAGE_MAX_BYTES + 1)
             with (
                 patch.object(voice_store.urllib.request, "urlopen", return_value=response),
@@ -401,12 +411,12 @@ class PackageDownloadGuardTests(unittest.TestCase):
             ):
                 voice_store.download_package(pkg)
             self.assertFalse((voices_dir / pkg.fileName).exists())
-            self.assertFalse((voices_dir / f"{pkg.id}.download").exists())
+            self.assertEqual([], list(voices_dir.glob("*.download")))
 
     def test_rejects_stream_over_limit_without_content_length(self) -> None:
         """Streamed bytes over the limit are refused even when Content-Length is unusable."""
         with _isolated_voice_store() as voices_dir:
-            pkg = _FakePackage()
+            pkg = _make_package()
             response = FakeHttpResponse(b"x" * 64, content_length=0)
             with (
                 patch.object(voice_store, "VOICE_PACKAGE_MAX_BYTES", 8),
@@ -414,13 +424,13 @@ class PackageDownloadGuardTests(unittest.TestCase):
                 self.assertRaises(RuntimeError),
             ):
                 voice_store.download_package(pkg)
-            self.assertFalse((voices_dir / f"{pkg.id}.download").exists())
+            self.assertEqual([], list(voices_dir.glob("*.download")))
 
     def test_download_verifies_and_installs_package(self) -> None:
         """A verified download is installed into the voice directory."""
         with _isolated_voice_store():
             content = b"downloaded voice data"
-            pkg = _FakePackage(
+            pkg = _make_package(
                 sha256=_sha256_of_bytes(content),
                 compressed_size=len(content),
             )
@@ -434,7 +444,7 @@ class PackageDownloadGuardTests(unittest.TestCase):
         """A payload with the right size but the wrong checksum is discarded."""
         with _isolated_voice_store() as voices_dir:
             content = b"tampered voice data"
-            pkg = _FakePackage(
+            pkg = _make_package(
                 sha256="f" * 64,
                 compressed_size=len(content),
             )
@@ -445,7 +455,7 @@ class PackageDownloadGuardTests(unittest.TestCase):
             ):
                 voice_store.download_package(pkg)
             self.assertFalse((voices_dir / pkg.fileName).exists())
-            self.assertFalse((voices_dir / f"{pkg.id}.download").exists())
+            self.assertEqual([], list(voices_dir.glob("*.download")))
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +470,7 @@ class VoicePackageLifecycleTests(unittest.TestCase):
         """Install a package, verify it, remove it, verify removal."""
         with _isolated_voice_store() as voices_dir:
             content = b"complete lifecycle test data"
-            pkg = _FakePackage(
+            pkg = _make_package(
                 sha256=_sha256_of_bytes(content),
                 compressed_size=len(content),
             )
@@ -488,33 +498,57 @@ class VoicePackageLifecycleTests(unittest.TestCase):
         """Verification cache is invalidated after package removal."""
         with _isolated_voice_store() as voices_dir:
             content = b"cache invalidation test"
-            pkg = _FakePackage(
+            pkg = _make_package(
                 sha256=_sha256_of_bytes(content),
                 compressed_size=len(content),
             )
-            _create_fake_zvoice(voices_dir / pkg.fileName, content)
+            pkg_path = voices_dir / pkg.fileName
+            _create_fake_zvoice(pkg_path, content)
+            orig_stat = pkg_path.stat()
 
             # Install and verify
             self.assertTrue(voice_store.is_package_installed(pkg))
+            self.assertIn(pkg.id, voice_store._verifiedPackageCache)
 
             # Remove
             voice_store.remove_package(pkg)
+            self.assertNotIn(pkg.id, voice_store._verifiedPackageCache)
 
-            # Cache should be invalidated — re-creating the file
-            # with different content should NOT be detected as installed
-            new_content = b"different content"
-            _create_fake_zvoice(voices_dir / pkg.fileName, new_content)
+            # Re-create with the same byte length and original mtime_ns but tampered bytes.
+            tampered_content = b"X" * len(content)
+            _create_fake_zvoice(pkg_path, tampered_content)
+            os.utime(pkg_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
 
-            # Should still return False (different content)
+            # Must re-hash and reject tampered content rather than trusting stale cache.
             self.assertFalse(voice_store.is_package_installed(pkg))
+
+    def test_physically_installed_packages_matches_normcase_filenames(self) -> None:
+        """Directory scan matches filenames using os.path.normcase on case-insensitive filesystems."""
+        with _isolated_voice_store() as voices_dir:
+            content = b"case-variant voice archive"
+            pkg = make_test_voice_package(
+                "en-us-x-sfg",
+                file_id="En-US-X-SFG",
+                sha256=_sha256_of_bytes(content),
+                compressed_size=len(content),
+            )
+            actual_path = voices_dir / pkg.fileName
+            _create_fake_zvoice(actual_path, content)
+            upper_entry = (actual_path, actual_path.stat())
+            catalog = catalog_module.VoiceCatalog([pkg])
+            with (
+                patch.object(os.path, "normcase", side_effect=lambda name: str(name).lower()) as normcase_mock,
+                patch.object(voice_store, "_voice_files_by_name", return_value={pkg.fileName.lower(): upper_entry}),
+            ):
+                installed = voice_store.physically_installed_packages(catalog)
+            self.assertEqual([pkg], installed)
+            normcase_mock.assert_any_call(pkg.fileName)
 
 
 class CatalogValidationTests(unittest.TestCase):
-    _catalog_package = staticmethod(make_test_voice_package)
-
     def test_valid_multiple_packages(self) -> None:
-        pkg1 = self._catalog_package()
-        pkg2 = self._catalog_package(
+        pkg1 = make_test_voice_package()
+        pkg2 = make_test_voice_package(
             "vi-vn-x-gda",
             file_id="f2",
             url="https://example.com/vi.zvoice",
@@ -528,8 +562,8 @@ class CatalogValidationTests(unittest.TestCase):
 
     def test_warnings_collected_from_later_packages(self) -> None:
         """Verify warnings in package 2 are not skipped by early return."""
-        pkg1 = self._catalog_package()
-        pkg2 = self._catalog_package(
+        pkg1 = make_test_voice_package()
+        pkg2 = make_test_voice_package(
             "vi-vn-x-gda",
             file_id="f2",
             url="",
@@ -543,12 +577,21 @@ class CatalogValidationTests(unittest.TestCase):
 
     def test_accepts_speaker_key_from_real_voices_json_schema(self) -> None:
         """validate_package_catalog accepts raw voices.json dicts using 'speaker' without 'id'."""
-        pkg = self._catalog_package(
+        pkg = make_test_voice_package(
             speakers=({"speaker": "s1", "name": "Voice 1", "gender": "female", "language": "en-US"},),
         )
         catalog = catalog_module.VoiceCatalog([pkg])
         warnings = voice_store.validate_package_catalog(catalog)
         self.assertEqual(warnings, [])
+
+    def test_validate_package_catalog_warns_when_speaker_and_name_missing(self) -> None:
+        """validate_package_catalog aligns with VoiceCatalog._build_speakers and does not treat 'id' alone as valid."""
+        pkg = make_test_voice_package(
+            speakers=({"id": "legacy-only", "language": "en-US"},),
+        )
+        catalog = catalog_module.VoiceCatalog([pkg])
+        warnings = voice_store.validate_package_catalog(catalog)
+        self.assertTrue(any("empty id" in w for w in warnings))
 
     def test_package_id_to_language_preserves_script_subtag(self) -> None:
         self.assertEqual("zh-Hans-CN", catalog_module.package_id_to_language("zh-hans-cn-x-multi"))

@@ -24,12 +24,6 @@ from tests.test_support import (
 )
 
 
-def _write_po(tmpdir: Path, content: str) -> Path:
-    po_path = tmpdir / "test.po"
-    po_path.write_text(content, encoding="utf-8")
-    return po_path
-
-
 def _html_to_markdown(html_input: str) -> str:
     conv = build_i18n._DocHtmlToMarkdown()
     conv.feed(html_input)
@@ -46,48 +40,28 @@ class ParsePoTests(unittest.TestCase):
     """Verify PO file parsing handles standard and edge-case files."""
 
     def test_simple_po(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            po_path = _write_po(
-                Path(td),
-                'msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "Привіт"\n',
-            )
+        with temporary_po_file('msgid ""\nmsgstr ""\n\nmsgid "Hello"\nmsgstr "Привіт"\n') as po_path:
             catalog = build_i18n._parse_po(po_path)
             self.assertIn("Hello", catalog)
             self.assertEqual("Привіт", catalog["Hello"])
 
     def test_multiline_msgstr(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            po_path = _write_po(
-                Path(td),
-                'msgid ""\nmsgstr ""\n\nmsgid "Multi"\nmsgstr ""\n"line1\\n"\n"line2"\n',
-            )
+        with temporary_po_file('msgid ""\nmsgstr ""\n\nmsgid "Multi"\nmsgstr ""\n"line1\\n"\n"line2"\n') as po_path:
             catalog = build_i18n._parse_po(po_path)
             self.assertEqual("line1\nline2", catalog["Multi"])
 
     def test_empty_msgstr_not_included(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            po_path = _write_po(
-                Path(td),
-                'msgid ""\nmsgstr ""\n\nmsgid "Untranslated"\nmsgstr ""\n',
-            )
+        with temporary_po_file('msgid ""\nmsgstr ""\n\nmsgid "Untranslated"\nmsgstr ""\n') as po_path:
             catalog = build_i18n._parse_po(po_path)
             self.assertNotIn("Untranslated", catalog)
 
     def test_include_untranslated(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            po_path = _write_po(
-                Path(td),
-                'msgid ""\nmsgstr ""\n\nmsgid "Untranslated"\nmsgstr ""\n',
-            )
+        with temporary_po_file('msgid ""\nmsgstr ""\n\nmsgid "Untranslated"\nmsgstr ""\n') as po_path:
             catalog = build_i18n._parse_po(po_path, include_untranslated=True)
             self.assertIn("Untranslated", catalog)
 
     def test_msgctxt_is_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            po_path = _write_po(
-                Path(td),
-                'msgid ""\nmsgstr ""\n\nmsgctxt "ctx"\nmsgid "Key"\nmsgstr "Val"\n',
-            )
+        with temporary_po_file('msgid ""\nmsgstr ""\n\nmsgctxt "ctx"\nmsgid "Key"\nmsgstr "Val"\n') as po_path:
             catalog = build_i18n._parse_po(po_path)
             self.assertEqual("Val", catalog["Key"])
 
@@ -428,33 +402,28 @@ class FuzzyPoTests(unittest.TestCase):
     """Verify handling of fuzzy (#, fuzzy) translation entries."""
 
     def test_fuzzy_excluded_when_flag_false(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            content = (
-                'msgid ""\nmsgstr ""\n\n'
-                'msgid "Accepted"\nmsgstr "Прийнято"\n\n'
-                '#, fuzzy\nmsgid "Draft"\nmsgstr "Чернетка"\n'
-            )
-            po_path = _write_po(Path(td), content)
+        content = (
+            'msgid ""\nmsgstr ""\n\nmsgid "Accepted"\nmsgstr "Прийнято"\n\n#, fuzzy\nmsgid "Draft"\nmsgstr "Чернетка"\n'
+        )
+        with temporary_po_file(content) as po_path:
             catalog = build_i18n._parse_po(po_path, include_fuzzy=False)
             self.assertIn("Accepted", catalog)
             self.assertNotIn("Draft", catalog)
 
     def test_fuzzy_included_when_flag_true(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            content = 'msgid ""\nmsgstr ""\n\n#, fuzzy\nmsgid "Draft"\nmsgstr "Чернетка"\n'
-            po_path = _write_po(Path(td), content)
+        content = 'msgid ""\nmsgstr ""\n\n#, fuzzy\nmsgid "Draft"\nmsgstr "Чернетка"\n'
+        with temporary_po_file(content) as po_path:
             catalog = build_i18n._parse_po(po_path, include_fuzzy=True)
             self.assertIn("Draft", catalog)
             self.assertEqual("Чернетка", catalog["Draft"])
 
     def test_po_fuzzy_msgids(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            content = (
-                'msgid ""\nmsgstr ""\n\n'
-                'msgid "Normal"\nmsgstr "Звичайний"\n\n'
-                '#, fuzzy, python-format\nmsgid "Fuzzy %s"\nmsgstr "Нечіткий %s"\n'
-            )
-            po_path = _write_po(Path(td), content)
+        content = (
+            'msgid ""\nmsgstr ""\n\n'
+            'msgid "Normal"\nmsgstr "Звичайний"\n\n'
+            '#, fuzzy, python-format\nmsgid "Fuzzy %s"\nmsgstr "Нечіткий %s"\n'
+        )
+        with temporary_po_file(content) as po_path:
             fuzzy_ids = build_i18n._po_fuzzy_msgids(po_path)
             self.assertEqual({"Fuzzy %s"}, fuzzy_ids)
 
@@ -1523,6 +1492,7 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
     def test_main_build_ui_catches_write_pot_error(self) -> None:
         with (
             patched_i18n_cli(build_i18n, ["--build", "-l", "vi"]) as cli,
+            mock.patch.object(build_i18n, "_translatable_source_messages", return_value={"Hello": ["a.py:1"]}),
             mock.patch.object(build_i18n, "_language_dirs", return_value=([Path("locale/vi")], [])),
             mock.patch.object(build_i18n, "_check_language_files", return_value=[]),
             mock.patch.object(build_i18n, "_check_catalog", return_value=[]),
@@ -1535,12 +1505,16 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
     def test_main_build_ui_catches_compile_mo_error(self) -> None:
         with (
             patched_i18n_cli(build_i18n, ["--build", "-l", "vi"]) as cli,
+            mock.patch.object(build_i18n, "_translatable_source_messages", return_value={"test": ["a.py:1"]}),
             mock.patch.object(build_i18n, "_language_dirs", return_value=([Path("locale/vi")], [])),
             mock.patch.object(build_i18n, "_check_language_files", return_value=[]),
             mock.patch.object(build_i18n, "_check_catalog", return_value=[]),
             mock.patch.object(build_i18n, "_write_pot", return_value=build_i18n.POT_PATH),
-            mock.patch.object(build_i18n, "_parse_po", return_value={"test": "dịch"}),
-            mock.patch.object(build_i18n, "_po_fuzzy_msgids", return_value=set()),
+            mock.patch.object(
+                build_i18n,
+                "_parse_po_details",
+                return_value=({"test": "dịch"}, {"test": "dịch"}, set()),
+            ),
             mock.patch.object(build_i18n, "_compile_mo", side_effect=OSError("Permission denied")),
         ):
             res = build_i18n.main()
@@ -2192,21 +2166,22 @@ class DocBuildIntegrationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             msgfmt_path = build_i18n._find_msgfmt()
-            if msgfmt_path is not None:
-                errs = build_i18n._check_po_syntax_with_msgfmt(valid_po, msgfmt_path=msgfmt_path)
-                self.assertEqual([], errs)
+            if msgfmt_path is None:
+                self.skipTest("msgfmt binary is not installed in this environment")
+            errs = build_i18n._check_po_syntax_with_msgfmt(valid_po, msgfmt_path=msgfmt_path)
+            self.assertEqual([], errs)
 
-                # Invalid PO with unclosed quote
-                bad_po = Path(td) / "bad.po"
-                bad_po.write_text(
-                    'msgid ""\nmsgstr ""\n'
-                    '"Content-Type: text/plain; charset=UTF-8\\n"\n\n'
-                    'msgid "Hello\nmsgstr "Xin chào"\n',
-                    encoding="utf-8",
-                )
-                errs_bad = build_i18n._check_po_syntax_with_msgfmt(bad_po, msgfmt_path=msgfmt_path)
-                self.assertTrue(len(errs_bad) > 0)
-                self.assertTrue(any("msgfmt syntax error" in e for e in errs_bad))
+            # Invalid PO with unclosed quote
+            bad_po = Path(td) / "bad.po"
+            bad_po.write_text(
+                'msgid ""\nmsgstr ""\n'
+                '"Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+                'msgid "Hello\nmsgstr "Xin chào"\n',
+                encoding="utf-8",
+            )
+            errs_bad = build_i18n._check_po_syntax_with_msgfmt(bad_po, msgfmt_path=msgfmt_path)
+            self.assertTrue(len(errs_bad) > 0)
+            self.assertTrue(any("msgfmt syntax error" in e for e in errs_bad))
 
     def test_compile_mo_file_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2222,8 +2197,6 @@ class DocBuildIntegrationTests(unittest.TestCase):
             build_i18n._compile_mo_file(po_path, mo_path, catalog)
             self.assertTrue(mo_path.is_file())
             self.assertGreater(mo_path.stat().st_size, 0)
-
-            import gettext
 
             with open(mo_path, "rb") as fp:
                 trans = gettext.GNUTranslations(fp)
@@ -2244,7 +2217,7 @@ class DocBuildIntegrationTests(unittest.TestCase):
 
     def test_convert_html_file_to_md_rejects_broken_html(self) -> None:
         if not build_i18n._LXML_AVAILABLE:
-            return
+            self.skipTest("lxml is not installed in this environment")
         with tempfile.TemporaryDirectory() as td:
             bad_html = Path(td) / "bad.html"
             bad_html.write_text("<!DOCTYPE html><html><body><p><b>Hello</i></p></body></html>", encoding="utf-8")
@@ -2423,7 +2396,7 @@ class DocListAndValidationTests(unittest.TestCase):
         self.assertIn("<li>B</li>", html_out)
         self.assertIn("<li>C</li>", html_out)
         self.assertIn("<li>D</li>", html_out)
-        # Verify valid syntax with lxml
+        # Verify HTML syntax validation
         errs = build_i18n._check_html_content_with_lxml(f"<html><body>{html_out}</body></html>")
         self.assertEqual([], errs)
 
@@ -2638,8 +2611,13 @@ class DocListAndValidationTests(unittest.TestCase):
         second_call = build_i18n._get_active_doc_markdown_extensions()
         self.assertEqual(len(first_call), len(second_call))
         self.assertIsNot(first_call, second_call)
-        self.assertIsNotNone(build_i18n._RESOLVED_DOC_MARKDOWN_EXTENSIONS)
-        self.assertEqual(build_i18n._RESOLVED_DOC_MARKDOWN_EXTENSIONS, [e for e in first_call if isinstance(e, str)])
+        if build_i18n._MARKDOWN_AVAILABLE:
+            self.assertIsNotNone(build_i18n._RESOLVED_DOC_MARKDOWN_EXTENSIONS)
+            self.assertEqual(
+                build_i18n._RESOLVED_DOC_MARKDOWN_EXTENSIONS, [e for e in first_call if isinstance(e, str)]
+            )
+        else:
+            self.assertEqual([], first_call)
 
     def test_check_po_with_msgfmt_passes_utf8_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2936,6 +2914,630 @@ class BuildI18nEdgeCaseTests(unittest.TestCase):
             self.assertIn("Inner", md_nested)
             md_code_entity = _html_to_markdown("<p><code>x</p><p>&amp;</p>")
             self.assertIn("&", md_code_entity)
+
+    def test_po_flag_matching_plural_validation_and_header_detection(self) -> None:
+        with temporary_po_file(
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            '#, no-fuzzy\nmsgid "Exact"\nmsgstr "Chinh xac"\n\n'
+            '#, python-format, fuzzy\nmsgid "Approx %s"\nmsgstr "Gan %s"\n'
+        ) as flags_po:
+            self.assertEqual({"Approx %s"}, build_i18n._po_fuzzy_msgids(flags_po))
+
+        for bad_content in (
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr[0] "a"\nmsgstr[1] "b"\nmsgstr[1] "c"\n',
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr "a"\nmsgstr[0] "b"\n',
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr[0] "a"\nmsgstr "b"\n',
+        ):
+            with temporary_po_file(bad_content) as bad_po, self.assertRaises(ValueError):
+                build_i18n._parse_po(bad_po)
+
+        with temporary_po_file('msgid""\nmsgstr""\n"Content-Type: text/plain; charset=UTF-8\\n"\n') as compact_po:
+            self.assertTrue(build_i18n._po_has_charset(compact_po))
+
+        with temporary_po_file(
+            '# Entry comment, not file header\nmsgid ""\n"Line 1\\n"\n"Line 2"\nmsgstr "Dong 1\\nDong 2"\n'
+        ) as multiline_entry_po:
+            self.assertEqual([], build_i18n._extract_po_header_comments(multiline_entry_po))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            po_file = root / "test.po"
+            po_file.write_text(
+                'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "a"\nmsgstr "b"\n',
+                encoding="utf-8",
+            )
+            fake_msgfmt = root / "fake_msgfmt.exe"
+            fake_msgfmt.touch()
+            mock_res = mock.MagicMock(
+                returncode=1,
+                stderr="test.po:1: warning: header field missing\ntest.po:5: syntax error\n",
+            )
+            with mock.patch("subprocess.run", return_value=mock_res):
+                errs = build_i18n._check_po_syntax_with_msgfmt(po_file, msgfmt_path=fake_msgfmt)
+            self.assertEqual(["test.po: msgfmt syntax error: test.po:5: syntax error"], errs)
+
+    def test_manifest_version_quote_and_same_line_source_dedup(self) -> None:
+        with (
+            temporary_manifest_file(build_i18n, "version = \nname = googleTtsForNvda\n"),
+            self.assertRaisesRegex(ValueError, "empty"),
+        ):
+            build_i18n._manifest_version()
+
+        with temporary_manifest_file(build_i18n, 'version = "1.1#rc1"\n'):
+            self.assertEqual("1.1#rc1", build_i18n._manifest_version())
+
+        self.assertEqual('"foo bar"', build_i18n._quote_manifest_value("foo\rbar"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "synthDrivers"
+            src_dir.mkdir()
+            (src_dir / "sample.py").write_text('x = _("Dup") + _("Dup")\n', encoding="utf-8")
+            with (
+                mock.patch.object(build_i18n, "ADDON_DIR", root),
+                mock.patch.object(build_i18n, "TRANSLATABLE_SOURCE_DIRS", (src_dir,)),
+                mock.patch.object(build_i18n, "_manifest_values", return_value={}),
+            ):
+                messages = build_i18n._translatable_source_messages()
+            self.assertEqual(["synthDrivers/sample.py:1"], messages["Dup"])
+
+    def test_html_comment_balance_rtl_root_and_markdown_edge_cases(self) -> None:
+        reversed_errs = build_i18n._check_html_tag_interpolations("<p>Hi</p>", "<p>--> <!--</p>")
+        self.assertTrue(any("unbalanced HTML comment" in err for err in reversed_errs))
+        overlap_errs = build_i18n._check_html_tag_interpolations("<p>Hi</p>", "<p><!---></p>")
+        self.assertTrue(any("unbalanced HTML comment" in err for err in overlap_errs))
+        self.assertEqual([], build_i18n._check_html_tag_interpolations("<p>A --> B</p>", "<!-- ok --><p>X --> Y</p>"))
+        self.assertEqual([], build_i18n._check_html_tag_interpolations("<p>A --> B</p>", "<p>A → B</p>"))
+
+        with temporary_doc_tree(
+            build_i18n,
+            lang="ar",
+            html_text="<HTML lang='ar' DIR='RTL'><body><p>Hi</p></body></HTML>",
+        ):
+            self.assertEqual([], build_i18n._check_doc_folder_health("ar", check_only=True))
+
+        for bad_rtl_html in (
+            '<!-- <html dir="rtl"> --><html lang="ar"><body><p>Hi</p></body></html>',
+            '<html lang="ar"><body><p dir="rtl">Hi</p></body></html>',
+        ):
+            with temporary_doc_tree(build_i18n, lang="ar", html_text=bad_rtl_html):
+                rtl_errs = build_i18n._check_doc_folder_health("ar", check_only=True)
+                self.assertTrue(any('RTL documentation missing dir="rtl"' in err for err in rtl_errs), bad_rtl_html)
+
+        md_ol = _html_to_markdown('<ol start="5"><li>Five</li><li>Six</li></ol>')
+        self.assertIn("5. Five", md_ol)
+        self.assertIn("6. Six", md_ol)
+
+        md_indented_code = _html_to_markdown(
+            "<html><head><title>Doc Title</title></head><body>"
+            "<ul><li><pre><code># code comment\n\n\nx = 1</code></pre></li></ul>"
+            "<h1>Doc Title</h1></body></html>"
+        )
+        self.assertNotIn("<!-- title:", md_indented_code)
+        self.assertIn("\n\n\n  x = 1", md_indented_code)
+
+        md_table_cr = _html_to_markdown("<table><tr><th>A\rB</th></tr><tr><td>C\rD</td></tr></table>")
+        self.assertIn("| A B |", md_table_cr)
+        self.assertIn("| C D |", md_table_cr)
+
+        self.assertEqual("Real Title", build_i18n._get_title_from_markdown("#hashtag\n\n## Real Title ##\n"))
+        self.assertEqual("C#", build_i18n._get_title_from_markdown("### C#\n"))
+        fallback_heading = build_i18n._fallback_markdown_to_html_body("## Real Title ##\n\n### C#\n")
+        self.assertIn("<h2>Real Title</h2>", fallback_heading)
+        self.assertIn("<h3>C#</h3>", fallback_heading)
+
+    def test_po_bom_charset_multiline_warnings_and_msgmerge_fallback(self) -> None:
+        stderr = (
+            'test.po: warning: Charset "CHARSET" is not a portable encoding name.\n'
+            "                  Message conversion to user's charset might not work.\n"
+            'msgfmt.exe: present charset "CHARSET" is not a portable encoding name\n'
+        )
+        self.assertEqual(
+            ['msgfmt.exe: present charset "CHARSET" is not a portable encoding name'],
+            build_i18n._filter_msgfmt_error_lines(stderr),
+        )
+
+        with (
+            temporary_po_file('msgid "1"\nmsgid_plural "2"\nmsgid_plural "3"\nmsgstr[0] "a"\n') as dup_plural_po,
+            self.assertRaises(ValueError),
+        ):
+            build_i18n._iter_po_full_records(dup_plural_po)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bom_po = root / "bom.po"
+            bom_po.write_bytes(
+                b'\xef\xbb\xbfmsgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+                b'msgid "Hi"\nmsgstr "Chao"\n'
+            )
+            self.assertTrue(any("UTF-8 without BOM" in e for e in build_i18n._check_po_syntax_fallback(bom_po)))
+            self.assertTrue(any("UTF-8 without BOM" in e for e in build_i18n._check_po_syntax(bom_po)))
+
+            placeholder_po = root / "placeholder.po"
+            placeholder_po.write_text(
+                'msgid ""\nmsgstr "Content-Type: text/plain; charset=CHARSET\\n"\n\nmsgid "Hi"\nmsgstr "Chao"\n',
+                encoding="utf-8",
+            )
+            fallback_errs = build_i18n._check_po_syntax_fallback(placeholder_po)
+            self.assertTrue(any("CHARSET" in e for e in fallback_errs), fallback_errs)
+
+            mo_path = root / "normalized.mo"
+            build_i18n._compile_mo(
+                {"": "Content-Type: text/plain; charset=CHARSET\n", "Hi": "Chào"},
+                mo_path,
+            )
+            translations = gettext.GNUTranslations(io.BytesIO(mo_path.read_bytes()))
+            self.assertEqual("Chào", translations.gettext("Hi"))
+
+            # BOM PO merges through msgmerge without failing on BOM.
+            pot_path = root / "nvda.pot"
+            pot_path.write_text(
+                'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "Hi"\nmsgstr ""\n',
+                encoding="utf-8",
+            )
+            seen_inputs: list[bytes] = []
+
+            def fake_msgmerge_bom(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                out_idx = cmd.index("--output-file") + 1
+                in_path = Path(cmd[out_idx + 1])
+                seen_inputs.append(in_path.read_bytes())
+                Path(cmd[out_idx]).write_text(
+                    'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "Hi"\nmsgstr "Chao"\n',
+                    encoding="utf-8",
+                )
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("subprocess.run", side_effect=fake_msgmerge_bom):
+                build_i18n._run_msgmerge(Path("msgmerge"), bom_po, pot_path, root / "merged.po", "vi")
+            self.assertEqual(1, len(seen_inputs))
+            self.assertFalse(seen_inputs[0].startswith(b"\xef\xbb\xbf"))
+
+            # Missing-charset msgmerge failure falls back to internal merger.
+            lang_dir = root / "locale" / "vi"
+            (lang_dir / "LC_MESSAGES").mkdir(parents=True)
+            nocs_po = lang_dir / "LC_MESSAGES" / "nvda.po"
+            nocs_po.write_text('msgid "Hi"\nmsgstr "Chào"\n', encoding="utf-8")
+            charset_fail = mock.MagicMock(
+                returncode=1,
+                stdout="",
+                stderr="msgmerge.exe: input file doesn't contain a header entry with a charset specification\n",
+            )
+            with (
+                mock.patch.object(build_i18n, "POT_PATH", pot_path),
+                mock.patch("subprocess.run", return_value=charset_fail),
+            ):
+                preserved, added, removed = build_i18n._update_po_from_template(
+                    lang_dir,
+                    Path("msgmerge"),
+                    {"Hi": ["a.py:1"]},
+                )
+            self.assertEqual((1, 0, 0), (preserved, added, removed))
+            self.assertTrue(build_i18n._po_has_charset(nocs_po))
+
+    def test_compile_mo_file_fallback_preserves_msgctxt_and_plurals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            po_path = root / "complex.po"
+            po_path.write_text(
+                'msgid ""\nmsgstr ""\n'
+                '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+                '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+                'msgctxt "Menu"\nmsgid "Open"\nmsgstr "Mở trình đơn"\n\n'
+                'msgctxt "Dialog"\nmsgid "Open"\nmsgstr "Mở hộp thoại"\n\n'
+                'msgid "%d file"\nmsgid_plural "%d files"\n'
+                'msgstr[0] "%d tệp"\nmsgstr[1] "%d các tệp"\n',
+                encoding="utf-8",
+            )
+            mo_path = root / "complex.mo"
+            catalog = build_i18n._parse_po(po_path, include_fuzzy=False)
+            with mock.patch.object(build_i18n, "_find_msgfmt", return_value=None):
+                build_i18n._compile_mo_file(po_path, mo_path, catalog)
+            translations = gettext.GNUTranslations(io.BytesIO(mo_path.read_bytes()))
+            self.assertEqual("Mở trình đơn", translations.pgettext("Menu", "Open"))
+            self.assertEqual("Mở hộp thoại", translations.pgettext("Dialog", "Open"))
+            self.assertEqual("%d tệp", translations.ngettext("%d file", "%d files", 1))
+            self.assertEqual("%d các tệp", translations.ngettext("%d file", "%d files", 2))
+
+    def test_percent_prose_markdownlint_code_fence_anchors_and_sanitization(self) -> None:
+        for prose in ("At 50% a day", "50% d'économie", "100% o menos", "50%+a"):
+            self.assertEqual(([], set(), set(), 0), build_i18n._get_interpolations(prose), prose)
+        self.assertEqual(["% d"], build_i18n._get_interpolations("Value: % d")[0])
+        self.assertEqual(["%s"], build_i18n._get_interpolations("100%s")[0])
+
+        md_lint = (
+            "# Title <!-- markdownlint-disable-line MD041 -->\n"
+            "Text <!-- markdownlint-disable-line MD013 --> <!-- keep -->\n"
+            "```markdown\n"
+            "Example <!-- markdownlint-disable MD011 -->\n"
+            "```\n"
+        )
+        cleaned_md = build_i18n._preprocess_markdown_text(md_lint)
+        self.assertNotIn("MD041", cleaned_md)
+        self.assertNotIn("MD013", cleaned_md)
+        self.assertIn("<!-- keep -->", cleaned_md)
+        self.assertIn("Example <!-- markdownlint-disable MD011 -->", cleaned_md)
+
+        self.assertEqual("User Guide", build_i18n._get_title_from_markdown("# User Guide {#Top}\n"))
+        anchor_html = build_i18n._fallback_markdown_to_html_body("## Installation {#Install}\n")
+        self.assertIn('<h2 id="Install">Installation</h2>', anchor_html)
+
+        if build_i18n._NH3_AVAILABLE and build_i18n.nh3 is not None:
+            sanitized_body = build_i18n._generate_doc_html_body("<title>Spoof</title><p>Safe</p>")
+            self.assertNotIn("<title>", sanitized_body)
+            self.assertIn("<p>Safe</p>", sanitized_body)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                src_html = root / "readme.html"
+                dst_md = root / "readme.md"
+                src_html.write_text(
+                    '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">'
+                    "<title>Custom Title</title></head><body><p>Body</p></body></html>",
+                    encoding="utf-8",
+                )
+                ok, _msg = build_i18n._convert_html_file_to_md(src_html, dst_md)
+                self.assertTrue(ok)
+                self.assertIn("<!-- title: Custom Title -->", dst_md.read_text(encoding="utf-8"))
+
+    def test_inline_markdown_attr_escaping_ignored_script_style_and_unsafe_src(self) -> None:
+        self.assertEqual(
+            '<img src="img.png" alt="Use foo">',
+            build_i18n._format_inline_markdown("![Use `foo`](img.png)"),
+        )
+        self.assertEqual(
+            '<img src="img.png" alt="Press Ctrl">',
+            build_i18n._format_inline_markdown("![Press <kbd>Ctrl</kbd>](img.png)"),
+        )
+        self.assertEqual(
+            '<a href="https://example.com" title="Say &quot;hi&quot;">Click</a>',
+            build_i18n._format_inline_markdown('[Click](https://example.com "Say `"hi"`")'),
+        )
+        self.assertEqual(
+            '<a href="https://example.com">Use <code>code</code></a>',
+            build_i18n._format_inline_markdown("[Use `code`](https://example.com)"),
+        )
+
+        md_no_style = _html_to_markdown("<style>body { color: red; }</style><script>alert(1)</script><p>Hello</p>")
+        self.assertEqual("Hello\n", md_no_style)
+
+        unsafe_img = build_i18n._check_html_tag_interpolations(
+            '<img src="ok.png" alt="A">',
+            '<img src="javascript:alert(1)" alt="A">',
+        )
+        self.assertTrue(any("unsafe <img> src scheme" in e for e in unsafe_img), unsafe_img)
+
+    def test_po_extra_plural_msgctxt_interpolations_whitespace_obsolete_and_menu_eof(self) -> None:
+        with temporary_po_file(
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgctxt "Menu"\nmsgid "Open %s"\nmsgstr "Mở %d"\n\n'
+            'msgctxt "Dialog"\nmsgid "Open %s"\nmsgstr "Mở %s"\n\n'
+            'msgid "1 file"\nmsgid_plural "%d files"\n'
+            'msgstr[0] "1 tệp"\nmsgstr[1] "%s tệp"\n'
+        ) as extra_po:
+            checked_catalog = build_i18n._parse_po(extra_po, include_untranslated=True)
+            extra_errs = build_i18n._check_po_extra_interpolations(extra_po, "vi", checked_catalog)
+        self.assertTrue(any("'Menu'" in e for e in extra_errs), extra_errs)
+        self.assertTrue(any("[plural 1]" in e for e in extra_errs), extra_errs)
+
+        ws_obs = 'msgid "Keep"\nmsgstr "Giữ"\n   \n#~ msgid "Old"\n#~ msgstr "Cũ"\n'
+        cleaned, removed = build_i18n._purge_obsolete_po_entries(ws_obs)
+        self.assertEqual(1, removed)
+        self.assertEqual('msgid "Keep"\nmsgstr "Giữ"\n', cleaned)
+
+        with (
+            mock.patch.object(build_i18n, "_addon_languages", return_value=["vi"]),
+            mock.patch.object(build_i18n, "_addon_doc_languages", return_value=["vi"]),
+            mock.patch("builtins.input", side_effect=EOFError),
+            mock.patch("builtins.print"),
+        ):
+            self.assertIsNone(build_i18n._interactive_options(set(build_i18n.DEFAULT_UI_CHECKS)))
+
+    def test_html5_mathml_validation_fenced_code_classes_and_extension_cache_guard(self) -> None:
+        if build_i18n._LXML_AVAILABLE:
+            html5_math = (
+                '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>T</title></head>'
+                "<body><main><section><details><summary>More</summary><p>Text</p></details>"
+                '<figure><img src="a.png" alt="A"><figcaption>Cap</figcaption></figure>'
+                '<math display="block"><mrow><msup><mi>x</mi><mn>2</mn></msup>'
+                "<mphantom><mi>z</mi></mphantom></mrow></math></section></main></body></html>"
+            )
+            self.assertEqual([], build_i18n._check_html_content_with_lxml(html5_math, "html5.html"))
+            bogus_errs = build_i18n._check_html_content_with_lxml(
+                "<!DOCTYPE html><html><body><p><bogustag>x</bogustag></p></body></html>", "bogus.html"
+            )
+            self.assertTrue(any("bogustag" in err for err in bogus_errs), bogus_errs)
+            mismatch_errs = build_i18n._check_html_content_with_lxml(
+                "<!DOCTYPE html><html><body><section><p>Hi</section></p></body></html>", "mismatch.html"
+            )
+            self.assertTrue(mismatch_errs)
+
+        if build_i18n._MARKDOWN_AVAILABLE and build_i18n._NH3_AVAILABLE:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                src_md = root / "readme.md"
+                out_html = root / "readme.html"
+                rt_md = root / "roundtrip.md"
+                src_md.write_text(
+                    "# Math and Code\n\nFormula $x^2 + y^2$.\n\n```python\ndef f():\n\treturn 1\n```\n",
+                    encoding="utf-8",
+                )
+                ok_html, msg_html = build_i18n._convert_md_file_to_html(src_md, out_html, "en")
+                self.assertTrue(ok_html, msg_html)
+                rendered_html = out_html.read_text(encoding="utf-8")
+                self.assertIn('class="language-python"', rendered_html)
+                self.assertNotIn('<span class="n">', rendered_html)
+
+                ok_md, msg_md = build_i18n._convert_html_file_to_md(out_html, rt_md)
+                self.assertTrue(ok_md, msg_md)
+                self.assertIn("```python\ndef f():\n\treturn 1\n```", rt_md.read_text(encoding="utf-8"))
+
+        with (
+            mock.patch.object(build_i18n, "_RESOLVED_DOC_MARKDOWN_EXTENSIONS", None),
+            mock.patch.object(build_i18n, "_MARKDOWN_AVAILABLE", False),
+        ):
+            self.assertEqual([], build_i18n._get_active_doc_markdown_extensions())
+            self.assertIsNone(build_i18n._RESOLVED_DOC_MARKDOWN_EXTENSIONS)
+
+    def test_fallback_markdown_block_order_html_parser_eof_table_flush_manifest_and_relative_skip(self) -> None:
+        # 1. Fallback markdown flushes preceding list/dl before subsequent paragraph + list/quote.
+        body_list = build_i18n._fallback_markdown_to_html_body("* Item 1\nPara\n* Item 2\n")
+        self.assertLess(body_list.index("</ul>"), body_list.index("<p>Para</p>"))
+        body_dl = build_i18n._fallback_markdown_to_html_body("Term\n: Def\nPara\n> Quote\n")
+        self.assertLess(body_dl.index("</dl>"), body_dl.index("<p>Para</p>"))
+        self.assertLess(body_dl.index("<p>Para</p>"), body_dl.index("<blockquote>"))
+
+        # 2. HTMLParser subclasses call super().close() before flushing so EOF buffered text is kept.
+        segs = build_i18n._extract_doc_segments("<p>A &amp")
+        self.assertTrue(any("A &amp" in seg for _, seg in segs), segs)
+        rebuilder = build_i18n._DocHtmlRebuilder({}, "en", False)
+        rebuilder.feed("<p>A &amp")
+        rebuilder.close()
+        self.assertIn("A &amp", "".join(rebuilder.output))
+        self.assertIn("A &amp", _html_to_markdown("<p>A &amp"))
+
+        # 3. _DocHtmlToMarkdown flushes text before a top-level <table>.
+        table_md = _html_to_markdown(
+            "<ul><li>Intro before table<table><tr><th>A</th></tr><tr><td>1</td></tr></table></li></ul>"
+        )
+        self.assertIn("Intro before table", table_md)
+        self.assertIn("| A |", table_md)
+
+        # 4. _extract_manifest_field skips keys inside triple-quoted multiline values.
+        manifest_text = 'version = 1.1\nchangelog = """\nversion = "9.9"\n"""\n'
+        self.assertEqual("1.1", build_i18n._extract_manifest_field(manifest_text, "version"))
+        manifest_before = 'description = """\nversion = 9.9\n"""\nversion = 2.0\n'
+        self.assertEqual("2.0", build_i18n._extract_manifest_field(manifest_before, "version"))
+
+        # 5. _translatable_source_messages checks SKIPPED_SOURCE_PARTS relative to source_dir only.
+        with tempfile.TemporaryDirectory() as td:
+            parent_named_skipped = Path(td) / "WasmTtsEngine" / "src"
+            parent_named_skipped.mkdir(parents=True)
+            (parent_named_skipped / "demo.py").write_text('msg = _("Hello from nested clone")\n', encoding="utf-8")
+            (parent_named_skipped / "WasmTtsEngine").mkdir()
+            (parent_named_skipped / "WasmTtsEngine" / "ignored.py").write_text(
+                'msg = _("Should be skipped")\n', encoding="utf-8"
+            )
+            with (
+                mock.patch.object(build_i18n, "TRANSLATABLE_SOURCE_DIRS", [parent_named_skipped]),
+                mock.patch.object(build_i18n, "_manifest_values", return_value={}),
+            ):
+                messages = build_i18n._translatable_source_messages()
+            self.assertIn("Hello from nested clone", messages)
+            self.assertNotIn("Should be skipped", messages)
+
+    def test_utf8_byte_escapes_strict_plurals_shadowed_ctx_html_and_allowlists(self) -> None:
+        # 1. Octal and hex UTF-8 multi-byte escapes decode as UTF-8 instead of Latin-1 mojibake.
+        self.assertEqual("café", build_i18n._decode_po_string(r'"caf\303\251"'))
+        self.assertEqual("café", build_i18n._decode_po_string(r'"caf\xc3\xa9"'))
+        with self.assertRaises(ValueError):
+            build_i18n._decode_po_string(r'"\377"')
+
+        # 2. Strict plural syntax validation & invalid charset detection match msgfmt.
+        invalid_pos = (
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr "singular"\n',
+            'msgid "1 item"\nmsgstr[0] "one"\n',
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr[0] "one"\nmsgstr[2] "many"\n',
+            'msgid "1 item"\nmsgstr "one"\nmsgid_plural "%d items"\n',
+        )
+        for bad_po in invalid_pos:
+            with self.subTest(bad_po=bad_po), temporary_po_file(bad_po) as po_path:
+                errs = build_i18n._check_po_syntax_fallback(po_path)
+                self.assertTrue(errs, f"Expected syntax error for {bad_po!r}")
+
+        with temporary_po_file('msgid ""\nmsgstr "Content-Type: text/plain; charset=NOT_A_CHARSET\\n"\n') as po_path:
+            charset_errs = build_i18n._check_po_syntax_fallback(po_path)
+            self.assertTrue(any("unknown PO header charset" in e for e in charset_errs), charset_errs)
+
+        # 3. Plural entries are included iff msgstr[0] is non-empty.
+        partial_plural_po = (
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgid "1 item"\nmsgid_plural "%d items"\nmsgstr[0] "1 mục"\nmsgstr[1] ""\n\n'
+            'msgid "1 box"\nmsgid_plural "%d boxes"\nmsgstr[0] ""\nmsgstr[1] "%d hộp"\n'
+        )
+        with temporary_po_file(partial_plural_po) as po_path:
+            mo_catalog = build_i18n._build_mo_catalog_from_po(po_path)
+            self.assertEqual("1 mục\x00", mo_catalog.get("1 item\x00%d items"))
+            self.assertNotIn("1 box\x00%d boxes", mo_catalog)
+
+        # 4. Contextual msgctxt entry must not overwrite an uncontextualized entry, and extra check catches both.
+        shadowed_po = (
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgid "Open %s"\nmsgstr "Mở %s"\n\n'
+            'msgctxt "menu"\nmsgid "Open %s"\nmsgstr "Mở %d"\n'
+        )
+        with temporary_po_file(shadowed_po) as po_path:
+            all_entries, compiled_entries, _fuzzy = build_i18n._parse_po_details(po_path)
+            self.assertEqual("Mở %s", all_entries["Open %s"])
+            self.assertEqual("Mở %s", compiled_entries["Open %s"])
+            self.assertEqual("Mở %s", build_i18n._parse_po(po_path)["Open %s"])
+            extra_errs = build_i18n._check_po_extra_interpolations(po_path, "vi", all_entries)
+            self.assertTrue(extra_errs)
+
+        # 5. Omitted </li> / </p> end tags and table cell style="text-align: ..." survive HTML->Markdown conversion.
+        list_md = _html_to_markdown("<ul><li>First<li>Second</ul>")
+        self.assertIn("* First", list_md)
+        self.assertIn("* Second", list_md)
+        p_li_md = _html_to_markdown("<ul><li><p>Alpha<li><p>Beta</ul>")
+        self.assertIn("Alpha", p_li_md)
+        self.assertIn("Beta", p_li_md)
+        with tempfile.TemporaryDirectory() as td:
+            html_file = Path(td) / "align.html"
+            md_file = Path(td) / "align.md"
+            html_file.write_text(
+                '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>T</title></head>'
+                '<body><table><tr><th style="text-align: right">Num</th></tr><tr><td>1</td></tr></table></body></html>',
+                encoding="utf-8",
+            )
+            ok, msg = build_i18n._convert_html_file_to_md(html_file, md_file)
+            self.assertTrue(ok, msg)
+            self.assertIn("---:", md_file.read_text(encoding="utf-8"))
+
+        # 6. HTML5/MathML allowlists include hgroup/rtc/menclose/mpadded/mstyle.
+        for tag in ("hgroup", "rtc", "menclose", "mpadded", "mstyle"):
+            self.assertIn(tag, build_i18n._LXML_ALLOWED_HTML5_AND_MATHML_TAGS)
+        for mtag in ("menclose", "mpadded", "mstyle"):
+            self.assertIn(mtag, build_i18n._DOC_MATHML_TAGS)
+
+        # 7. Unsafe href schemes on non-<a> elements are rejected.
+        alerts = build_i18n._check_html_tag_interpolations(
+            '<area href="https://example.com">',
+            '<area href="javascript:alert(1)">',
+        )
+        self.assertTrue(any("unsafe <area> href scheme" in a for a in alerts), alerts)
+
+    def test_po_strict_grammar_msgmerge_revival_formats_markdown_and_rtl_guards(self) -> None:
+        # 1. Bare PO keywords and comments inside incomplete entries raise ValueError; blank line preserves #, fuzzy.
+        for bad_po in (
+            'msgid\nmsgstr "x"\n',
+            'msgid "A"\n# mid-entry comment\nmsgstr "B"\n',
+            'msgctxt\nmsgid "A"\nmsgstr "B"\n',
+        ):
+            with self.subTest(bad_po=bad_po), temporary_po_file(bad_po) as po_path, self.assertRaises(ValueError):
+                build_i18n._iter_po_full_records(po_path)
+
+        with temporary_po_file('#, fuzzy\n\nmsgid "BlankFuzzy"\nmsgstr "Mo"\n') as fuzzy_blank_po:
+            self.assertEqual({"BlankFuzzy"}, build_i18n._po_fuzzy_msgids(fuzzy_blank_po))
+
+        # 2. Shadowed msgctxt fuzzy flag is captured and untranslated uncontextualized msgid clears prior msgctxt.
+        ctx_po_text = (
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgctxt "menu"\nmsgid "Open"\nmsgstr "Mở menu"\n\n'
+            'msgid "Open"\nmsgstr ""\n\n'
+            'msgid "Close"\nmsgstr "Đóng"\n\n'
+            '#, fuzzy\nmsgctxt "menu"\nmsgid "Close"\nmsgstr "Đóng menu"\n'
+        )
+        with temporary_po_file(ctx_po_text) as ctx_po:
+            all_e, compiled_e, fuzzy_ids = build_i18n._parse_po_details(ctx_po)
+            self.assertEqual("", all_e["Open"])
+            self.assertNotIn("Open", compiled_e)
+            self.assertIn("Close", fuzzy_ids)
+            self.assertEqual("Đóng", compiled_e["Close"])
+
+        # 3. _check_po_syntax_fallback validates newline parity and _compile_mo rewrites non-UTF-8 charset.
+        with temporary_po_file(
+            'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "Hello\\n"\nmsgstr "Chào"\n'
+        ) as nl_po:
+            nl_errs = build_i18n._check_po_syntax_fallback(nl_po)
+            self.assertTrue(any("trailing newline mismatch" in e for e in nl_errs), nl_errs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            latin_mo = root / "latin.mo"
+            build_i18n._compile_mo(
+                {"": "Content-Type: text/plain; charset=ISO-8859-1\n", "Hi": "Chào"},
+                latin_mo,
+            )
+            tr = gettext.GNUTranslations(io.BytesIO(latin_mo.read_bytes()))
+            self.assertEqual("Chào", tr.gettext("Hi"))
+            self.assertIn("charset=UTF-8", tr.gettext(""))
+
+            # 4. _run_msgmerge pre-purges #~ entries so reviving a removed msgid never copies old #~ msgstr.
+            po_in = root / "vi.po"
+            pot_in = root / "nvda.pot"
+            po_out = root / "out.po"
+            po_in.write_text(
+                'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n#~ msgid "Revived"\n#~ msgstr "Cũ"\n',
+                encoding="utf-8",
+            )
+            pot_in.write_text(
+                'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "Revived"\nmsgstr ""\n',
+                encoding="utf-8",
+            )
+            seen_merge_input: list[str] = []
+
+            def spy_msgmerge(cmd: list[str], **_kw: object) -> mock.MagicMock:
+                out_idx = cmd.index("--output-file") + 1
+                seen_merge_input.append(Path(cmd[out_idx + 1]).read_text(encoding="utf-8"))
+                Path(cmd[out_idx]).write_text(pot_in.read_text(encoding="utf-8"), encoding="utf-8")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("subprocess.run", side_effect=spy_msgmerge):
+                removed = build_i18n._run_msgmerge(Path("msgmerge"), po_in, pot_in, po_out, "vi")
+            self.assertEqual(1, removed)
+            self.assertEqual(1, len(seen_merge_input))
+            self.assertNotIn("#~", seen_merge_input[0])
+
+            # 5. _resolve_target_directories rejects leading/trailing dots.
+            for bad_dot in (".fr", "fr."):
+                targets, errs = build_i18n._resolve_target_directories([bad_dot], root, "locale", "en")
+                self.assertEqual([], targets)
+                self.assertTrue(errs, bad_dot)
+
+        # 6. Format interpolation checks: %dMB, stray %, invalid !x conversion, .attr mismatch, invalid format spec.
+        self.assertEqual(["%d", "%d"], build_i18n._get_interpolations("Saved %dMB in %ds")[0])
+        self.assertTrue(
+            any("unescaped '%'" in a for a in build_i18n._check_format_interpolations("Progress: %d%%", "Tiến độ: %d%"))
+        )
+        self.assertTrue(
+            any("malformed brace" in a for a in build_i18n._check_format_interpolations("Hi {name}", "Chào {name!x}"))
+        )
+        self.assertTrue(
+            any(
+                "missing brace" in a
+                for a in build_i18n._check_format_interpolations("User {u.name}", "Người dùng {u.id}")
+            )
+        )
+        self.assertTrue(
+            any(
+                "invalid brace format specifier" in a
+                for a in build_i18n._check_format_interpolations("Val {n:02d}", "Giá trị {n:badspec}")
+            )
+        )
+
+        # 7. _DocHtmlToMarkdown: <blockquote> inside <li> has single '>' after bullet; <a> inside <code> keeps link_stack.
+        bq_li_md = _html_to_markdown("<ul><li><blockquote><p>Quoted</p></blockquote></li></ul>")
+        self.assertIn("* > Quoted", bq_li_md)
+        self.assertNotIn("> * >", bq_li_md)
+
+        link_code_md = _html_to_markdown(
+            '<p><a href="https://outer.example"><code><a href="https://inner.example">x</a></code></a></p>'
+        )
+        self.assertIn("https://outer.example", link_code_md)
+
+        unsafe_md = _html_to_markdown('<p><a href="javascript:alert(1)">Bad</a><img alt="A" src="javascript:x"></p>')
+        self.assertNotIn("javascript:", unsafe_md)
+
+        # 8. Fallback Markdown->HTML preserves hard breaks (  \n) and dedents indented code blocks.
+        hb_html = build_i18n._fallback_markdown_to_html_body("Line 1  \nLine 2\n")
+        self.assertIn("<p>Line 1<br>Line 2</p>", hb_html)
+        ind_code_html = build_i18n._fallback_markdown_to_html_body("* item\n\n  ```python\n  x = 1\n  ```\n")
+        self.assertIn('<pre><code class="language-python">x = 1</code></pre>', ind_code_html)
+
+        # 9. --build-ui --checks all still checks RTL dir="rtl" because UI build does not rebuild docs.
+        with temporary_doc_tree(
+            build_i18n,
+            lang="ar",
+            po_text='msgid ""\nmsgstr ""\n',
+            html_text="<html><body><p>No RTL</p></body></html>",
+            locale_po_text='msgid ""\nmsgstr ""\n',
+            manifest_text="summary = Test\n",
+            patch_en_path=False,
+        ) as env:
+            ui_build_errs = build_i18n._check_language_files(
+                env.locale_lang_dir,
+                checks={build_i18n.CHECK_DOCS},
+                check_only=False,
+            )
+            self.assertTrue(any('missing dir="rtl"' in e for e in ui_build_errs), ui_build_errs)
 
 
 if __name__ == "__main__":

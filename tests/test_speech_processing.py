@@ -1150,7 +1150,7 @@ class UrlAndDomainBoundaryTests(unittest.TestCase):
         # When artificialRate is 1.0 (default), engine rate is preserved instead of ignored
         self.assertAlmostEqual(0.5, effective_rate({"rate": 0.5, "artificialRate": 1.0}))
         self.assertAlmostEqual(2.0, effective_rate({"rate": 2.0, "artificialRate": 1.0}))
-        # When both engine rate (protected 3.0) and artificialRate (>1.0) are active, they multiply
+        # When both engine rate and artificialRate (>1.0) are active, they multiply
         self.assertAlmostEqual(4.5, effective_rate({"rate": 3.0, "artificialRate": 1.5}))
 
         # Mode "1" (shorten end only) is consistently 10ms longer than Mode "2" (shorten all)
@@ -1285,6 +1285,107 @@ class InterpolateByteOffsetTests(unittest.TestCase):
         checkpoints = [(6, 201), (4, 100), (6, 260), (25, 1500)]
         self.assertEqual(200, self.processing.interpolate_byte_offset(6, 20, 1001, checkpoints))
         self.assertEqual(1000, self.processing.interpolate_byte_offset(20, 20, 1001, checkpoints))
+
+    def test_shorten_all_pauses_preserves_full_leading_silence_when_shorten_leading_disabled(self) -> None:
+        """PcmSilenceShortener._hold_silence must not truncate leading silence when shortenLeadingSilence=False."""
+        shortener = self.processing.PcmSilenceShortener(
+            sampleRate=24000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=20,
+            shortenAllPauses=True,
+            punctuationGuided=False,
+            trimLeadingSilence=False,
+            shortenLeadingSilence=False,
+        )
+        leading_silence = _pcm(*([0] * (24 * 120)))
+        audible = _pcm(*([4000] * (24 * 40)))
+        out1 = shortener.feed(leading_silence)
+        out2 = shortener.feed(audible)
+        out3 = shortener.finish()
+        combined = out1 + out2 + out3
+        # Full 120ms leading silence + 40ms audible must be preserved intact.
+        self.assertEqual(len(leading_silence) + len(audible), len(combined))
+
+    def test_punctuation_guided_word_span_continuation_and_tolerance(self) -> None:
+        """Verify word-only punctuation windows, closer continuations, and +-5ms jitter tolerance."""
+        # At 1000 Hz (1 sample = 1 ms):
+        # [0..10) word1, [10..110) 100ms non-punct closure, [110..120) word2 part A,
+        # [120..145) 25ms intra-word stop (<45ms), [145..155) word2 part B,
+        # [155..355) 200ms comma pause, [355..365) word3, [365..465) trailing silence.
+        pcm = _pcm(
+            *([1200] * 10),
+            *([0] * 100),
+            *([1300] * 10),
+            *([0] * 25),
+            *([1300] * 10),
+            *([0] * 200),
+            *([1400] * 10),
+            *([0] * 100),
+        )
+        shortener = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        shortener.note_timepoint(0, isPausePunctuation=False)
+        shortener.note_timepoint(110, isPausePunctuation=False)
+        shortener.note_punctuation_window(110, 355, requireMinTrigger=True)
+        out = _samples(shortener.feed(pcm) + shortener.finish())
+        expected = (
+            *([1200] * 10),
+            *([0] * 100),  # preceding non-punctuation closure preserved
+            *([1300] * 10),
+            *([0] * 25),  # short intra-word stop (<45ms) preserved
+            *([1300] * 10),
+            *([0] * 10),  # 200ms comma pause shortened to 10ms
+            *([1400] * 10),
+            *([0] * 10),  # trailing silence shortened to 10ms
+        )
+        self.assertEqual(expected, out)
+
+        # Whitespace/closer continuation mark must not close an open punctuation pause.
+        pcm_cont = _pcm(*([1200] * 10), *([0] * 150), *([1400] * 10), *([0] * 80))
+        s_cont = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        s_cont.note_timepoint(0, isPausePunctuation=False)
+        s_cont.note_timepoint(10, isPausePunctuation=True)
+        s_cont.note_timepoint(12, isPausePunctuation=False, isContinuation=True)  # trailing space/quote
+        s_cont.note_timepoint(160, isPausePunctuation=False)
+        self.assertEqual(
+            (*([1200] * 10), *([0] * 10), *([1400] * 10), *([0] * 10)),
+            _samples(s_cont.feed(pcm_cont) + s_cont.finish()),
+        )
+
+    def test_quoted_paren_ending_and_leading_paren_internal_punctuation(self) -> None:
+        seg = self.processing.DEFAULT_TEXT_SEGMENTER
+        self.assertTrue(seg.ends_with_pause_punctuation('He said "Downloads (5)"'))
+        self.assertTrue(seg.ends_with_pause_punctuation("Downloads (5)"))
+        self.assertFalse(self.processing.text_has_internal_pause_punctuation("(hello)"))
+        self.assertFalse(self.processing.text_has_internal_pause_punctuation('"(hello)"'))
+        self.assertTrue(self.processing.text_has_internal_pause_punctuation("(a, b)"))
+        self.assertTrue(self.processing.text_has_internal_pause_punctuation("Downloads (5)"))
+
+    def test_cache_keys_distinguish_mode1_keep_lead_from_shorten_lead(self) -> None:
+        opts = {"voiceId": "en1", "rate": 1.0, "artificialRate": 1.0, "pitch": 1.0, "postPitch": 1.0, "volume": 1.0}
+        mode1 = self.processing.PAUSE_MODE_SHORTEN_END_ONLY
+        default_key = self.processing.short_audio_cache_key("Hello", opts, None, mode1)
+        keep_lead_key = self.processing.short_audio_cache_key("Hello", opts, None, mode1, shortenLeadingSilence=False)
+        self.assertNotEqual(default_key, keep_lead_key)
+
+        seg_default = self.processing.segment_audio_cache_key(
+            "Hello", opts, mode1, hasPreviousSegment=False, hasNextSegment=True
+        )
+        seg_keep_lead = self.processing.segment_audio_cache_key(
+            "Hello", opts, mode1, hasPreviousSegment=False, hasNextSegment=True, shortenLeadingSilence=False
+        )
+        self.assertNotEqual(seg_default, seg_keep_lead)
 
 
 if __name__ == "__main__":

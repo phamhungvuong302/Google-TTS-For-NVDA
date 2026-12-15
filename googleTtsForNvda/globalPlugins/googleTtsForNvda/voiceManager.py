@@ -65,37 +65,43 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         onDestroy: Callable[[VoiceManagerDialog], None],
         initialPage: str = "installed",
     ) -> None:
+        catalog = VoiceCatalog.load()
         super().__init__(
             parent,
             title=_("Google TTS Voice Manager"),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
-        scaleSize = getattr(self, "scaleSize", lambda value: value)
-        self._onDestroy = onDestroy
-        self.catalog = VoiceCatalog.load()
-        self.installedPackages: list[VoicePackage] = []
-        self.downloadPackages: list[VoicePackage] = []
-        self._allInstalledPackages: list[VoicePackage] = []
-        self._allInstalledPackageIds: set[str] = set()
-        self._allUsableInstalledPackages: list[VoicePackage] = []
-        self._allUsableInstalledPackageIds: set[str] = set()
-        self._allDownloadPackages: list[VoicePackage] = []
-        self.isBusy = False
-        self._closing = False
-        self._bulkChecking = False
-        self._pendingRemoveAfterSynthSwitch: list[VoicePackage] | None = None
-        self._pendingRemoveTimer: Any = None
-        self._initialPage = initialPage
-        self._lastProgressAnnouncement = -1
-        self._build_ui()
-        self.SetSize(scaleSize((880, 640)))
-        self.SetMinSize(scaleSize((720, 520)))
-        self.SetEscapeId(wx.ID_CLOSE)
-        self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
-        self.Bind(wx.EVT_CLOSE, self.on_close)
-        self.Bind(wx.EVT_WINDOW_DESTROY, self.on_destroy)
-        self.refresh_lists()
-        wx.CallAfter(self.focus_default_control)
+        try:
+            scaleSize = getattr(self, "scaleSize", lambda value: value)
+            self._onDestroy = onDestroy
+            self.catalog = catalog
+            self.installedPackages: list[VoicePackage] = []
+            self.downloadPackages: list[VoicePackage] = []
+            self._allInstalledPackages: list[VoicePackage] = []
+            self._allInstalledPackageIds: set[str] = set()
+            self._allUsableInstalledPackages: list[VoicePackage] = []
+            self._allUsableInstalledPackageIds: set[str] = set()
+            self._allDownloadPackages: list[VoicePackage] = []
+            self.isBusy = False
+            self._closing = False
+            self._bulkChecking = False
+            self._pendingRemoveAfterSynthSwitch: list[VoicePackage] | None = None
+            self._pendingRemoveTimer: Any = None
+            self._initialPage = initialPage
+            self._lastProgressAnnouncement = -1
+            self._build_ui()
+            self.SetSize(scaleSize((880, 640)))
+            self.SetMinSize(scaleSize((720, 520)))
+            self.SetEscapeId(wx.ID_CLOSE)
+            self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
+            self.Bind(wx.EVT_CLOSE, self.on_close)
+            self.Bind(wx.EVT_WINDOW_DESTROY, self.on_destroy)
+            self.refresh_lists()
+            wx.CallAfter(self.focus_default_control)
+        except Exception:
+            with contextlib.suppress(RuntimeError):
+                self.Destroy()
+            raise
 
     def _build_ui(self) -> None:
         root = wx.BoxSizer(wx.VERTICAL)
@@ -335,34 +341,28 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
     def _focus_download_tab(self) -> None:
         self.notebook.SetFocus()
 
+    def _cycle_notebook_page(self, direction: int) -> bool:
+        pageCount = self.notebook.GetPageCount()
+        if pageCount <= 1:
+            return False
+        currentPage = self.notebook.GetSelection()
+        if currentPage == wx.NOT_FOUND:
+            currentPage = 0
+        self.notebook.SetSelection((currentPage + direction) % pageCount)
+        self.notebook.SetFocus()
+        return True
+
     def on_char_hook(self, evt: wx.KeyEvent) -> None:
         if evt.GetKeyCode() != wx.WXK_TAB or not evt.ControlDown():
             evt.Skip()
             return
-        pageCount = self.notebook.GetPageCount()
-        if pageCount <= 1:
+        if not self._cycle_notebook_page(-1 if evt.ShiftDown() else 1):
             evt.Skip()
-            return
-        currentPage = self.notebook.GetSelection()
-        if currentPage == wx.NOT_FOUND:
-            currentPage = 0
-        direction = -1 if evt.ShiftDown() else 1
-        newPage = (currentPage + direction) % pageCount
-        self.notebook.SetSelection(newPage)
-        self.notebook.SetFocus()
 
     def _on_notebook_key_down(self, evt: wx.KeyEvent) -> None:
         key = evt.GetKeyCode()
         if key in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_LEFT, wx.WXK_RIGHT):
-            pageCount = self.notebook.GetPageCount()
-            if pageCount > 1:
-                currentPage = self.notebook.GetSelection()
-                if currentPage == wx.NOT_FOUND:
-                    currentPage = 0
-                direction = -1 if key in (wx.WXK_UP, wx.WXK_LEFT) else 1
-                newPage = (currentPage + direction) % pageCount
-                self.notebook.SetSelection(newPage)
-                self.notebook.SetFocus()
+            self._cycle_notebook_page(-1 if key in (wx.WXK_UP, wx.WXK_LEFT) else 1)
             return
         evt.Skip()
 
@@ -644,6 +644,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         )
 
     def _schedule_remove_after_synth_switch(self, packages: list[VoicePackage]) -> None:
+        if self._closing or not window_is_alive(self):
+            return
         self._clear_pending_remove()
         self._pendingRemoveAfterSynthSwitch = packages
         self.set_status(
@@ -652,8 +654,10 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             announce=True,
         )
         if self._open_synthesizer_dialog():
-            if self._pendingRemoveAfterSynthSwitch is packages:
+            if not self._closing and window_is_alive(self) and self._pendingRemoveAfterSynthSwitch is packages:
                 self._pendingRemoveTimer = wx.CallLater(500, self._remove_after_synth_switch, packages, 0)
+            else:
+                self._pendingRemoveAfterSynthSwitch = None
         else:
             self._pendingRemoveAfterSynthSwitch = None
 
@@ -785,7 +789,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                 voiceId = str(rawProfile.get("voice") or "")
                 voiceWasRemoved = voiceId.startswith(removedPrefix)
                 voiceIsInvalid = bool(voiceId and voiceId not in validVoiceIds)
-                if not voiceWasRemoved and not voiceIsInvalid and (speakers or not rawProfile.get("enabled", False)):
+                profileEnabled = audio_math.coerce_bool(rawProfile.get("enabled"), False)
+                if not voiceWasRemoved and not voiceIsInvalid and (speakers or not profileEnabled):
                     continue
                 replacementVoice = speakers[0].id if speakers else ""
                 profile = dict(rawProfile)
@@ -793,7 +798,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                 if replacementVoice != voiceId:
                     profile["voice"] = replacementVoice
                     updated = True
-                if not speakers and profile.get("enabled", False):
+                if not speakers and profileEnabled:
                     profile["enabled"] = False
                     updated = True
                 if updated:
@@ -913,24 +918,37 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
 
     def _refresh_standby_google_synth_runtime(self) -> None:
         try:
+            if self._is_google_synth_current():
+                standby.note_synth_active()
             standby.refresh_async("Google TTS voice packages changed")
         except Exception:
             log.debugWarning(
                 "Could not refresh Google TTS standby browser runtime after package change.", exc_info=True
             )
 
-    def _sync_download_select_all_checkbox(self) -> None:
-        count = self.downloadList.ItemCount
-        if count == 0 or not hasattr(self.downloadList, "IsItemChecked"):
-            self.downloadSelectAllCheck.SetValue(False)
+    def _sync_select_all_checkbox(
+        self,
+        listCtrl: wx.ListCtrl,
+        checkbox: wx.CheckBox,
+        packages: list[VoicePackage] | None = None,
+        allowPackage: Callable[[VoicePackage], bool] | None = None,
+    ) -> None:
+        count = listCtrl.ItemCount
+        if count == 0 or not hasattr(listCtrl, "IsItemChecked"):
+            checkbox.SetValue(False)
             return
-        supportedIndices = [
-            i
-            for i in range(count)
-            if i < len(self.downloadPackages) and is_package_supported_by_engine(self.downloadPackages[i])
-        ]
-        self.downloadSelectAllCheck.SetValue(
-            bool(supportedIndices) and all(self.downloadList.IsItemChecked(i) for i in supportedIndices)
+        if packages is not None and allowPackage is not None:
+            indices = [i for i in range(count) if i < len(packages) and allowPackage(packages[i])]
+        else:
+            indices = list(range(count))
+        checkbox.SetValue(bool(indices) and all(listCtrl.IsItemChecked(i) for i in indices))
+
+    def _sync_download_select_all_checkbox(self) -> None:
+        self._sync_select_all_checkbox(
+            self.downloadList,
+            self.downloadSelectAllCheck,
+            self.downloadPackages,
+            is_package_supported_by_engine,
         )
 
     def _on_check_all(
@@ -954,10 +972,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             self._bulkChecking = False
 
     def _sync_installed_select_all_checkbox(self) -> None:
-        count = self.installedList.ItemCount
-        if count == 0 or not hasattr(self.installedList, "IsItemChecked"):
-            return
-        self.installedSelectAllCheck.SetValue(all(self.installedList.IsItemChecked(i) for i in range(count)))
+        self._sync_select_all_checkbox(self.installedList, self.installedSelectAllCheck)
 
     def on_installed_select_all(self, evt: wx.CommandEvent) -> None:
         """Toggle all checkboxes in the installed list to match the select-all checkbox."""
@@ -984,6 +999,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             return
         count = self.downloadList.ItemCount
         if count == 0 or not hasattr(self.downloadList, "IsItemChecked"):
+            evt.Skip()
             return
         index = evt.GetIndex()
         if (
@@ -992,14 +1008,30 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             and self.downloadList.IsItemChecked(index)
             and not is_package_supported_by_engine(self.downloadPackages[index])
         ):
-            self.downloadList.CheckItem(index, False)
+            self._bulkChecking = True
+            try:
+                self.downloadList.CheckItem(index, False)
+            finally:
+                self._bulkChecking = False
             self.set_status(
                 _("This voice package is not supported by the bundled Google TTS engine."), 0, announce=True
             )
         self._sync_download_select_all_checkbox()
         evt.Skip()
 
+    def _begin_worker_done(self, result: Any | BaseException) -> bool:
+        self.isBusy = False
+        if isinstance(result, BaseException):
+            self._refresh_buttons()
+            self.show_error(result)
+            return False
+        self.refresh_lists()
+        return True
+
     def on_download_selected(self, evt: wx.CommandEvent) -> None:
+        if self.isBusy or self._closing:
+            return
+        self._clear_pending_remove()
         checkedPackages = self._checked_packages(self.downloadList, self.downloadPackages)
         if not checkedPackages:
             self.set_status(_("No voice packages are checked for download."), 0, announce=True)
@@ -1098,12 +1130,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             return {"succeeded": succeeded, "succeededIds": succeededIds, "failed": failed}
 
         def done(result: Any | BaseException) -> None:
-            self.isBusy = False
-            if isinstance(result, BaseException):
-                self._refresh_buttons()
-                self.show_error(result)
+            if not self._begin_worker_done(result):
                 return
-            self.refresh_lists()
             succeeded = result["succeeded"]
             failed = result["failed"]
             if failed:
@@ -1141,6 +1169,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         self._run_worker(work, done, _("Downloading voice packages..."))
 
     def on_remove_selected(self, evt: wx.CommandEvent) -> None:
+        if getattr(self, "isBusy", False) or getattr(self, "_closing", False):
+            return
         if self._pendingRemoveAfterSynthSwitch is not None:
             self._clear_pending_remove()
         selectedPackages = self._checked_packages(self.installedList, self.installedPackages)
@@ -1228,12 +1258,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             return {"succeeded": succeeded, "failed": failed, "removedIds": removedIds}
 
         def done(result: Any | BaseException) -> None:
-            self.isBusy = False
-            if isinstance(result, BaseException):
-                self._refresh_buttons()
-                self.show_error(result)
+            if not self._begin_worker_done(result):
                 return
-            self.refresh_lists()
             succeeded = result["succeeded"]
             failed = result["failed"]
             removedIds = set(result.get("removedIds", []))

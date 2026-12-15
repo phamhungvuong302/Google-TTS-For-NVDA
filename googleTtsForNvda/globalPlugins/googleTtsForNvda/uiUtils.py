@@ -30,6 +30,11 @@ except Exception:
     _gui = None  # type: ignore[assignment]
     _guiHelper = None  # type: ignore[assignment]
 
+try:
+    import ui as _ui
+except Exception:
+    _ui = None  # type: ignore[assignment]
+
 _log = language_utils.get_nvda_logger()
 
 try:
@@ -253,13 +258,33 @@ def _invoke_main_frame_popup(methodName: str) -> None:
             popupFn()
 
 
+def add_read_only_text_control(
+    helper: Any,
+    label: str,
+    value: str,
+    *,
+    minLines: int = 2,
+    maxLines: int = 5,
+) -> wx.TextCtrl:
+    """Create a labeled multiline read-only wx.TextCtrl with focus announcement."""
+    control = helper.addLabeledControl(
+        label + ":",
+        wx.TextCtrl,
+        value=value,
+        style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+    )
+    control.SetName(label)
+    bind_read_only_text_focus_announcement(control, minLines=minLines, maxLines=maxLines)
+    return control
+
+
 def pre_popup() -> None:
-    """Safely invoke gui.mainFrame.prePopup() when mainFrame is available."""
+    """Invoke gui.mainFrame.prePopup() when mainFrame is available."""
     _invoke_main_frame_popup("prePopup")
 
 
 def post_popup() -> None:
-    """Safely invoke gui.mainFrame.postPopup() when mainFrame is available."""
+    """Invoke gui.mainFrame.postPopup() when mainFrame is available."""
     _invoke_main_frame_popup("postPopup")
 
 
@@ -303,7 +328,7 @@ def show_message_box(
 
 
 def stop_call_later(timer: Any) -> None:
-    """Safely stop a wx.CallLater timer handle if present."""
+    """Stop a wx.CallLater timer handle if present."""
     if timer is None:
         return
     stopFn = getattr(timer, "Stop", None)
@@ -340,12 +365,13 @@ def step_after_synth_switch(
 
 def is_modal_dialog_open() -> bool:
     """Return True when NVDA reports a blocking modal dialog or message box is open."""
-    try:
-        import gui
-    except Exception:
+    guiMod = _nvda_module("gui", _gui)
+    if guiMod is None:
         return False
     try:
-        blockAction = getattr(gui, "blockAction", None)
+        blockAction = getattr(guiMod, "blockAction", None)
+        if blockAction is None:
+            blockAction = _nvda_module("gui.blockAction")
         if blockAction is None:
             from gui import blockAction  # type: ignore[no-redef]
         context = getattr(getattr(blockAction, "Context", None), "MODAL_DIALOG_OPEN", None)
@@ -355,7 +381,9 @@ def is_modal_dialog_open() -> bool:
     except Exception:
         pass
     try:
-        messageMod = getattr(gui, "message", None)
+        messageMod = getattr(guiMod, "message", None)
+        if messageMod is None:
+            messageMod = _nvda_module("gui.message")
         if messageMod is None:
             from gui import message as messageMod  # type: ignore[no-redef]
         isModalActive = getattr(messageMod, "isModalMessageBoxActive", None)
@@ -364,6 +392,44 @@ def is_modal_dialog_open() -> bool:
     except Exception:
         pass
     return False
+
+
+def notify_modal_dialog_blocked() -> None:
+    """Announce NVDA's standard modal-dialog-open block message when available."""
+    try:
+        guiMod = _nvda_module("gui", _gui)
+        uiMod = _nvda_module("ui", _ui)
+        if guiMod is None or uiMod is None:
+            return
+        blockAction = getattr(guiMod, "blockAction", None)
+        if blockAction is None:
+            blockAction = _nvda_module("gui.blockAction")
+        if blockAction is None:
+            from gui import blockAction  # type: ignore[no-redef]
+        context = getattr(getattr(blockAction, "Context", None), "MODAL_DIALOG_OPEN", None)
+        message = getattr(context, "translatedMessage", None)
+        if isinstance(message, str) and message:
+            uiMod.message(message)
+    except Exception:
+        pass
+
+
+def display_dialog_as_modal(dialog: Any) -> int:
+    """Show *dialog* modally via NVDA's gui.message.displayDialogAsModal when available."""
+    guiMod = _nvda_module("gui", _gui)
+    if guiMod is not None:
+        try:
+            messageMod = _nvda_module("gui.message")
+            if messageMod is None:
+                messageMod = getattr(guiMod, "message", None)
+            if messageMod is None:
+                from gui import message as messageMod  # type: ignore[no-redef]
+            displayModal = getattr(messageMod, "displayDialogAsModal", None)
+            if callable(displayModal):
+                return int(displayModal(dialog))
+        except Exception:
+            pass
+    return int(dialog.ShowModal())
 
 
 def open_synthesizer_dialog(
@@ -508,14 +574,7 @@ def show_manual_web_url_dialog(
             message.Wrap(_from_dip(dialog, 520))
             helper.addItem(message, flag=wx.EXPAND)
             resolvedAddressLabel = addressLabel or _("Download address")
-            urlControl = helper.addLabeledControl(
-                resolvedAddressLabel + ":",
-                wx.TextCtrl,
-                value=url,
-                style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
-            )
-            urlControl.SetName(resolvedAddressLabel)
-            bind_read_only_text_focus_announcement(urlControl, minLines=2, maxLines=5)
+            add_read_only_text_control(helper, resolvedAddressLabel, url, minLines=2, maxLines=5)
             buttonSizer = wx.BoxSizer(wx.HORIZONTAL)
             copyButton = wx.Button(dialog, label=_("&Copy link"))
             closeButton = wx.Button(dialog, id=wx.ID_OK, label=_("&Close"))
@@ -544,7 +603,7 @@ def show_manual_web_url_dialog(
 
             copyButton.Bind(wx.EVT_BUTTON, on_copy)
             closeButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_OK))
-            dialog.ShowModal()
+            display_dialog_as_modal(dialog)
         finally:
             dialog.Destroy()
 
@@ -558,6 +617,8 @@ def open_web_url(
     addressLabel: str | None = None,
 ) -> None:
     """Open a web URL in the system browser, falling back to a manual copy dialog on failure."""
+    if is_secure_mode():
+        return
     try:
         opened = webbrowser.open(url, new=2)
         if opened is False:
@@ -612,7 +673,7 @@ def show_three_button_dialog(
             primaryButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_YES))
             secondaryButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_NO))
             cancelButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_CANCEL))
-            result = dialog.ShowModal()
+            result = display_dialog_as_modal(dialog)
         finally:
             dialog.Destroy()
     return result, parentWindow

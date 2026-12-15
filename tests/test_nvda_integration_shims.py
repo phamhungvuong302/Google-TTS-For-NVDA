@@ -87,6 +87,9 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
             self.args = args
             self.kwargs = kwargs
 
+    class _SynthParamCommand(_FakeSpeechCommand):
+        isDefault = False
+
     class _BreakCommand(_FakeSpeechCommand):
         def __init__(self, time: int = 0) -> None:
             super().__init__(time=time)
@@ -97,10 +100,11 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
             super().__init__(index=index)
             self.index = index
 
-    class _LangChangeCommand(_FakeSpeechCommand):
+    class _LangChangeCommand(_SynthParamCommand):
         def __init__(self, lang: str | None = None) -> None:
             super().__init__(lang)
             self.lang = lang
+            self.isDefault = not lang
 
     class _PhonemeCommand(_FakeSpeechCommand):
         def __init__(self, ipa: str = "", text: str | None = None) -> None:
@@ -108,11 +112,12 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
             self.ipa = ipa
             self.text = text
 
-    class _ProsodyCommand(_FakeSpeechCommand):
+    class _ProsodyCommand(_SynthParamCommand):
         def __init__(self, offset: int = 0, multiplier: float = 1) -> None:
             super().__init__(offset=offset, multiplier=multiplier)
             self.offset = offset
             self.multiplier = multiplier
+            self.isDefault = offset == 0 and multiplier == 1
 
     class _RateCommand(_ProsodyCommand):
         pass
@@ -123,10 +128,11 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
     class _VolumeCommand(_ProsodyCommand):
         pass
 
-    class _CharacterModeCommand(_FakeSpeechCommand):
+    class _CharacterModeCommand(_SynthParamCommand):
         def __init__(self, state: bool = False) -> None:
             super().__init__(state=state)
             self.state = bool(state)
+            self.isDefault = not self.state
 
     class _EndUtteranceCommand(_FakeSpeechCommand):
         pass
@@ -171,12 +177,22 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
     class _SynthDriver:
         name = "googleTtsForNvda"
 
-        VoiceSetting = classmethod(lambda cls: _DriverSetting("voice", "&Voice"))
-        VariantSetting = classmethod(lambda cls: _DriverSetting("variant", "V&ariant"))
-        RateSetting = classmethod(lambda cls: _NumericDriverSetting("rate", "&Rate", defaultVal=50))
-        RateBoostSetting = classmethod(lambda cls: _BooleanDriverSetting("rateBoost", "Rate &boost", defaultVal=False))
-        PitchSetting = classmethod(lambda cls: _NumericDriverSetting("pitch", "&Pitch", defaultVal=50))
-        VolumeSetting = classmethod(lambda cls: _NumericDriverSetting("volume", "V&olume", defaultVal=100))
+        VoiceSetting = classmethod(lambda cls: _DriverSetting("voice", "&Voice", availableInSettingsRing=True))
+        VariantSetting = classmethod(lambda cls: _DriverSetting("variant", "V&ariant", availableInSettingsRing=True))
+        RateSetting = classmethod(
+            lambda cls: _NumericDriverSetting("rate", "&Rate", availableInSettingsRing=True, defaultVal=50)
+        )
+        RateBoostSetting = classmethod(
+            lambda cls: _BooleanDriverSetting(
+                "rateBoost", "Rate &boost", availableInSettingsRing=True, defaultVal=False
+            )
+        )
+        PitchSetting = classmethod(
+            lambda cls: _NumericDriverSetting("pitch", "&Pitch", availableInSettingsRing=True, defaultVal=50)
+        )
+        VolumeSetting = classmethod(
+            lambda cls: _NumericDriverSetting("volume", "V&olume", availableInSettingsRing=True, defaultVal=100)
+        )
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
@@ -368,12 +384,16 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
     wxMod.ID_CANCEL = 5101  # type: ignore[attr-defined]
     wxMod.ID_YES = 5103  # type: ignore[attr-defined]
     wxMod.ID_NO = 5104  # type: ignore[attr-defined]
+    wxMod.ID_HELP = 5009  # type: ignore[attr-defined]
     wxMod.OK = 4  # type: ignore[attr-defined]
     wxMod.CANCEL = 16  # type: ignore[attr-defined]
     wxMod.YES = 2  # type: ignore[attr-defined]
     wxMod.NO = 8  # type: ignore[attr-defined]
     wxMod.YES_NO = wxMod.YES | wxMod.NO  # type: ignore[attr-defined]
     wxMod.NO_DEFAULT = 128  # type: ignore[attr-defined]
+    wxMod.CANCEL_DEFAULT = 0x00010000  # type: ignore[attr-defined]
+    wxMod.HELP = 0x8000  # type: ignore[attr-defined]
+    wxMod.ICON_NONE = 0  # type: ignore[attr-defined]
     wxMod.ICON_INFORMATION = 256  # type: ignore[attr-defined]
     wxMod.ICON_WARNING = 512  # type: ignore[attr-defined]
     wxMod.ICON_ERROR = 1024  # type: ignore[attr-defined]
@@ -460,7 +480,9 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
         ("PhonemeCommand", _PhonemeCommand),
         ("PitchCommand", _PitchCommand),
         ("RateCommand", _RateCommand),
+        ("SpeechCommand", _FakeSpeechCommand),
         ("SuppressUnicodeNormalizationCommand", _SuppressUnicodeNormalizationCommand),
+        ("SynthParamCommand", _SynthParamCommand),
         ("VolumeCommand", _VolumeCommand),
     ):
         setattr(speechCommandsMod, cname, cls)
@@ -703,6 +725,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
     def _patched_conf(self, **sections: Any) -> Iterator[Any]:
         config = self.stubs["config"]
         sentinel = object()
+        snapshot = dict(config.conf) if not sections else None
         saved = {key: config.conf.get(key, sentinel) for key in sections}
         try:
             for key, value in sections.items():
@@ -712,11 +735,15 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                     config.conf[key] = value
             yield config.conf
         finally:
-            for key, old_value in saved.items():
-                if old_value is sentinel:
-                    config.conf.pop(key, None)
-                else:
-                    config.conf[key] = old_value
+            if snapshot is not None:
+                config.conf.clear()
+                config.conf.update(snapshot)
+            else:
+                for key, old_value in saved.items():
+                    if old_value is sentinel:
+                        config.conf.pop(key, None)
+                    else:
+                        config.conf[key] = old_value
 
     def _make_voice_package(
         self,
@@ -931,7 +958,6 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         finally:
             if patchHooks:
                 plugin._unpatch_auto_language_voice_dictionary()
-            plugin._autoProfileSpeakDepth = 0
             if originalConfSpeech is None:
                 config.conf.pop("speech", None)
             else:
@@ -1012,6 +1038,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         config = self.stubs["config"]
         synthDriverHandler = self.stubs["synthDriverHandler"]
         originalGetSynth = synthDriverHandler.getSynth
+        originalConfSection = config.conf.get(plugin.CONFIG_SECTION)
         config.conf[plugin.CONFIG_SECTION] = {plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True}
         activeGoogleSynth = SimpleNamespace(
             name=plugin.SYNTH_NAME,
@@ -1086,6 +1113,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             self.assertTrue(panel.useSpellingFunctionalityCheckBox.shown)
         finally:
             synthDriverHandler.getSynth = originalGetSynth
+            if originalConfSection is None:
+                config.conf.pop(plugin.CONFIG_SECTION, None)
+            else:
+                config.conf[plugin.CONFIG_SECTION] = originalConfSection
 
     def test_on_discard_unbinds_choice_controls_from_sizer_dict(self) -> None:
         plugin = self.pluginMod
@@ -1124,14 +1155,13 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             # refreshGui hides unsupported sizers and calls updateDriverSettings() on live Google TTS settings.
             hiddenSizers: list[str] = []
             updatedDriverSettings: list[bool] = []
+            liveSettings = SimpleNamespace(
+                name=plugin.SYNTH_NAME,
+                supportedSettings=(self.stubs["autoSettingsUtils.driverSetting"].DriverSetting("variant", "Variant"),),
+            )
             refreshPanel = SimpleNamespace(
-                _currentSettingsRef=lambda: True,
-                getSettings=lambda: SimpleNamespace(
-                    name=plugin.SYNTH_NAME,
-                    supportedSettings=(
-                        self.stubs["autoSettingsUtils.driverSetting"].DriverSetting("variant", "Variant"),
-                    ),
-                ),
+                _currentSettingsRef=lambda: liveSettings,
+                getSettings=lambda: liveSettings,
                 sizerDict={"variant": "sizer-variant", "rate": "sizer-rate"},
                 settingsSizer=SimpleNamespace(Hide=lambda sizer: hiddenSizers.append(sizer)),
                 updateDriverSettings=lambda: updatedDriverSettings.append(True),
@@ -1141,6 +1171,16 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             autoMixin.refreshGui(refreshPanel)
             self.assertEqual(["sizer-rate"], hiddenSizers)
             self.assertEqual([True], updatedDriverSettings)
+
+            # When _currentSettingsRef() still points to a stale/different settings instance, refreshGui must NOT
+            # mutate controls using the new synth instance before NVDA rebuilds the panel.
+            hiddenSizers.clear()
+            updatedDriverSettings.clear()
+            staleSettings = SimpleNamespace(name=plugin.SYNTH_NAME, supportedSettings=())
+            refreshPanel._currentSettingsRef = lambda: staleSettings
+            autoMixin.refreshGui(refreshPanel)
+            self.assertEqual([], hiddenSizers)
+            self.assertEqual([], updatedDriverSettings)
         finally:
             plugin._unpatch_read_only_text_setting()
 
@@ -1162,6 +1202,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
 
             voiceDict = _FakeVoiceDict()
             voiceDef = SimpleNamespace(name="voice", source="VOICE", dictionary=voiceDict, path="")
+            origDefsList = getattr(speechDictHandler.definitions, "_speechDictDefinitions", None)
+            origDicts = getattr(speechDictHandler, "dictionaries", None)
+            origLoadVoiceDict = getattr(speechDictHandler, "loadVoiceDict", None)
+            origDefLoadVoiceDict = getattr(speechDictHandler.definitions, "loadVoiceDict", None)
             speechDictHandler.definitions._speechDictDefinitions = [voiceDef]
             speechDictHandler.dictionaries = {"voice": voiceDict}
 
@@ -1255,6 +1299,12 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                     speechDictHandler.definitions._speechDictDefinitions = savedDefs
             finally:
                 plugin._unpatch_google_tts_voice_dictionary_loading()
+                speechDictHandler.definitions._speechDictDefinitions = origDefsList
+                speechDictHandler.dictionaries = origDicts
+                speechDictHandler.loadVoiceDict = origLoadVoiceDict
+                speechDictHandler.definitions.loadVoiceDict = origDefLoadVoiceDict
+                plugin._voiceDictCache.clear()
+                plugin._activeLoadedVoiceDictVariant = None
 
     def test_spelling_overlay_lock_and_config_restored_before_first_yield(self) -> None:
         plugin = self.pluginMod
@@ -1524,6 +1574,187 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         finally:
             self.synthMod.WavePlayer = originalWavePlayer
 
+    def test_wave_player_missing_audio_device_recovery_without_fatal_fallback(self) -> None:
+        cmds = self.stubs["speech.commands"]
+        doneEvents: list[Any] = []
+        indexEvents: list[int] = []
+        originalDoneNotify = self.synthMod.synthDoneSpeaking.notify
+        originalIndexNotify = self.synthMod.synthIndexReached.notify
+        originalWavePlayer = self.synthMod.WavePlayer
+        audioAvailable = [False]
+        createdPlayers: list[Any] = []
+        closedPlayers: list[Any] = []
+        pauseCalls: list[tuple[Any, bool]] = []
+        fedAudio: list[bytes] = []
+
+        def fake_wave_player_factory(*args: Any, **kwargs: Any) -> Any:
+            if not audioAvailable[0]:
+                raise OSError("No audio output device available")
+            playerObj: Any = None
+
+            def _feed(data: bytes, onDone: Any = None) -> None:
+                fedAudio.append(data)
+                if callable(onDone):
+                    onDone()
+
+            playerObj = SimpleNamespace(
+                feed=_feed,
+                sync=lambda: None,
+                idle=lambda: None,
+                stop=lambda: None,
+                pause=lambda sw: pauseCalls.append((playerObj, bool(sw))),
+                close=lambda: closedPlayers.append(playerObj),
+            )
+            createdPlayers.append(playerObj)
+            return playerObj
+
+        try:
+            self.synthMod.WavePlayer = fake_wave_player_factory
+            self.synthMod.synthDoneSpeaking.notify = lambda **kw: doneEvents.append(kw.get("synth"))
+            self.synthMod.synthIndexReached.notify = lambda **kw: indexEvents.append(kw.get("index"))
+
+            # 1. Real SynthDriver.__init__() with missing audio device keeps _player=None without crashing.
+            baseCatalog = self._make_real_driver().catalog
+            fakePkg = SimpleNamespace(id="en-us-pkg", speakers=baseCatalog.speakers)
+            sampleCatalog = SimpleNamespace(
+                packages=[fakePkg],
+                speakers=baseCatalog.speakers,
+                speaker_for_voice=baseCatalog.speaker_for_voice,
+                package_for_voice=baseCatalog.package_for_voice,
+                language_for_voice=baseCatalog.language_for_voice,
+                voices_by_language=lambda: {"en-US": list(baseCatalog.speakers)},
+            )
+
+            class _FakeVoiceCatalog:
+                @staticmethod
+                def load() -> Any:
+                    return sampleCatalog
+
+                def __new__(cls, packages: Any) -> Any:
+                    return sampleCatalog
+
+            fakeStandbyBridge = SimpleNamespace(
+                speak=lambda *a, **k: {"success": True, "done": True, "segmentEnds": 0},
+                preload_voice=lambda *a, **k: None,
+                ensure_connection=lambda *a, **k: None,
+                cancel_current=lambda: None,
+                terminate=lambda: None,
+                maybe_recycle_runtime=lambda **k: False,
+                safe_for_standby_release=lambda: False,
+            )
+            initDriver: Any = None
+            with (
+                mock.patch.object(self.synthMod, "VoiceCatalog", _FakeVoiceCatalog),
+                mock.patch.object(
+                    self.synthMod.voice_store,
+                    "installed_packages",
+                    lambda catalog: [
+                        SimpleNamespace(
+                            id="en-us-pkg",
+                            speakers=sampleCatalog.speakers,
+                        )
+                    ],
+                ),
+                mock.patch.object(self.synthMod, "edge_webview2_blocks_effective_runtime", lambda: False),
+                mock.patch.object(
+                    self.synthMod.ChromeTtsBridge, "find_browser", classmethod(lambda cls: "C:/chrome.exe")
+                ),
+                mock.patch.object(self.synthMod.standby, "claim_bridge", lambda catalog: fakeStandbyBridge),
+                mock.patch.object(self.synthMod.SynthDriver, "_warm_current_voice_async", lambda self, delay=0.0: None),
+            ):
+                initDriver = self.synthMod.SynthDriver()
+            try:
+                self.assertIsNone(initDriver._current_player())
+            finally:
+                initDriver.terminate()
+
+            driver = self._make_real_driver()
+            driver._player = driver._open_wave_player("default")
+            self.assertIsNone(driver._player)
+
+            # 2. Repeated speech while audio device stays absent never triggers fatal fallback or Chromium synthesis.
+            bridgeCalls: list[str] = []
+            fallbacks: list[str] = []
+            driver._audio_device_error = lambda: False
+            driver._trigger_fatal_fallback = fallbacks.append
+
+            def _bridge_speak(text: str, options: Any, onAudio: Any, cancelEvent: Any, **kwargs: Any) -> dict[str, Any]:
+                bridgeCalls.append(text)
+                onAudio(b"\x10\x20" * 64)
+                return {"success": True, "done": True, "segmentEnds": 0}
+
+            driver._bridge.speak = _bridge_speak
+
+            for _ in range(3):
+                driver._speak_worker(
+                    ["Hello", cmds.IndexCommand(7)],
+                    "en1",
+                    50,
+                    False,
+                    50,
+                    100,
+                    self.synthMod._PAUSE_MODE_DO_NOT_SHORTEN,
+                    threading.Event(),
+                )
+            self.assertEqual([], bridgeCalls)
+            self.assertEqual([], fallbacks)
+            self.assertEqual(0, driver._consecutiveRuntimeErrors)
+            self.assertEqual([7, 7, 7], indexEvents)
+            self.assertEqual(3, len(doneEvents))
+            self.assertIsNone(driver._current_player())
+
+            # 3. Mid-utterance feed/drain failures when device stays gone close stale player without raising.
+            failingFeedPlayer: Any = None
+            failingFeedPlayer = SimpleNamespace(
+                feed=lambda data, onDone=None: (_ for _ in ()).throw(OSError("device lost")),
+                sync=lambda: (_ for _ in ()).throw(OSError("device lost")),
+                idle=lambda: None,
+                close=lambda: closedPlayers.append(failingFeedPlayer),
+            )
+            driver._player = failingFeedPlayer
+            self.assertFalse(driver._write_pcm_to_player(b"\x01\x02"))
+            self.assertIsNone(driver._current_player())
+            self.assertIn(failingFeedPlayer, closedPlayers)
+
+            failingDrainPlayer: Any = None
+            failingDrainPlayer = SimpleNamespace(
+                sync=lambda: (_ for _ in ()).throw(OSError("device lost")),
+                idle=lambda: None,
+                close=lambda: closedPlayers.append(failingDrainPlayer),
+            )
+            driver._player = failingDrainPlayer
+            driver._sync_player()
+            self.assertIsNone(driver._current_player())
+            self.assertIn(failingDrainPlayer, closedPlayers)
+
+            # 4. When audio device returns, _ensure_current_output_device recreates WavePlayer (preserving pause) and resumes speech.
+            audioAvailable[0] = True
+            driver._isPaused = True
+            driver._ensure_current_output_device()
+            self.assertEqual(1, len(createdPlayers))
+            self.assertIs(createdPlayers[0], driver._current_player())
+            self.assertEqual([(createdPlayers[0], True)], pauseCalls)
+
+            driver._isPaused = False
+            driver._speak_worker(
+                ["Recovered."],
+                "en1",
+                50,
+                False,
+                50,
+                100,
+                self.synthMod._PAUSE_MODE_DO_NOT_SHORTEN,
+                threading.Event(),
+            )
+            self.assertEqual(["Recovered."], bridgeCalls)
+            self.assertTrue(len(fedAudio) >= 1)
+            self.assertEqual([], fallbacks)
+            self.assertEqual(4, len(doneEvents))
+        finally:
+            self.synthMod.WavePlayer = originalWavePlayer
+            self.synthMod.synthDoneSpeaking.notify = originalDoneNotify
+            self.synthMod.synthIndexReached.notify = originalIndexNotify
+
     def test_set_synth_wrapper_compat_and_unpatch_restores_metadata(self) -> None:
         plugin = self.pluginMod
         synthDriverHandler = self.stubs["synthDriverHandler"]
@@ -1641,7 +1872,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             self.assertIs(nvda_process_text, getattr(speechModule.processText, "__wrapped__", None))
             self.assertIs(nvda_spelling, getattr(speechModule.getSpellingSpeech, "__wrapped__", None))
 
-            # Unsupported NVDA 2026+ kwargs like endsUtterance/futurePriority must be dropped safely.
+            # Unsupported NVDA 2026+ kwargs like endsUtterance/futurePriority must be dropped.
             speechModule.speak(["hi"], symbolLevel=10, priority=2, endsUtterance=False)
             self.assertEqual([(["hi"], 10)], speakCalls)
 
@@ -1650,7 +1881,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             fakeSynth.supportedCommands = {charModeCls}
             self.assertTrue(shortcutKeys.shouldUseSpellingFunctionality("A"))
 
-            # Omitted optional locale arg in getSpellingSpeech works cleanly without TypeError.
+            # Omitted optional locale arg in getSpellingSpeech works without TypeError.
             self.assertEqual(["en:A:False"], list(speechModule.getSpellingSpeech("A")))
             self.assertTrue(sayAll.SayAllHandler.speechWithoutPausesInstance.speakWithoutPauses(["line"]))
 
@@ -1783,15 +2014,17 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         panel._refresh_settings_layout()
         self.assertEqual(["sizer", "panel"], layoutCalls)
 
+        statusValues: list[str] = []
+        buttonEnabled: list[bool] = []
         panel.autoUpdateCheck = SimpleNamespace(GetValue=lambda: True)
         panel.updateFeatureStatusText = SimpleNamespace(
-            SetValue=lambda v: None,
+            SetValue=statusValues.append,
             HasFocus=lambda: False,
             SetFocus=lambda: None,
         )
         panel.checkUpdatesButton = SimpleNamespace(
             HasFocus=lambda: False,
-            Enable=lambda val: None,
+            Enable=buttonEnabled.append,
             IsEnabled=lambda: True,
             IsShown=lambda: True,
             SetFocus=lambda: None,
@@ -1799,6 +2032,8 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         panel._restoreFocusAfterUpdateCheck = False
         with mock.patch.object(settingsMod, "resize_read_only_text_for_content"):
             panel._refresh_update_controls("unexpectedArg", futureKw=True)
+        self.assertTrue(statusValues)
+        self.assertTrue(buttonEnabled)
 
         # Verify _refresh_synth_settings_ring handles both zero-arg and one-arg loadSettings.
         originalGetSynth = synthDriverHandler.getSynth
@@ -1813,6 +2048,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         )
         synthDriverHandler.getSynth = lambda: fakeSynth
         globalVars.settingsRing = SimpleNamespace(updateSupportedSettings=lambda s: ringCalls.append(s))
+        originalConfSection = config.conf.get(self.pluginMod.CONFIG_SECTION)
         try:
             config.conf[self.pluginMod.CONFIG_SECTION] = {}
             panel._refresh_synth_settings_ring(reloadSpeechSettings=True)
@@ -1826,6 +2062,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         finally:
             synthDriverHandler.getSynth = originalGetSynth
             globalVars.settingsRing = originalRing
+            if originalConfSection is None:
+                config.conf.pop(self.pluginMod.CONFIG_SECTION, None)
+            else:
+                config.conf[self.pluginMod.CONFIG_SECTION] = originalConfSection
 
     def test_donate_button_and_dialog_behavior(self) -> None:
         settingsMod = self.pluginMod.settings
@@ -2171,7 +2411,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 self.assertEqual([(uiUtils.DONATE_DOC_URL, 2)], openedUrls)
 
                 # If webbrowser.open returns False, open_web_url falls back to manual URL dialog
-                # and delegates cleanly from plugin._open_web_url.
+                # and delegates from plugin._open_web_url.
                 openedUrls.clear()
                 createdDialogs.clear()
                 fakeClipboard.openShouldSucceed = True
@@ -2222,10 +2462,6 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         uiUtils = self.pluginMod.uiUtils
         wxMod = self.stubs["wx"]
         guiMod = self.stubs["gui"]
-        wxMod.CANCEL_DEFAULT = 256  # type: ignore[attr-defined]
-        wxMod.HELP = 32768  # type: ignore[attr-defined]
-        wxMod.ID_HELP = 5009  # type: ignore[attr-defined]
-        wxMod.ICON_NONE = 0  # type: ignore[attr-defined]
 
         class _FakeDialogType(Enum):
             STANDARD = 1
@@ -2444,7 +2680,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         driver._SynthDriver__voice = ""
         driver._SynthDriver__variant = ""
 
-        # Empty catalog and missing fallback must return "" cleanly rather than raising KeyError.
+        # Empty catalog and missing fallback must return "" rather than raising KeyError.
         self.assertEqual("", driver._voice_for_language("fr-FR", "missing-voice"))
 
         reloadCalls: list[bool] = []
@@ -2659,7 +2895,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             self.assertEqual([expectedMsg], seenFallback)
             self.assertTrue(any(expectedLogSubstr in entry for entry in strictLog.exceptions))
 
-        # 3. Real _speech_loop catches unexpected worker AttributeError, triggers fallback, exits cleanly, clears state.
+        # 3. Real _speech_loop catches unexpected worker AttributeError, triggers fallback, exits, and clears state.
         loopDriver = self._make_real_driver()
         loopFallbacks: list[str] = []
 
@@ -3303,7 +3539,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         self.assertEqual(midPhraseSilenceBytes, seamBytes)
         driver._bridge.speak = fake_bridge_speak
 
-        # terminate() clears _shortAudioCache and acquires _warmup_lock cleanly.
+        # terminate() clears _shortAudioCache and acquires _warmup_lock.
         termDriver = self._make_real_driver()
         termDriver._shortAudioCache[("dummy-key",)] = b"\x01\x00" * 100
         termDriver._shortAudioCacheBytes = 200
@@ -3803,6 +4039,28 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             )
         self.assertEqual([77], notifiedIndexes)
 
+        # Paused prefix: calling pause(True) before the first PCM chunk blocks _write_pcm_to_player until pause(False).
+        fedChunks: list[bytes] = []
+        pauseDriver = self._make_real_driver(player=self._make_fake_player(feed=fedChunks.append))
+        pauseDriver.pause(True)
+        writeDone = threading.Event()
+
+        def write_worker() -> None:
+            pauseDriver._write_pcm_to_player(b"\x01\x02" * 32)
+            writeDone.set()
+
+        tPause = threading.Thread(target=write_worker, daemon=True)
+        tPause.start()
+        try:
+            self.assertFalse(writeDone.wait(timeout=0.05))
+            self.assertEqual([], fedChunks)
+            pauseDriver.pause(False)
+            self.assertTrue(writeDone.wait(timeout=1.0))
+            self.assertEqual(1, len(fedChunks))
+        finally:
+            pauseDriver.pause(False)
+            tPause.join(timeout=1.0)
+
     def test_ui_utils_update_gui_voice_manager_settings_and_auto_spelling_integration(self) -> None:
         plugin = self.pluginMod
         guiMod = self.stubs["gui"]
@@ -4099,7 +4357,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             with stateLock:
                 activeOps -= 1
 
-        # 1. Long utterance (>2.0s real-time WavePlayer drain) must wait cleanly without
+        # 1. Long utterance (>2.0s real-time WavePlayer drain) must wait without
         # bleeding audio into the next utterance, starving cache, or racing WavePlayer.feed.
         slowChunk = b"\x10\x20" * 2400
         fastChunk = b"\x20\x30" * 2400
@@ -4206,7 +4464,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
 
         # 3. Concurrent feed/silence/sync serialize on _player_feed_lock (no concurrent
         # WavePlayer.feed/sync/idle -> 0x88890007 prevention) while pause()/cancel() stay unblocked
-        # and cancel() wakes & joins audioConsumer cleanly without leaking threads.
+        # and cancel() wakes & joins audioConsumer without leaking threads.
         concActive = 0
         concMax = 0
         feedEntered = threading.Event()
@@ -4276,43 +4534,54 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 workerExc.append(exc)
 
         speakThread = threading.Thread(target=run_speak, daemon=True)
+        competingThread: threading.Thread | None = None
         speakThread.start()
-        self.assertTrue(feedEntered.wait(timeout=1.0))
+        try:
+            self.assertTrue(feedEntered.wait(timeout=1.0))
 
-        # Competing feeder/sync thread must block on _player_feed_lock until feed exits
-        # and then bail cleanly on _active_cancel_set().
-        competingDone = threading.Event()
+            # Competing feeder/sync thread must block on _player_feed_lock until feed exits
+            # and then bail on _active_cancel_set().
+            competingStarted = threading.Event()
+            competingDone = threading.Event()
 
-        def run_competing_player_ops() -> None:
-            cancelDriver._feed_silence(20)
-            cancelDriver._sync_player()
-            competingDone.set()
+            def run_competing_player_ops() -> None:
+                competingStarted.set()
+                cancelDriver._feed_silence(20)
+                cancelDriver._sync_player()
+                competingDone.set()
 
-        competingThread = threading.Thread(target=run_competing_player_ops, daemon=True)
-        competingThread.start()
+            competingThread = threading.Thread(target=run_competing_player_ops, daemon=True)
+            competingThread.start()
+            self.assertTrue(competingStarted.wait(timeout=1.0))
 
-        # pause() and cancel() must NEVER deadlock behind _player_feed_lock.
-        tCtrl = time.monotonic()
-        cancelDriver.pause(True)
-        cancelDriver.pause(False)
-        cancelDriver.cancel()
-        ctrlElapsed = time.monotonic() - tCtrl
+            # pause() and cancel() must NEVER deadlock behind _player_feed_lock.
+            tCtrl = time.monotonic()
+            cancelDriver.pause(True)
+            cancelDriver.pause(False)
+            cancelDriver.cancel()
+            ctrlElapsed = time.monotonic() - tCtrl
 
-        speakThread.join(timeout=1.0)
-        competingThread.join(timeout=1.0)
-        self.assertFalse(speakThread.is_alive())
-        self.assertFalse(competingThread.is_alive())
-        self.assertLess(ctrlElapsed, 0.25)
-        self.assertEqual([], workerExc)
-        self.assertEqual(1, concMax)
-        self.assertNotIn("idle", opEvents)
-        self.assertGreaterEqual(opEvents.count("stop"), 1)
-        self.assertEqual(["feed-enter", "pause-True", "pause-False"], [e for e in opEvents if e != "stop"])
-        self.assertEqual("feed-enter", opEvents[0])
-        # Ensure consumerThread inside _speak_text exited before returning.
-        self.assertFalse(
-            any(t.is_alive() and t.name == "googleTtsForNvda.audioConsumer" for t in threading.enumerate())
-        )
+            speakThread.join(timeout=1.0)
+            competingThread.join(timeout=1.0)
+            self.assertTrue(competingDone.wait(timeout=1.0))
+            self.assertFalse(speakThread.is_alive())
+            self.assertFalse(competingThread.is_alive())
+            self.assertLess(ctrlElapsed, 0.25)
+            self.assertEqual([], workerExc)
+            self.assertEqual(1, concMax)
+            self.assertNotIn("idle", opEvents)
+            self.assertGreaterEqual(opEvents.count("stop"), 1)
+            self.assertEqual(["feed-enter", "pause-True", "pause-False"], [e for e in opEvents if e != "stop"])
+            self.assertEqual("feed-enter", opEvents[0])
+            # Ensure consumerThread inside _speak_text exited before returning.
+            self.assertFalse(
+                any(t.is_alive() and t.name == "googleTtsForNvda.audioConsumer" for t in threading.enumerate())
+            )
+        finally:
+            cancelDriver.cancel()
+            speakThread.join(timeout=1.0)
+            if competingThread is not None:
+                competingThread.join(timeout=1.0)
 
     def test_wasm_timepoint_sample_splitting_waveplayer_ondone_and_checkpoint_cache(self) -> None:
         """Verify WASM sample-offset splits, WavePlayer.feed(onDone=...), cancel gating, and checkpoint caching."""
@@ -4515,7 +4784,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         self.assertIn("DEBUGWARNING", dwLogs.output[0])
         self.assertIn("fallback warning", dwLogs.output[0])
 
-        # 3. uiUtils.open_web_url works cleanly under NVDA's strict Logger.exception signature (no *args).
+        # 3. uiUtils.open_web_url works under NVDA's Logger.exception signature (no *args).
         class _StrictOpenUrlLogger:
             def __init__(self) -> None:
                 self.warnings: list[str] = []
@@ -4690,6 +4959,8 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             fakeSayAll.initialize()
             self.assertIs(firstSpeak, swpObj.speak)
             self.assertIs(firstSwp, swpObj.speakWithoutPauses)
+            self.assertTrue(swpObj.speakWithoutPauses(["Hi"]))
+            self.assertEqual([["Hi"]], swpCalls)
         finally:
             plugin._unpatch_auto_language_voice_dictionary()
             plugin.sayAllModule = origSayAllAttr
@@ -4818,6 +5089,831 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 speechDictMod.types = origTypes
             elif hasattr(speechDictMod, "types"):
                 delattr(speechDictMod, "types")
+
+    def test_lang_change_reset_math_grapheme_process_text_error_and_2024_fallback(self) -> None:
+        plugin = self.pluginMod
+        cmds = self.stubs["speech.commands"]
+        speechMod = self.stubs["speech.speech"]
+        extensionsMod = self.stubs["speech.extensions"]
+
+        # 1. _google_lang_change_command(None) must emit LangChangeCommand(None), not LangChangeCommand("en").
+        resetCmd = plugin._google_lang_change_command(None)
+        self.assertIsInstance(resetCmd, cmds.LangChangeCommand)
+        self.assertIsNone(resetCmd.lang)
+
+        # 2. Mathematical Alphanumeric single grapheme routes to Greek candidate via normalization.
+        fakeSynth = self._make_auto_synth(
+            plugin,
+            _auto_language_candidates=lambda: ["en-US", "el-GR"],
+            _auto_language_preferred=lambda candidates, fallback: "en-US",
+        )
+        with self._auto_profile_env(
+            synth=fakeSynth,
+            pluginConf={
+                plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
+                plugin.CONFIG_AUTO_LANGUAGE_CANDIDATES: "en-US,el-GR",
+                plugin.CONFIG_AUTO_LANGUAGE_PROFILES: (
+                    '{"en-US": {"enabled": true, "voice": "en1"}, "el-GR": {"enabled": true, "voice": "el1"}}'
+                ),
+                plugin.CONFIG_AUTO_LANGUAGE_PREFERRED: "en-US",
+            },
+            patchHooks=False,
+        ):
+            filtered = plugin._filter_auto_language_speech_sequence(["\U0001d6fc"])
+            langCmds = [x for x in filtered if isinstance(x, cmds.LangChangeCommand)]
+            self.assertEqual(["el_GR"], [c.lang for c in langCmds])
+            self.assertIn("α", filtered)
+
+        # 3. process_text_with_auto_voice_dictionary invokes originalProcessText only ONCE if it raises.
+        processCalls: list[tuple[Any, Any]] = []
+
+        def failing_process_text(locale: Any, text: Any, *args: Any, **kwargs: Any) -> str:
+            processCalls.append((locale, text))
+            raise RuntimeError("boom in original processText")
+
+        with (
+            self._auto_profile_env(
+                synth=fakeSynth,
+                pluginConf={plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True},
+                processTextFn=failing_process_text,
+            ),
+            self.assertRaisesRegex(RuntimeError, "boom in original processText"),
+        ):
+            speechMod.processText("en_US", "hello")
+        self.assertEqual(1, len(processCalls))
+
+        # 4. NVDA 2024.1 speak() fallback (no filter_speechSequence) emits _GoogleTtsProfileLangCommand.
+        capturedSeqs: list[list[Any]] = []
+        hadFilterAttr = hasattr(extensionsMod, "filter_speechSequence")
+        origFilter = getattr(extensionsMod, "filter_speechSequence", None)
+        try:
+            if hadFilterAttr:
+                delattr(extensionsMod, "filter_speechSequence")
+            with self._auto_profile_env(
+                synth=fakeSynth,
+                pluginConf={
+                    plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
+                    plugin.CONFIG_AUTO_LANGUAGE_CANDIDATES: "en-US,el-GR",
+                    plugin.CONFIG_AUTO_LANGUAGE_PROFILES: (
+                        '{"en-US": {"enabled": true, "voice": "en1"}, "el-GR": {"enabled": true, "voice": "el1"}}'
+                    ),
+                    plugin.CONFIG_AUTO_LANGUAGE_PREFERRED: "en-US",
+                },
+                speakFn=lambda seq, *a, **kw: capturedSeqs.append(list(seq)),
+            ):
+                speechMod.speak(["Hello world"])
+            self.assertEqual(1, len(capturedSeqs))
+            self.assertTrue(
+                any(isinstance(x, plugin._GoogleTtsProfileLangCommand) for x in capturedSeqs[0]),
+                capturedSeqs[0],
+            )
+        finally:
+            if hadFilterAttr:
+                extensionsMod.filter_speechSequence = origFilter
+
+    def test_settings_profile_case_migration_chinese_candidates_secure_url_and_dialog_guards(self) -> None:
+        settingsMod = self.pluginMod.settings
+        voiceManagerMod = self.pluginMod.voiceManager
+        updateGuiMod = self.pluginMod.updateGui
+        uiUtils = self.pluginMod.uiUtils
+        langUtils = self.synthMod.language_utils
+        wxMod = self.stubs["wx"]
+        globalVars = self.stubs["globalVars"]
+
+        # 1. Case-variant profile keys are removed during migration and preferred lookup is case-insensitive.
+        panel = settingsMod.GoogleTtsSettingsPanel.__new__(settingsMod.GoogleTtsSettingsPanel)
+        panel._languageValues = ["en-US", "vi-VN"]
+        panel._savedAutoLanguageCandidates = ["en-us", "vi-vn"]
+        panel._savedAutoLanguagePreferred = "vi-vn"
+        panel._preferredLanguageValues = ["en-US", "vi-VN"]
+        panel._autoLanguageProfiles = {"en-us": {"enabled": True, "voice": "en1", "rate": 72}}
+        panel._speechDefaults = {
+            "voice": "en1",
+            "rate": 50,
+            "rateBoost": False,
+            "pitch": 50,
+            "volume": 100,
+            "capPitchChange": 30,
+            "sayCapForCapitals": False,
+            "beepForCapitals": False,
+            "useSpellingFunctionality": True,
+        }
+        panel._valid_profile_variant = lambda lang, voice: str(voice or f"{lang}-v1")
+        panel._ensure_auto_language_profiles()
+        self.assertIn("en-US", panel._autoLanguageProfiles)
+        self.assertNotIn("en-us", panel._autoLanguageProfiles)
+        self.assertEqual(72, panel._autoLanguageProfiles["en-US"]["rate"])
+
+        selectedIndices: list[int] = []
+        panel.preferredLanguageChoice = SimpleNamespace(SetSelection=lambda idx: selectedIndices.append(idx))
+        panel._select_preferred_auto_language()
+        self.assertEqual([1], selectedIndices)
+
+        # 2. SynthDriver._auto_language_candidate_for_language routes zh-HK -> yue-HK and zh-TW -> cmn-TW.
+        driver = self.synthMod.SynthDriver.__new__(self.synthMod.SynthDriver)
+        self.assertEqual("yue-HK", driver._auto_language_candidate_for_language("zh-HK", ["cmn-CN", "yue-HK"]))
+        self.assertEqual("cmn-TW", driver._auto_language_candidate_for_language("zh-TW", ["cmn-CN", "cmn-TW"]))
+
+        # 3. VoiceManagerDialog.__init__ calls VoiceCatalog.load() before super().__init__ (no leaked dialog).
+        superInitCalled: list[bool] = []
+        origDialogInit = voiceManagerMod.nvdaControls.DPIScaledDialog.__init__
+        origCatalogLoad = voiceManagerMod.VoiceCatalog.load
+        try:
+            voiceManagerMod.nvdaControls.DPIScaledDialog.__init__ = lambda self, *a, **kw: superInitCalled.append(True)
+            voiceManagerMod.VoiceCatalog.load = classmethod(
+                lambda cls: (_ for _ in ()).throw(RuntimeError("bad catalog"))
+            )
+            with self.assertRaisesRegex(RuntimeError, "bad catalog"):
+                voiceManagerMod.VoiceManagerDialog(object(), lambda _dlg: None)
+            self.assertEqual([], superInitCalled)
+        finally:
+            voiceManagerMod.nvdaControls.DPIScaledDialog.__init__ = origDialogInit
+            voiceManagerMod.VoiceCatalog.load = origCatalogLoad
+
+        # 4. _UpdateDownloadDialog._on_close ends modal on non-vetoable close event.
+        dlDlg = updateGuiMod._UpdateDownloadDialog.__new__(updateGuiMod._UpdateDownloadDialog)
+        dlDlg._finished = False
+        cancelled: list[bool] = []
+        endedWith: list[int] = []
+        dlDlg._cancel_download = lambda: cancelled.append(True)
+        dlDlg.IsModal = lambda: True
+        dlDlg.EndModal = lambda code: endedWith.append(code)
+        evt = SimpleNamespace(CanVeto=lambda: False, Veto=lambda: None, Skip=lambda: None)
+        dlDlg._on_close(evt)
+        self.assertEqual([True], cancelled)
+        self.assertEqual([wxMod.ID_CANCEL], endedWith)
+
+        # 5. _UpdateCheckController._finish_download shows error box BEFORE calling _finish_update_check().
+        events: list[str] = []
+        ctrl = updateGuiMod._UpdateCheckController("manual")
+        origMsgBox = updateGuiMod._message_box
+        origFinish = updateGuiMod._finish_update_check
+        origRemoveManifest = updateGuiMod.updater.remove_update_manifest
+
+        def _record_msgbox(*_args: Any, **_kwargs: Any) -> int:
+            events.append("msgbox")
+            return int(wxMod.ID_OK)
+
+        try:
+            updateGuiMod.updater.remove_update_manifest = lambda _r: None
+            updateGuiMod._message_box = _record_msgbox
+            updateGuiMod._finish_update_check = lambda: events.append("finish")
+            ctrl._finish_download(RuntimeError("net fail"), SimpleNamespace(), object())
+            self.assertEqual(["msgbox", "finish"], events)
+        finally:
+            updateGuiMod._message_box = origMsgBox
+            updateGuiMod._finish_update_check = origFinish
+            updateGuiMod.updater.remove_update_manifest = origRemoveManifest
+
+        # 6. uiUtils.open_web_url refuses to open URLs in NVDA secure mode.
+        origSecure = getattr(globalVars.appArgs, "secure", False)
+        origWebOpen = uiUtils.webbrowser.open
+        openedUrls: list[str] = []
+
+        def _record_web_open(url: str, *_args: Any, **_kwargs: Any) -> bool:
+            openedUrls.append(url)
+            return True
+
+        try:
+            globalVars.appArgs.secure = True
+            uiUtils.webbrowser.open = _record_web_open
+            uiUtils.open_web_url("https://example.com")
+            self.assertEqual([], openedUrls)
+        finally:
+            globalVars.appArgs.secure = origSecure
+            uiUtils.webbrowser.open = origWebOpen
+
+        # 7. show_message_box keeps YES default focus when YES_NO | CANCEL_DEFAULT is passed without wx.CANCEL.
+        from enum import Enum, IntEnum
+
+        class _FakeBtn:
+            def __init__(self, name: str, defaultFocus: bool = True) -> None:
+                self.name = name
+                self.defaultFocus = defaultFocus
+
+            def _replace(self, *, defaultFocus: bool = False) -> _FakeBtn:
+                return _FakeBtn(self.name, defaultFocus)
+
+        class _FakeDialogType(Enum):
+            STANDARD = 1
+            WARNING = 2
+            ERROR = 3
+
+        class _FakeReturnCode(IntEnum):
+            OK = 5100
+            CANCEL = 5101
+            YES = 5103
+            NO = 5104
+
+        defaultButtons = SimpleNamespace(
+            YES=_FakeBtn("YES", True),
+            NO=_FakeBtn("NO", False),
+            OK=_FakeBtn("OK", True),
+            CANCEL=_FakeBtn("CANCEL", False),
+        )
+        capturedButtons: list[Any] = []
+
+        class _FakeMessageDialog:
+            def __init__(self, parent: Any, message: str, *, title: str, dialogType: Any, buttons: Any) -> None:
+                capturedButtons.extend(buttons or [])
+
+            def ShowModal(self) -> int:
+                return int(_FakeReturnCode.YES)
+
+        guiMod = self.stubs["gui"]
+        origGuiMsg = getattr(guiMod, "message", None)
+        origWxCancelDefault = getattr(wxMod, "CANCEL_DEFAULT", None)
+        fakeCore = ModuleType("core")
+        fakeCore._hasShutdownBeenTriggered = False  # type: ignore[attr-defined]
+        try:
+            wxMod.CANCEL_DEFAULT = 256
+            fakeMsgMod = SimpleNamespace(
+                MessageDialog=_FakeMessageDialog,
+                DialogType=_FakeDialogType,
+                DefaultButton=defaultButtons,
+                ReturnCode=_FakeReturnCode,
+                messageBox=getattr(guiMod, "messageBox", None),
+            )
+            guiMod.message = fakeMsgMod
+            with mock.patch.dict(sys.modules, {"gui": guiMod, "gui.message": fakeMsgMod, "core": fakeCore}):
+                langUtils.show_message_box(
+                    "Confirm?",
+                    "Title",
+                    wxMod.YES | wxMod.NO | wxMod.CANCEL_DEFAULT,
+                    None,
+                )
+            yesButtons = [b for b in capturedButtons if b.name == "YES"]
+            self.assertEqual(1, len(yesButtons))
+            self.assertTrue(yesButtons[0].defaultFocus)
+        finally:
+            if origGuiMsg is None:
+                if hasattr(guiMod, "message"):
+                    delattr(guiMod, "message")
+            else:
+                guiMod.message = origGuiMsg
+            if origWxCancelDefault is None and hasattr(wxMod, "CANCEL_DEFAULT"):
+                delattr(wxMod, "CANCEL_DEFAULT")
+            elif origWxCancelDefault is not None:
+                wxMod.CANCEL_DEFAULT = origWxCancelDefault
+
+    def test_nvda_settings_ring_config_spec_param_command_and_internal_set_synth(self) -> None:
+        plugin = self.pluginMod
+        synthDriverHandler = self.stubs["synthDriverHandler"]
+        globalVars = self.stubs["globalVars"]
+        cmds = self.stubs["speech.commands"]
+        driver = self._make_real_driver()
+
+        # 1. Settings ring always has an eligible setting and valid ring-relative index under auto-language ON/OFF,
+        #    and loadSettings() refreshes settingsRing when auto-language flips across a profile switch.
+        ringUpdates: list[Any] = []
+        origRing = getattr(globalVars, "settingsRing", None)
+        try:
+            globalVars.settingsRing = SimpleNamespace(updateSupportedSettings=ringUpdates.append)
+            with self._patched_conf() as conf:
+                conf[plugin.CONFIG_SECTION] = {plugin.CONFIG_AUTO_LANGUAGE_DETECTION: False}
+                ringOff = [s for s in driver.supportedSettings if getattr(s, "availableInSettingsRing", False)]
+                idxOff = driver._get_initialSettingsRingSetting()
+                self.assertIsNotNone(idxOff)
+                self.assertEqual("rate", ringOff[idxOff].id)
+                driver._lastAutoLanguageMode = False
+
+                conf[plugin.CONFIG_SECTION] = {plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True}
+                ringOn = [s for s in driver.supportedSettings if getattr(s, "availableInSettingsRing", False)]
+                self.assertEqual(["pauseMode"], [s.id for s in ringOn])
+                idxOn = driver._get_initialSettingsRingSetting()
+                self.assertEqual(0, idxOn)
+                self.assertEqual("pauseMode", ringOn[idxOn].id)
+
+                # 2. getConfigSpec() includes all standard settings even while auto-language is ON,
+                #    and _ensure_config_compat() updates synthConfig.spec and evicts stale _cache entries.
+                spec = driver.getConfigSpec()
+                for expectedKey in ("voice", "variant", "rate", "rateBoost", "pitch", "volume", "pauseMode"):
+                    self.assertIn(expectedKey, spec)
+
+                class _SpecSection(dict[str, Any]):
+                    def __init__(self) -> None:
+                        super().__init__(voice="en-US", variant="en1", rate="50", pauseMode="0")
+                        self.spec = {"pauseMode": "string(default=0)"}
+                        self._cache = {"rate": "50", "pauseMode": "0"}
+
+                sec = _SpecSection()
+                conf["speech"] = {driver.name: sec}
+                driver.loadSettings(onlyChanged=True)
+                self.assertIn("rate", sec.spec)
+                self.assertNotIn("rate", sec._cache)
+                self.assertEqual([driver], ringUpdates)
+        finally:
+            globalVars.settingsRing = origRing
+
+        # 3. GoogleTtsProfileLangCommand subclasses SynthParamCommand with isDefault, is in supportedCommands,
+        #    and is stripped by _filter_auto_language_speech_sequence when inactive, disabled, or single-profile.
+        cmd_en = self.synthMod.language_detector.GoogleTtsProfileLangCommand("en-US")
+        cmd_reset = self.synthMod.language_detector.GoogleTtsProfileLangCommand(None)
+        self.assertIsInstance(cmd_en, cmds.SynthParamCommand)
+        self.assertFalse(cmd_en.isDefault)
+        self.assertTrue(cmd_reset.isDefault)
+        self.assertIn(self.synthMod.language_detector.GoogleTtsProfileLangCommand, driver.supportedCommands)
+
+        seq = [cmd_en, "Hello", cmd_reset]
+        origGetSynth = synthDriverHandler.getSynth
+        try:
+            synthDriverHandler.getSynth = lambda: SimpleNamespace(name="otherSynth")
+            self.assertEqual(["Hello"], plugin._filter_auto_language_speech_sequence(seq))
+
+            synthDriverHandler.getSynth = lambda: driver
+            with self._patched_conf(**{plugin.CONFIG_SECTION: {plugin.CONFIG_AUTO_LANGUAGE_DETECTION: False}}):
+                self.assertEqual(["Hello"], plugin._filter_auto_language_speech_sequence(seq))
+            with self._patched_conf(
+                **{
+                    plugin.CONFIG_SECTION: {
+                        plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
+                        plugin.CONFIG_AUTO_LANGUAGE_PROFILES: '{"en-US": {"enabled": true, "voice": "en1"}}',
+                    }
+                }
+            ):
+                self.assertEqual(["Hello"], plugin._filter_auto_language_speech_sequence(seq))
+        finally:
+            synthDriverHandler.getSynth = origGetSynth
+
+        # 4. _patch_synth_selection wraps synthDriverHandler._setSynth without double-prompting on setSynth->_setSynth,
+        #    and prompts when _setSynth("googleTtsForNvda") is called directly (e.g. handlePostConfigProfileSwitch).
+        origSetSynth = synthDriverHandler.setSynth
+        origInternalSetSynth = getattr(synthDriverHandler, "_setSynth", None)
+        prompts: list[str] = []
+        internalCalls: list[str] = []
+
+        def fake_internal_set_synth(name: str, *, _leftToTry: Any = None) -> bool:
+            internalCalls.append(name)
+            return True
+
+        def fake_set_synth(name: str, isFallback: bool = False, *, _leftToTry: Any = None) -> bool:
+            return synthDriverHandler._setSynth(name, _leftToTry=_leftToTry)
+
+        origGetSynth2 = synthDriverHandler.getSynth
+        try:
+            plugin._unpatch_synth_selection()
+            synthDriverHandler.getSynth = lambda: SimpleNamespace(name="otherSynth")
+            synthDriverHandler.setSynth = fake_set_synth
+            synthDriverHandler._setSynth = fake_internal_set_synth
+            plugin._patch_synth_selection()
+            with (
+                mock.patch.object(plugin, "edge_webview2_blocks_effective_runtime", return_value=False),
+                mock.patch.object(plugin, "_google_tts_voice_status", return_value="missing"),
+                mock.patch.object(
+                    plugin, "show_missing_voices_prompt", side_effect=lambda *_a, **_k: prompts.append("missing")
+                ),
+            ):
+                self.assertFalse(synthDriverHandler._setSynth(plugin.SYNTH_NAME))
+                self.assertEqual(["missing"], prompts)
+                self.assertEqual([], internalCalls)
+                # When getSynth() is None (no active synth yet, e.g. startup/fallback), selection must not block.
+                synthDriverHandler.getSynth = lambda: None
+                self.assertTrue(synthDriverHandler._setSynth(plugin.SYNTH_NAME))
+                self.assertEqual([plugin.SYNTH_NAME], internalCalls)
+            internalCalls.clear()
+            synthDriverHandler.getSynth = lambda: SimpleNamespace(name="otherSynth")
+            with (
+                mock.patch.object(plugin, "edge_webview2_blocks_effective_runtime", return_value=False),
+                mock.patch.object(plugin, "_google_tts_voice_status", return_value="ready"),
+            ):
+                self.assertTrue(synthDriverHandler.setSynth(plugin.SYNTH_NAME))
+                self.assertEqual([plugin.SYNTH_NAME], internalCalls)
+        finally:
+            plugin._unpatch_synth_selection()
+            synthDriverHandler.getSynth = origGetSynth2
+            synthDriverHandler.setSynth = origSetSynth
+            if origInternalSetSynth is None:
+                if hasattr(synthDriverHandler, "_setSynth"):
+                    delattr(synthDriverHandler, "_setSynth")
+            else:
+                synthDriverHandler._setSynth = origInternalSetSynth
+
+    def test_word_only_mode2_pauses_mode0_lead_cache_leading_index_sync_and_stranded_callbacks(self) -> None:
+        cmds = self.stubs["speech.commands"]
+        mode0 = self.synthMod._PAUSE_MODE_DO_NOT_SHORTEN
+        mode1 = self.synthMod._PAUSE_MODE_SHORTEN_END_ONLY
+        mode2 = self.synthMod._PAUSE_MODE_SHORTEN_ALL
+        audible = b"\x00\x05" * 960  # 40ms @ 24kHz
+        lead45ms = b"\x00\x00" * 1080  # 45ms
+        longClosure = b"\x00\x00" * 2400  # 100ms
+        intraWord25ms = b"\x00\x00" * 600  # 25ms (< 45ms trigger)
+        commaPause = b"\x00\x00" * 4800  # 200ms
+        trail150ms = b"\x00\x00" * 3600  # 150ms
+
+        # 1. Word-only WASM timepoints in Mode 2 shorten comma pause while keeping stop closures.
+        outChunks: list[bytes] = []
+
+        def word_only_bridge(
+            text: str,
+            options: dict[str, Any],
+            onAudio: Any,
+            cancelEvent: threading.Event,
+            *,
+            onMark: Any = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            if onMark is not None:
+                onMark(0, 1080)  # "Alpha"
+                onMark(6, 4440)  # "beta" (after 1080 lead + 960 audible + 2400 closure)
+                onMark(12, 11760)  # "gamma" (after 960 + 600 intra + 960 + 4800 comma)
+            for chunk in (
+                lead45ms,
+                audible,
+                longClosure,
+                audible,
+                intraWord25ms,
+                audible,
+                commaPause,
+                audible,
+                trail150ms,
+            ):
+                onAudio(chunk)
+            return {"success": True, "done": True, "segmentEnds": 0}
+
+        driver = self._make_real_driver(
+            bridgeSpeak=word_only_bridge,
+            player=self._make_fake_player(feed=outChunks.append),
+        )
+        opts = driver._speech_options(50, 50, 100, "en1", False)
+        driver._speak_text("Alpha beta, gamma.", opts, threading.Event(), pauseShorteningMode=mode2)
+        expectedLen = (
+            480
+            + len(audible)
+            + len(longClosure)
+            + len(audible)
+            + len(intraWord25ms)
+            + len(audible)
+            + 480
+            + len(audible)
+            + 480
+        )
+        self.assertEqual(expectedLen, len(b"".join(outChunks)))
+
+        # 2. Mode 0 with BreakCommand keeps full leading silence on "Hello" and does not collide with Mode 1 cache.
+        m0Chunks: list[bytes] = []
+        m1Chunks: list[bytes] = []
+        activeSink = m0Chunks
+
+        def simple_bridge(
+            text: str,
+            options: dict[str, Any],
+            onAudio: Any,
+            cancelEvent: threading.Event,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            onAudio(lead45ms)
+            onAudio(audible)
+            onAudio(trail150ms)
+            return {"success": True, "done": True, "segmentEnds": 0}
+
+        leadDriver = self._make_real_driver(
+            bridgeSpeak=simple_bridge,
+            player=self._make_fake_player(feed=lambda pcm: activeSink.append(pcm)),
+        )
+        with self._patched_conf(
+            **{self.pluginMod.CONFIG_SECTION: {self.pluginMod.CONFIG_AUTO_LANGUAGE_DETECTION: False}}
+        ):
+            leadDriver._speak_worker(
+                ["Hello", cmds.BreakCommand(100)], "en1", 50, False, 50, 100, mode0, threading.Event()
+            )
+            activeSink = m1Chunks
+            leadDriver._speak_worker(["Hello"], "en1", 50, False, 50, 100, mode1, threading.Event())
+        # Mode 0 keeps 45ms lead (2160B) + 40ms audible (1920B) + 20ms trimmed EOU (960B) + rate-scaled 100ms break.
+        expectedBreakMs = int(100 * self.synthMod._break_rate_factor(50))
+        expectedBreakBytes = int(self.synthMod.SAMPLE_RATE * expectedBreakMs / 1000) * 2
+        self.assertEqual(len(lead45ms) + len(audible) + 960 + expectedBreakBytes, len(b"".join(m0Chunks)))
+        # Mode 1 trims 45ms lead to 20ms (960B) + 40ms audible (1920B) + 20ms EOU (960B) (distinct cache entry!).
+        self.assertEqual(960 + len(audible) + 960, len(b"".join(m1Chunks)))
+
+        # 3. Non-initial leading IndexCommand synchronizes WavePlayer before firing synthIndexReached.
+        events: list[tuple[str, Any]] = []
+        syncDriver = self._make_real_driver(
+            bridgeSpeak=simple_bridge,
+            player=self._make_fake_player(
+                feed=lambda pcm: events.append(("feed", len(pcm))),
+                sync=lambda: events.append(("sync", None)),
+                idle=lambda: events.append(("idle", None)),
+            ),
+        )
+        origIdxNotify = self.synthMod.synthIndexReached.notify
+        try:
+            self.synthMod.synthIndexReached.notify = lambda synth=None, index=None: events.append(("index", index))
+            with self._patched_conf(
+                **{self.pluginMod.CONFIG_SECTION: {self.pluginMod.CONFIG_AUTO_LANGUAGE_DETECTION: False}}
+            ):
+                syncDriver._speak_worker(
+                    ["Hello", cmds.BreakCommand(100), cmds.IndexCommand(2), "world"],
+                    "en1",
+                    50,
+                    False,
+                    50,
+                    100,
+                    mode0,
+                    threading.Event(),
+                )
+            idxPos = events.index(("index", 2))
+            self.assertEqual(("sync", None), events[idxPos - 1])
+
+            # 4. Stranded WavePlayer.feed(onDone=...) callbacks flush on _recreate_wave_player and _finish_request_audio.
+            events.clear()
+            stalePlayer = SimpleNamespace(
+                feed=lambda pcm, onDone=None: None,  # intentionally drops onDone (simulating swallowed OSError)
+                sync=lambda: None,
+                idle=lambda: None,
+                close=lambda: None,
+                pause=lambda _sw: None,
+            )
+            cbDriver = self._make_real_driver(player=stalePlayer)
+            disp1 = self.synthMod._SyncedIndexDispatcher(cbDriver, threading.Event())
+            disp1.feed(b"\x01\x02" * 64, [11])
+            self.assertEqual([], events)
+            cbDriver._finish_request_audio()
+            self.assertEqual([("index", 11)], events)
+
+            events.clear()
+            disp2 = self.synthMod._SyncedIndexDispatcher(cbDriver, threading.Event())
+            disp2.feed(b"\x01\x02" * 64, [22])
+            with mock.patch.object(
+                cbDriver, "_open_wave_player", return_value=SimpleNamespace(close=lambda: None, pause=lambda _s: None)
+            ):
+                cbDriver._recreate_wave_player("default")
+            self.assertEqual([("index", 22)], events)
+        finally:
+            self.synthMod.synthIndexReached.notify = origIdxNotify
+
+    def test_sync_player_flushes_callbacks_load_settings_hydration_and_ui_modal_guards(self) -> None:
+        plugin = self.pluginMod
+        uiUtils = plugin.uiUtils
+        updateGui = plugin.updateGui
+        settingsMod = plugin.settings
+        vmMod = plugin.voiceManager
+        globalVars = self.stubs["globalVars"]
+        guiMod = self.stubs["gui"]
+        uiMod = self.stubs["ui"]
+        synthDriverHandler = self.stubs["synthDriverHandler"]
+
+        # 1. _sync_player() flushes stranded _pendingFeedCallbacks even if WavePlayer dropped onDone.
+        events: list[int] = []
+        stalePlayer = SimpleNamespace(
+            feed=lambda pcm, onDone=None: None,
+            sync=lambda: None,
+            idle=lambda: None,
+            close=lambda: None,
+            pause=lambda _sw: None,
+        )
+        driver = self._make_real_driver(player=stalePlayer)
+        origIdxNotify = self.synthMod.synthIndexReached.notify
+        try:
+            self.synthMod.synthIndexReached.notify = lambda synth=None, index=None: events.append(index)
+            disp = self.synthMod._SyncedIndexDispatcher(driver, threading.Event())
+            disp.feed(b"\x01\x02" * 32, [42])
+            self.assertEqual([], events)
+            driver._sync_player()
+            self.assertEqual([42], events)
+        finally:
+            self.synthMod.synthIndexReached.notify = origIdxNotify
+
+        # 2. loadSettings() hydrates hidden standard settings in auto-language mode and refreshes mismatched ring.
+        ringUpdates: list[Any] = []
+        origRing = getattr(globalVars, "settingsRing", None)
+        try:
+            globalVars.settingsRing = SimpleNamespace(
+                settings=[SimpleNamespace(setting=SimpleNamespace(id="rate"))],
+                updateSupportedSettings=lambda s: ringUpdates.append(s),
+            )
+            with self._patched_conf(
+                **{
+                    plugin.CONFIG_SECTION: {
+                        plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
+                        plugin.CONFIG_AUTO_LANGUAGE_PROFILES: '{"en-US": {"enabled": true, "voice": "en1"}, "vi-VN": {"enabled": true, "voice": "vi1"}}',
+                    },
+                    "speech": {
+                        driver.name: {
+                            "voice": "en-US",
+                            "variant": "en2",
+                            "rate": 65,
+                            "rateBoost": True,
+                            "pitch": 55,
+                            "volume": 80,
+                            "pauseMode": "0",
+                        }
+                    },
+                }
+            ):
+                driver._lastAutoLanguageMode = True
+                driver.loadSettings(onlyChanged=False)
+                self.assertEqual(65, driver._rate)
+                self.assertTrue(driver._rateBoost)
+                self.assertEqual(55, driver._pitch)
+                self.assertEqual(80, driver._volume)
+                self.assertEqual([driver], ringUpdates)
+        finally:
+            globalVars.settingsRing = origRing
+
+        # 3. uiUtils.display_dialog_as_modal() delegates to gui.message.displayDialogAsModal with ShowModal fallback.
+        modalCalls: list[Any] = []
+        fakeDlg = SimpleNamespace(ShowModal=lambda: 777)
+
+        def _fake_display_modal(dlg: Any) -> int:
+            modalCalls.append(dlg)
+            return 5100
+
+        fakeMsgMod = SimpleNamespace(displayDialogAsModal=_fake_display_modal)
+        with mock.patch.dict(sys.modules, {"gui.message": fakeMsgMod}):
+            self.assertEqual(5100, uiUtils.display_dialog_as_modal(fakeDlg))
+        self.assertEqual([fakeDlg], modalCalls)
+        with mock.patch.dict(sys.modules, {"gui.message": SimpleNamespace()}):
+            self.assertEqual(777, uiUtils.display_dialog_as_modal(fakeDlg))
+
+        # 4. notify_modal_dialog_blocked announces NVDA's MODAL_DIALOG_OPEN translatedMessage.
+        uiMsgs: list[str] = []
+        origUiMsg = uiMod.message
+        fakeBlockAction = SimpleNamespace(
+            Context=SimpleNamespace(MODAL_DIALOG_OPEN=SimpleNamespace(translatedMessage="Modal open!"))
+        )
+        origBlockAction = getattr(guiMod, "blockAction", None)
+        try:
+            uiMod.message = uiMsgs.append
+            guiMod.blockAction = fakeBlockAction
+            uiUtils.notify_modal_dialog_blocked()
+            self.assertEqual(["Modal open!"], uiMsgs)
+        finally:
+            uiMod.message = origUiMsg
+            guiMod.blockAction = origBlockAction
+
+        # 5. _open_voice_manager blocks when modal dialog is open and notifies user.
+        with (
+            mock.patch.object(plugin, "is_secure_mode", return_value=False),
+            mock.patch.object(plugin, "is_modal_dialog_open", return_value=True),
+            mock.patch.object(plugin, "notify_modal_dialog_blocked") as notifyMock,
+            mock.patch.object(plugin, "VoiceManagerDialog", side_effect=AssertionError("should not open")),
+        ):
+            plugin._open_voice_manager()
+        notifyMock.assert_called_once()
+
+        # 6. updateGui persists autoUpdateCheck to both conf and profiles[0], skips Store startup check, and releases lock on error.
+        baseProfile: dict[str, Any] = {plugin.CONFIG_SECTION: {}}
+        activeSection: dict[str, Any] = {}
+        fakeConf = FakeConf({plugin.CONFIG_SECTION: activeSection})
+        fakeConf.profiles = [baseProfile]  # type: ignore[attr-defined]
+        fakeConfigMod = SimpleNamespace(conf=fakeConf)
+        with (
+            mock.patch.object(updateGui, "config", fakeConfigMod),
+            mock.patch.object(self.synthMod.bridge, "config", fakeConfigMod),
+        ):
+            updateGui.set_automatic_update_check_enabled(False)
+        self.assertIs(False, activeSection[updateGui.CONFIG_AUTO_UPDATE_CHECK])
+        self.assertIs(False, baseProfile[plugin.CONFIG_SECTION][updateGui.CONFIG_AUTO_UPDATE_CHECK])
+
+        with (
+            mock.patch.object(updateGui, "is_secure_mode", return_value=False),
+            mock.patch.object(updateGui, "automatic_update_check_enabled", return_value=True),
+            mock.patch.object(updateGui, "is_windows_store_nvda", return_value=True),
+            mock.patch.object(updateGui, "_UpdateCheckController") as controllerMock,
+        ):
+            self.assertFalse(updateGui.start_automatic_update_check())
+        controllerMock.assert_not_called()
+
+        with updateGui._updateCheckLock:
+            updateGui._updateCheckInProgress = True
+            updateGui._updateCheckMode = updateGui._CHECK_MODE_MANUAL
+        dummyInfo = updateGui.updater.UpdateInfo(
+            version="1.0",
+            url="https://example.invalid/addon.nvda-addon",
+            size=10,
+            sha256="0" * 64,
+            minimumNVDAVersion="2024.1",
+            lastTestedNVDAVersion="2026.1",
+            releaseNotes="",
+        )
+        upToDateResult = updateGui.updater.UpdateCheckResult(
+            currentVersion="1.0",
+            update=dummyInfo,
+            available=False,
+            manifestPath=Path("unused.json"),
+        )
+        with (
+            mock.patch.object(updateGui.updater, "remove_update_manifest"),
+            mock.patch.object(updateGui, "_message_box", side_effect=RuntimeError("dialog boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            updateGui._UpdateCheckController(updateGui._CHECK_MODE_MANUAL)._finish_check(upToDateResult)
+        self.assertFalse(updateGui.update_check_in_progress())
+
+        # 7. _UpdateDownloadDialog._cancel_download shifts focus to statusText before disabling focused cancelButton.
+        focusLog: list[str] = []
+        dlDlg = updateGui._UpdateDownloadDialog.__new__(updateGui._UpdateDownloadDialog)
+        dlDlg.cancelEvent = threading.Event()
+        dlDlg._activeResponse = None
+        dlDlg._finished = False
+        dlDlg._responseLock = threading.Lock()
+        dlDlg.statusText = SimpleNamespace(
+            SetValue=lambda _v: None,
+            SetFocus=lambda: focusLog.append("statusFocus"),
+        )
+        dlDlg.cancelButton = SimpleNamespace(
+            HasFocus=lambda: True,
+            Enable=lambda enabled: focusLog.append(f"cancelEnable:{enabled}"),
+        )
+        dlDlg._set_status = lambda _msg, **_kw: None
+        dlDlg._cancel_download(quiet=False)
+        self.assertEqual(["statusFocus", "cancelEnable:False"], focusLog)
+
+        # 8. VoiceManagerDialog.on_remove_selected is ignored when busy or closing.
+        vmBusy = vmMod.VoiceManagerDialog.__new__(vmMod.VoiceManagerDialog)
+        vmBusy.isBusy = True
+        vmBusy._closing = False
+        vmBusy._pendingRemoveAfterSynthSwitch = None
+        vmBusy._checked_packages = mock.MagicMock(side_effect=AssertionError("should not inspect list while busy"))
+        vmBusy.on_remove_selected(None)  # type: ignore[arg-type]
+
+        # 9. GoogleTtsSettingsPanel Apply -> OK preserves pending runtime change and onPanelActivated resyncs external change.
+        panel = settingsMod.GoogleTtsSettingsPanel.__new__(settingsMod.GoogleTtsSettingsPanel)
+        panel._savedRuntime = "chrome"
+        panel._runtimeRevertedForPendingChange = False
+        panel._runtimeValues = ("chrome", "edge")
+        panel._runtimeIndex = 1
+        panel._availability = {"chrome": True, "edge": True}
+        panel._browserExecutableAvailability = {"chrome": True, "edge": True}
+        panel._edgeWebView2Available = True
+        panel._effectiveRuntime = "chrome"
+        panel._selectedAutoLanguageProfileIndex = -1
+        panel.runtimeChoice = SimpleNamespace(
+            GetSelection=lambda: panel._runtimeIndex,
+            SetSelection=lambda idx: setattr(panel, "_runtimeIndex", idx),
+        )
+        panel.keepBrowserRuntimeReadyCheck = SimpleNamespace(GetValue=lambda: True)
+        panel.autoUpdateCheck = SimpleNamespace(GetValue=lambda: True)
+        panel._store_selected_auto_language_profile = lambda _idx=None: None
+        panel._save_auto_language_settings = lambda: None
+        panel._refresh_runtime_snapshot = lambda _rt=None: None
+        panel._refresh_installed_catalog_in_panel = lambda: None
+        panel._refresh_runtime_status = lambda _rt=None: None
+        panel._refresh_runtime_choice_labels = lambda: None
+        panel._refresh_keep_browser_runtime_ready_status = lambda: None
+        panel._refresh_update_controls = lambda: None
+        panel._revert_runtime_selection = lambda: setattr(
+            panel, "_runtimeIndex", panel._runtimeValues.index(panel._savedRuntime)
+        )
+        with (
+            mock.patch.object(settingsMod, "window_is_alive", return_value=True),
+            mock.patch.object(settingsMod, "_is_google_synth_current", return_value=True),
+            mock.patch.object(settingsMod, "_save_keep_browser_runtime_ready"),
+            mock.patch.object(settingsMod.updateGui, "set_automatic_update_check_enabled"),
+            mock.patch.object(settingsMod.standby, "note_synth_active"),
+            mock.patch.object(settingsMod.standby, "refresh_async"),
+            mock.patch.object(settingsMod, "dialog_parent", return_value=None),
+            mock.patch.object(settingsMod, "show_message_box", return_value=self.stubs["wx"].OK),
+            mock.patch.object(settingsMod, "_schedule_runtime_change_after_synth_switch") as scheduleRtMock,
+            mock.patch.object(settingsMod, "cancel_pending_runtime_change") as cancelRtMock,
+        ):
+            panel.onSave()  # Apply: user confirms pending runtime switch -> reverts dropdown to "chrome"
+            self.assertEqual(0, panel._runtimeIndex)
+            self.assertTrue(panel._runtimeRevertedForPendingChange)
+            scheduleRtMock.assert_called_once_with("edge", None)
+            panel.onSave()  # OK immediately after Apply: must NOT cancel the pending runtime change
+            cancelRtMock.assert_not_called()
+
+        # External runtime change resyncs _savedRuntime on onPanelActivated().
+        panel._savedRuntime = "chrome"
+        panel._runtimeIndex = 0
+        with (
+            mock.patch.object(settingsMod, "window_is_alive", return_value=True),
+            mock.patch.object(settingsMod.browserBridge, "configured_browser_runtime", return_value="edge"),
+            mock.patch.object(settingsMod.SettingsPanel, "onPanelActivated", lambda self: None, create=True),
+        ):
+            panel.onPanelActivated()
+        self.assertEqual("edge", panel._savedRuntime)
+        self.assertFalse(panel._runtimeRevertedForPendingChange)
+        self.assertEqual(1, panel._runtimeIndex)
+
+        # 10. GlobalPlugin.__init__ syncs standby active state and refreshes when wx main loop is running (reload).
+        origGetSynth3 = synthDriverHandler.getSynth
+        origGetApp = self.stubs["wx"].GetApp
+        try:
+            synthDriverHandler.getSynth = lambda: SimpleNamespace(name=plugin.SYNTH_NAME)
+            self.stubs["wx"].GetApp = lambda: SimpleNamespace(IsMainLoopRunning=lambda: True)
+            gp = plugin.GlobalPlugin.__new__(plugin.GlobalPlugin)
+            with (
+                mock.patch.object(plugin, "is_secure_mode", return_value=False),
+                mock.patch.object(plugin, "ensure_config_spec"),
+                mock.patch.object(plugin.standby, "initialize"),
+                mock.patch.object(plugin.standby, "note_synth_active") as noteActiveMock,
+                mock.patch.object(plugin, "_refresh_standby_runtime") as refreshStandbyMock,
+                mock.patch.object(plugin, "_patch_synth_selection"),
+                mock.patch.object(plugin, "_patch_read_only_text_setting"),
+                mock.patch.object(plugin, "_patch_voice_dictionary_dialog"),
+                mock.patch.object(plugin, "_patch_google_tts_voice_dictionary_loading"),
+                mock.patch.object(plugin, "_patch_auto_language_voice_dictionary"),
+                mock.patch.object(plugin, "_register_auto_language_speech_filter"),
+                mock.patch.object(plugin.updater, "cleanup_update_files"),
+            ):
+                plugin.GlobalPlugin.__init__(gp)
+            noteActiveMock.assert_called_once()
+            refreshStandbyMock.assert_called_once_with("global plugin reload")
+        finally:
+            synthDriverHandler.getSynth = origGetSynth3
+            self.stubs["wx"].GetApp = origGetApp
 
 
 if __name__ == "__main__":

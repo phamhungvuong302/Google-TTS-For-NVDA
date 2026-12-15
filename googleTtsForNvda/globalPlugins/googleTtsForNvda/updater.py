@@ -119,25 +119,80 @@ def _strip_manifest_value(value: str) -> str:
     return value
 
 
+def _iter_manifest_assignments(text: str) -> list[tuple[str, str]]:
+    """Yield top-level key/raw-value manifest assignments while skipping triple-quoted bodies."""
+    assignments: list[tuple[str, str]] = []
+    tripleQuote: str | None = None
+    for rawLine in text.splitlines():
+        if tripleQuote is not None:
+            pos = 0
+            while pos < len(rawLine):
+                ch = rawLine[pos]
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if rawLine.startswith(tripleQuote, pos):
+                    tripleQuote = None
+                    break
+                pos += 1
+            continue
+        stripped = rawLine.strip()
+        if not stripped or stripped.startswith("#") or "=" not in rawLine:
+            continue
+        keyPart, valuePart = rawLine.split("=", 1)
+        key = keyPart.strip()
+        value = valuePart.strip()
+        if value.startswith(('"""', "'''")):
+            quote = value[:3]
+            rest = value[3:]
+            pos = 0
+            closed = False
+            while pos < len(rest):
+                ch = rest[pos]
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if rest.startswith(quote, pos):
+                    closed = True
+                    break
+                pos += 1
+            if not closed:
+                tripleQuote = quote
+            assignments.append((key, value))
+            continue
+        assignments.append((key, value))
+    return assignments
+
+
 def current_version() -> str:
     try:
         text = _addon_manifest_path().read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise UpdateError("Could not read the installed add-on manifest.") from exc
-    match = re.search(r"(?m)^\s*version\s*=\s*(.+?)\s*$", text)
-    if not match:
-        raise UpdateError("The installed add-on manifest does not contain a version.")
-    return _strip_manifest_value(match.group(1))
+    for key, rawValue in _iter_manifest_assignments(text):
+        if key == "version":
+            version = _strip_manifest_value(rawValue)
+            if version:
+                return version
+            break
+    raise UpdateError("The installed add-on manifest does not contain a version.")
 
 
-def _parse_bounded_int(value: Any, key: str, source: str, *, minimum: int = 0) -> int:
+def _parse_bounded_int(
+    value: Any,
+    key: str,
+    source: str,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, (bool, float)):
         raise UpdateError(f"The {source} has an invalid {key}.")
     try:
         number = int(value)
     except (TypeError, ValueError) as exc:
         raise UpdateError(f"The {source} has an invalid {key}.") from exc
-    if number < minimum:
+    if number < minimum or (maximum is not None and number > maximum):
         raise UpdateError(f"The {source} has an invalid {key}.")
     return number
 
@@ -253,7 +308,13 @@ def _optional_string(data: dict[str, Any], key: str) -> str:
 
 
 def _required_size(data: dict[str, Any]) -> int:
-    return _parse_bounded_int(data.get("size"), "size", "update manifest", minimum=1)
+    return _parse_bounded_int(
+        data.get("size"),
+        "size",
+        "update manifest",
+        minimum=1,
+        maximum=MAX_UPDATE_PACKAGE_BYTES,
+    )
 
 
 def _sha256(data: dict[str, Any]) -> str:
@@ -292,7 +353,7 @@ def _safe_update_file_name(fileName: str) -> str:
     if not fileName.lower().endswith(".nvda-addon"):
         raise UpdateError("The update manifest has an invalid fileName.")
     stem = fileName[: -len(".nvda-addon")]
-    if not stem or stem.endswith((".", " ")) or stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+    if not stem or stem.endswith((".", " ")) or stem.split(".", 1)[0].rstrip(" .").upper() in _WINDOWS_RESERVED_NAMES:
         raise UpdateError("The update manifest has an invalid fileName.")
     return fileName
 
@@ -433,9 +494,14 @@ def fetch_update_manifest(
     if urlparse(manifestUrl).scheme.lower() != "https":
         raise UpdateError("The update manifest URL must use HTTPS.")
     manifestPath = _update_manifest_path()
-    if not _is_reparse_or_symlink(manifestPath.parent) and not _is_reparse_or_symlink(manifestPath):
-        with contextlib.suppress(OSError):
-            _remove_file_if_present(manifestPath)
+    try:
+        downloadDir = _ensure_safe_download_dir()
+    except OSError as exc:
+        raise UpdateError("Could not save the update manifest.") from exc
+    if _is_reparse_or_symlink(manifestPath):
+        raise UpdateError("The update manifest path cannot be a symbolic link.")
+    with contextlib.suppress(OSError):
+        _remove_file_if_present(manifestPath)
     request = urllib.request.Request(
         manifestUrl,
         headers={
@@ -463,6 +529,8 @@ def fetch_update_manifest(
     tempPath: Path | None = None
     try:
         downloadDir = _ensure_safe_download_dir()
+        if _is_reparse_or_symlink(manifestPath):
+            raise UpdateError("The update manifest path cannot be a symbolic link.")
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=downloadDir,
@@ -631,6 +699,9 @@ def download_update(
         if digest.hexdigest().casefold() != update.sha256.casefold():
             raise UpdateError("The downloaded update package checksum does not match the update manifest.")
         _raise_if_cancelled(cancel_requested)
+        _ensure_safe_download_dir()
+        if _is_reparse_or_symlink(targetPath):
+            raise UpdateError("The update download destination is not safe.")
         try:
             os.replace(os.fspath(partialPath), os.fspath(targetPath))
             partialPath = None
@@ -661,22 +732,29 @@ def remove_update_manifest(updateCheckResult: UpdateCheckResult) -> None:
     _remove_update_dir_if_empty()
 
 
+def _remove_reparse_or_symlink(path: Path) -> None:
+    if os.path.isdir(path):
+        os.rmdir(path)
+        return
+    try:
+        _remove_file_if_present(path)
+    except PermissionError:
+        # Broken Windows directory junctions return False from os.path.isdir()
+        # because os.stat() fails on the dangling target; remove them via rmdir.
+        with contextlib.suppress(FileNotFoundError):
+            os.rmdir(path)
+
+
 def cleanup_update_files() -> None:
     downloadDir = _update_download_dir()
     try:
         if _is_reparse_or_symlink(downloadDir):
-            if os.path.isdir(downloadDir):
-                os.rmdir(downloadDir)
-            else:
-                _remove_file_if_present(downloadDir)
+            _remove_reparse_or_symlink(downloadDir)
         elif downloadDir.is_dir():
             for entry in list(downloadDir.iterdir()):
                 with contextlib.suppress(OSError):
                     if _is_reparse_or_symlink(entry):
-                        if os.path.isdir(entry):
-                            os.rmdir(entry)
-                        else:
-                            _remove_file_if_present(entry)
+                        _remove_reparse_or_symlink(entry)
                     elif entry.is_dir():
                         shutil.rmtree(entry)
                     else:

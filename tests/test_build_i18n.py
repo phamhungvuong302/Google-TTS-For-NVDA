@@ -227,25 +227,26 @@ msgstr "Guessed translation"
 
 
 class I18nBuildAndCheckTests(unittest.TestCase):
+    def _assert_interactive_flags(
+        self,
+        options: tuple[object, ...],
+        *,
+        expected_true: set[int],
+        expected_checks: set[str] | None = None,
+    ) -> None:
+        self.assertIsNone(options[0])
+        if expected_checks is not None:
+            self.assertEqual(expected_checks, options[1])
+        for index in (2, 3, 4, 5, 6, 7, 8):
+            self.assertEqual(index in expected_true, bool(options[index]), f"option[{index}]")
+
     def test_interactive_options_task_4_build_docs(self) -> None:
         options = _interactive_options_for(["4", "1", "1", "2"], doc_languages=["ru", "uk"])
-        self.assertIsNone(options[0])
-        self.assertEqual(set(build_i18n.DEFAULT_DOC_CHECKS), options[1])
-        self.assertFalse(options[2])
-        self.assertFalse(options[3])
-        self.assertFalse(options[4])
-        self.assertTrue(options[5])
-        self.assertFalse(options[8])
+        self._assert_interactive_flags(options, expected_true={5}, expected_checks=set(build_i18n.DEFAULT_DOC_CHECKS))
 
     def test_interactive_options_task_4_check_docs(self) -> None:
         options = _interactive_options_for(["4", "1", "1", "1"], doc_languages=["ru", "uk"])
-        self.assertIsNone(options[0])
-        self.assertEqual(set(build_i18n.DEFAULT_DOC_CHECKS), options[1])
-        self.assertFalse(options[2])
-        self.assertFalse(options[3])
-        self.assertFalse(options[4])
-        self.assertFalse(options[5])
-        self.assertTrue(options[8])
+        self._assert_interactive_flags(options, expected_true={8}, expected_checks=set(build_i18n.DEFAULT_DOC_CHECKS))
 
     def test_interactive_options_task_4_custom_doc_check(self) -> None:
         options = _interactive_options_for(["4", "1", "6", "1"], doc_languages=["ru"])
@@ -285,39 +286,21 @@ class I18nBuildAndCheckTests(unittest.TestCase):
 
     def test_interactive_options_task_5_extract_doc_template(self) -> None:
         options = _interactive_options_for(["5"], languages=["ru", "uk"])
-        self.assertIsNone(options[0])
-        self.assertFalse(options[2])  # check_only is False for template extraction
-        self.assertFalse(options[3])
-        self.assertFalse(options[4])
-        self.assertFalse(options[5])
-        self.assertTrue(options[6])  # extract_doc_template
-        self.assertFalse(options[7])
-        self.assertFalse(options[8])
+        self._assert_interactive_flags(options, expected_true={6})
 
     def test_interactive_options_task_6_update_doc_po(self) -> None:
         options = _interactive_options_for(["6", "1"], doc_languages=["ru", "uk"])
-        self.assertIsNone(options[0])
-        self.assertFalse(options[2])
-        self.assertFalse(options[3])
-        self.assertFalse(options[4])
-        self.assertFalse(options[5])
-        self.assertFalse(options[6])
+        self._assert_interactive_flags(options, expected_true={7})
 
     def test_interactive_options_task_2_extract_template(self) -> None:
         options = _interactive_options_for(["2"], languages=["ru", "uk"])
-        self.assertIsNone(options[0])
-        self.assertFalse(options[2])  # check_only is False
-        self.assertTrue(options[3])  # extract_template
-        self.assertFalse(options[4])
-        self.assertFalse(options[5])
-        self.assertFalse(options[6])
-        self.assertFalse(options[7])
-        self.assertFalse(options[8])
+        self._assert_interactive_flags(options, expected_true={3})
 
     def test_main_interactive_menu_task_2_succeeds(self) -> None:
         with (
             patched_i18n_cli(build_i18n, ["--menu"]),
             mock.patch("builtins.input", side_effect=["2"]),
+            mock.patch.object(build_i18n, "_translatable_source_messages", return_value={"Hello": ["a.py:1"]}),
             mock.patch.object(build_i18n, "_write_pot", return_value=build_i18n.POT_PATH) as write_mock,
         ):
             result = build_i18n.main()
@@ -407,15 +390,23 @@ class I18nBuildAndCheckTests(unittest.TestCase):
     def test_main_build_ui_alias_flag(self) -> None:
         with (
             patched_i18n_cli(build_i18n, ["--build", "-l", "vi"]),
+            mock.patch.object(build_i18n, "_translatable_source_messages", return_value={"Hello": ["a.py:1"]}),
             mock.patch.object(build_i18n, "_check_language_files", return_value=[]),
             mock.patch.object(build_i18n, "_check_catalog", return_value=[]),
-            mock.patch.object(build_i18n, "_compile_mo"),
-            mock.patch.object(build_i18n, "_compile_mo_file"),
-            mock.patch.object(build_i18n, "_write_translated_manifest"),
-            mock.patch.object(build_i18n, "_write_pot", return_value=build_i18n.POT_PATH),
+            mock.patch.object(
+                build_i18n,
+                "_parse_po_details",
+                return_value=({"Hello": "Xin chào"}, {"Hello": "Xin chào"}, set()),
+            ),
+            mock.patch.object(build_i18n, "_compile_mo_file") as compile_mock,
+            mock.patch.object(build_i18n, "_write_translated_manifest") as manifest_mock,
+            mock.patch.object(build_i18n, "_write_pot", return_value=build_i18n.POT_PATH) as pot_mock,
         ):
             result = build_i18n.main()
         self.assertEqual(0, result)
+        pot_mock.assert_called_once()
+        compile_mock.assert_called_once()
+        manifest_mock.assert_called_once()
 
     def test_main_check_docs_flag(self) -> None:
         with (
@@ -489,23 +480,27 @@ class I18nBuildAndCheckTests(unittest.TestCase):
 
     def test_doc_cli_flag_aliases(self) -> None:
         aliases = [
-            (["--check-doc", "-l", "vi"]),
-            (["--build-doc", "-l", "vi"]),
-            (["--extract-docs-template"]),
-            (["--update-docs-po", "-l", "vi"]),
+            (["--check-doc", "-l", "vi"], "check"),
+            (["--build-doc", "-l", "vi"], "build"),
+            (["--extract-docs-template"], "extract"),
+            (["--update-docs-po", "-l", "vi"], "update"),
         ]
-        for flags in aliases:
+        for flags, expected in aliases:
             with (
                 self.subTest(flags=flags),
                 patched_i18n_cli(build_i18n, flags),
-                mock.patch.object(build_i18n, "_write_doc_pot", return_value=build_i18n.DOC_POT_PATH),
-                mock.patch.object(build_i18n, "_check_doc_language", return_value=[]),
-                mock.patch.object(build_i18n, "_build_doc_for_language", return_value=(True, "OK")),
-                mock.patch.object(build_i18n, "_update_doc_po_from_template", return_value=(1, 0, 0)),
+                mock.patch.object(build_i18n, "_write_doc_pot", return_value=build_i18n.DOC_POT_PATH) as pot_mock,
+                mock.patch.object(build_i18n, "_check_doc_language", return_value=[]) as check_mock,
+                mock.patch.object(build_i18n, "_build_doc_for_language", return_value=(True, "OK")) as build_mock,
+                mock.patch.object(build_i18n, "_update_doc_po_from_template", return_value=(1, 0, 0)) as update_mock,
                 mock.patch.object(build_i18n, "_find_msgmerge", return_value=None),
             ):
                 result = build_i18n.main()
                 self.assertEqual(0, result)
+                self.assertEqual(expected in ("check", "build"), check_mock.called)
+                self.assertEqual(expected == "build", build_mock.called)
+                self.assertEqual(expected in ("build", "extract", "update"), pot_mock.called)
+                self.assertEqual(expected == "update", update_mock.called)
 
     def test_check_catalog_detects_fuzzy_msgids(self) -> None:
         errors = build_i18n._check_catalog(
@@ -677,11 +672,12 @@ msgstr "Obsolète"
                 lang="es",
                 po_text='msgid ""\nmsgstr ""\n',
                 patch_en_path=False,
-            ),
+            ) as env,
             patched_i18n_cli(build_i18n, ["--html-to-md", "--all-languages"]),
         ):
             result = build_i18n.main()
             self.assertEqual(0, result)
+            self.assertFalse((env.doc_root / "es" / "readme.md").exists())
 
 
 if __name__ == "__main__":

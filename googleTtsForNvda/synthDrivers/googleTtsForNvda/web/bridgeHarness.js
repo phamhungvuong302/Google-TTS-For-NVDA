@@ -68,6 +68,8 @@
 	installZeroDelayMacrotaskScheduler();
 
 	let currentSessionId = null;
+	let activeControlSessionId = null;
+	let activeControlIsPreload = false;
 	let currentSessionToken = 0;
 	let currentUtteranceId = null;
 	let nextUtteranceSequence = 0;
@@ -1527,6 +1529,10 @@
 			return;
 		}
 		sessionActive = false;
+		if (expectedSessionId === undefined || activeControlSessionId === expectedSessionId) {
+			activeControlSessionId = null;
+			activeControlIsPreload = false;
+		}
 		if (expectedSessionId === undefined || currentSessionId === expectedSessionId) {
 			currentSessionId = null;
 		}
@@ -1566,7 +1572,7 @@
 		await initPromise;
 	}
 
-	async function stopActiveSynthesis() {
+	async function stopActiveSynthesis({ preserveControlOwner = false } = {}) {
 		const stopToken = ++currentSessionToken;
 		sessionActive = false;
 		stopped = true;
@@ -1575,6 +1581,10 @@
 		sawSynthesisEnd = false;
 		lastChunkAt = 0;
 		currentSessionId = null;
+		if (!preserveControlOwner) {
+			activeControlSessionId = null;
+			activeControlIsPreload = false;
+		}
 		currentUtteranceId = null;
 		currentMarkOffset = 0;
 		collectWasmTimepoints = false;
@@ -1619,10 +1629,10 @@
 		}
 	}
 
-	async function stopActiveSynthesisWithTimeout(timeoutMs = 1000) {
+	async function stopActiveSynthesisWithTimeout(timeoutMs = 1000, options = undefined) {
 		try {
 			const stoppedCleanly = await raceWithTimeout(
-				stopActiveSynthesis().then(() => true),
+				stopActiveSynthesis(options).then(() => true),
 				timeoutMs,
 				false
 			);
@@ -1648,7 +1658,7 @@
 
 	async function stopIfActiveForControl(seq) {
 		if (sessionActive || currentSessionId || inFlightStopPromise) {
-			await stopActiveSynthesisWithTimeout(1000);
+			await stopActiveSynthesisWithTimeout(1000, { preserveControlOwner: true });
 			if (controlSequence !== seq) {
 				return false;
 			}
@@ -1678,20 +1688,37 @@
 		return engine;
 	}
 
-	window.googleTtsForNvdaStop = async function googleTtsForNvdaStop() {
+	window.googleTtsForNvdaStop = async function googleTtsForNvdaStop(expectedSessionId) {
+		if (
+			typeof expectedSessionId === "string"
+			&& expectedSessionId.length
+			&& activeControlSessionId !== expectedSessionId
+			&& currentSessionId !== expectedSessionId
+		) {
+			return;
+		}
 		++controlSequence;
+		activeControlSessionId = null;
+		activeControlIsPreload = false;
 		await stopActiveSynthesis();
 	};
 
 	window.googleTtsForNvdaPreload = async function googleTtsForNvdaPreload(payload) {
 		const request = payload && typeof payload === "object" ? payload : {};
-		const seq = ++controlSequence;
-		if (!(await stopIfActiveForControl(seq))) {
+		if ((activeControlSessionId !== null && !activeControlIsPreload) || (sessionActive && !suppressBridgeAudio)) {
 			return { success: false, preloaded: false, cancelled: true };
 		}
-		const sessionToken = beginSession(request.sessionId, true);
-		currentOutputGain = 0;
+		const requestSessionId = typeof request.sessionId === "string" ? request.sessionId : null;
+		const seq = ++controlSequence;
+		activeControlSessionId = requestSessionId;
+		activeControlIsPreload = true;
+		let sessionToken = 0;
 		try {
+			if (!(await stopIfActiveForControl(seq))) {
+				return { success: false, preloaded: false, cancelled: true };
+			}
+			sessionToken = beginSession(request.sessionId, true);
+			currentOutputGain = 0;
 			resetSynthesisRunState();
 			collectWasmTimepoints = false;
 			wasmTimepointSessionToken = 0;
@@ -1750,7 +1777,7 @@
 			await stopActiveSynthesisWithTimeout(1000);
 			return { success: true, preloaded: true };
 		} catch (error) {
-			if (isCurrentSession(sessionToken)) {
+			if (sessionToken && isCurrentSession(sessionToken)) {
 				await stopActiveSynthesisWithTimeout(1000);
 			}
 			throw error;
@@ -1767,6 +1794,8 @@
 		const request = payload && typeof payload === "object" ? payload : {};
 		const requestSessionId = request.sessionId;
 		const seq = ++controlSequence;
+		activeControlSessionId = typeof requestSessionId === "string" ? requestSessionId : null;
+		activeControlIsPreload = false;
 		let sessionToken = 0;
 		try {
 			if (!(await stopIfActiveForControl(seq))) {

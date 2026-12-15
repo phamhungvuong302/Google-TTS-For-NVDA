@@ -7,13 +7,21 @@ without NVDA or a real browser process.
 
 from __future__ import annotations
 
+import ctypes
+import io
+import os
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, patch
 
-from tests.test_support import FakeConf, load_driver_module
+from tests.test_support import FakeConf, load_driver_module, make_fake_bridge
 
 bridge = load_driver_module("bridge")
 
@@ -27,8 +35,6 @@ class SafeJoinTests(unittest.TestCase):
     """Verify _safe_join prevents path traversal."""
 
     def setUp(self) -> None:
-        import tempfile
-
         self._tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self._root = self._tmpdir / "root"
         self._root.mkdir()
@@ -59,9 +65,16 @@ class SafeJoinTests(unittest.TestCase):
                 result = bridge._safe_join(self._root, badPath)
                 self.assertEqual((self._root / "__invalid__").resolve(), result)
 
-    def test_bridge_http_headers_and_reuse_address_policy(self) -> None:
-        import os
 
+# ---------------------------------------------------------------------------
+# Bridge HTTP server headers & CdpClient connection headers
+# ---------------------------------------------------------------------------
+
+
+class BridgeHttpAndCdpHeaderTests(unittest.TestCase):
+    """Verify HTTP cross-origin/cache headers and CDP websocket origin suppression."""
+
+    def test_bridge_http_headers_and_reuse_address_policy(self) -> None:
         self.assertEqual(os.name != "nt", bridge._ThreadingTcpServer.allow_reuse_address)
 
         def collect_headers(requestPath: str) -> dict[str, str]:
@@ -82,6 +95,26 @@ class SafeJoinTests(unittest.TestCase):
             self.assertEqual("require-corp", headers.get("Cross-Origin-Embedder-Policy"))
         engineHeaders = collect_headers("/engine/bindings_main.wasm")
         self.assertNotIn("Cache-Control", engineHeaders)
+
+    def test_cdp_client_connect_suppresses_origin_header(self) -> None:
+        client = bridge.CdpClient()
+        mock_ws = MagicMock()
+        mock_dispatcher = MagicMock()
+        with (
+            patch.object(
+                bridge.websocket,
+                "create_connection",
+                return_value=mock_ws,
+            ) as mock_create_conn,
+            patch.object(bridge, "CdpDispatcher", return_value=mock_dispatcher),
+        ):
+            client.connect("ws://127.0.0.1:9222/devtools/page/test")
+            mock_create_conn.assert_called_once_with(
+                "ws://127.0.0.1:9222/devtools/page/test",
+                timeout=15,
+                suppress_origin=True,
+                http_no_proxy=["127.0.0.1", "localhost", "::1"],
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -287,185 +320,74 @@ class FriendlyCdpErrorTests(unittest.TestCase):
 
 
 class BrowserRuntimeSnapshotTests(unittest.TestCase):
-    """Verify browser_runtime_snapshot returns a complete status dict."""
+    """Verify browser_runtime_snapshot and availability helpers deterministically without probing the host."""
+
+    def setUp(self) -> None:
+        self._paths = {
+            bridge.BROWSER_RUNTIME_CHROME: r"C:\Chrome\chrome.exe",
+            bridge.BROWSER_RUNTIME_EDGE: r"C:\Edge\msedge.exe",
+            bridge.BROWSER_RUNTIME_BRAVE: None,
+        }
+        self._edge_wv2 = False
+        self.enterContext(
+            patch.object(
+                bridge,
+                "browser_path_for_runtime",
+                side_effect=lambda runtime: self._paths.get(runtime),
+            )
+        )
+        self.enterContext(patch.object(bridge, "edge_webview2_available", side_effect=lambda: self._edge_wv2))
+        self.enterContext(
+            patch.object(
+                bridge,
+                "config",
+                SimpleNamespace(conf={bridge.CONFIG_SECTION: {bridge.CONFIG_BROWSER_RUNTIME: "edge"}}),
+            )
+        )
 
     def test_snapshot_returns_dict_with_expected_keys(self) -> None:
         snapshot = bridge.browser_runtime_snapshot()
-        self.assertIsInstance(snapshot, dict)
-        for key in (
-            "selectedRuntime",
-            "paths",
-            "executableAvailability",
-            "edgeWebView2Available",
-            "availability",
-            "effectivePath",
-            "effectiveRuntime",
-        ):
-            self.assertIn(key, snapshot, f"Missing key: {key}")
+        self.assertEqual("edge", snapshot["selectedRuntime"])
+        self.assertEqual(self._paths, snapshot["paths"])
+        self.assertEqual(
+            {"chrome": True, "edge": True, "brave": False},
+            snapshot["executableAvailability"],
+        )
+        self.assertFalse(snapshot["edgeWebView2Available"])
+        self.assertEqual({"chrome": True, "edge": False, "brave": False}, snapshot["availability"])
+        self.assertEqual("chrome", snapshot["effectiveRuntime"])
+        self.assertEqual(r"C:\Chrome\chrome.exe", snapshot["effectivePath"])
 
-    def test_selected_runtime_defaults_to_configured(self) -> None:
-        snapshot = bridge.browser_runtime_snapshot()
-        self.assertEqual(bridge.configured_browser_runtime(), snapshot["selectedRuntime"])
-
-    def test_paths_are_strings_or_none(self) -> None:
-        snapshot = bridge.browser_runtime_snapshot()
-        for runtime, path in snapshot["paths"].items():
-            self.assertIn(runtime, bridge.BROWSER_RUNTIMES)
-            self.assertTrue(path is None or isinstance(path, str))
-
-    def test_availability_matches_executable_and_edge(self) -> None:
-        snapshot = bridge.browser_runtime_snapshot()
-        for runtime in bridge.BROWSER_RUNTIMES:
-            exe = snapshot["executableAvailability"].get(runtime, False)
-            edge_ok = snapshot["edgeWebView2Available"]
-            expected = bool(exe) and (runtime != bridge.BROWSER_RUNTIME_EDGE or edge_ok)
-            self.assertEqual(expected, snapshot["availability"].get(runtime, False))
-
-
-# ---------------------------------------------------------------------------
-# edge_webview2_blocks_effective_runtime
-# ---------------------------------------------------------------------------
-
-
-class EdgeWebview2BlocksTests(unittest.TestCase):
-    """Verify edge_webview2_blocks_effective_runtime returns a bool."""
-
-    def test_returns_bool(self) -> None:
-        result = bridge.edge_webview2_blocks_effective_runtime()
-        self.assertIsInstance(result, bool)
-
-    def test_with_explicit_runtime(self) -> None:
-        for runtime in bridge.BROWSER_RUNTIMES:
-            result = bridge.edge_webview2_blocks_effective_runtime(runtime)
-            self.assertIsInstance(result, bool)
-
-
-# ---------------------------------------------------------------------------
-# effective_browser_runtime
-# ---------------------------------------------------------------------------
-
-
-class EffectiveBrowserRuntimeTests(unittest.TestCase):
-    """Verify effective_browser_runtime returns a runtime string or None."""
-
-    def test_returns_str_or_none(self) -> None:
-        result = bridge.effective_browser_runtime()
-        self.assertTrue(result is None or isinstance(result, str))
-
-    def test_with_explicit_runtime(self) -> None:
-        for runtime in bridge.BROWSER_RUNTIMES:
-            result = bridge.effective_browser_runtime(runtime)
-            self.assertTrue(result is None or isinstance(result, str))
-
-
-# ---------------------------------------------------------------------------
-# configured_browser_runtime
-# ---------------------------------------------------------------------------
-
-
-class ConfiguredBrowserRuntimeTests(unittest.TestCase):
-    """Verify configured_browser_runtime returns a valid runtime string."""
-
-    def test_returns_valid_runtime(self) -> None:
-        runtime = bridge.configured_browser_runtime()
-        self.assertIn(runtime, bridge.BROWSER_RUNTIMES)
-
-
-# ---------------------------------------------------------------------------
-# browser_executable_available
-# ---------------------------------------------------------------------------
-
-
-class BrowserExecutableAvailableTests(unittest.TestCase):
-    """Verify browser_executable_available returns a bool."""
-
-    def test_returns_bool(self) -> None:
-        for runtime in bridge.BROWSER_RUNTIMES:
-            result = bridge.browser_executable_available(runtime)
-            self.assertIsInstance(result, bool)
-
-
-# ---------------------------------------------------------------------------
-# browser_availability
-# ---------------------------------------------------------------------------
-
-
-class BrowserAvailabilityTests(unittest.TestCase):
-    """Verify browser_availability returns a dict of bools."""
-
-    def test_returns_dict_with_all_runtimes(self) -> None:
-        avail = bridge.browser_availability()
-        self.assertIsInstance(avail, dict)
-        for runtime in bridge.BROWSER_RUNTIMES:
-            self.assertIn(runtime, avail)
-            self.assertIsInstance(avail[runtime], bool)
-
-
-# ---------------------------------------------------------------------------
-# _browser_choices
-# ---------------------------------------------------------------------------
-
-
-class BrowserChoicesTests(unittest.TestCase):
-    """Verify _browser_choices filters by availability."""
-
-    def test_returns_tuple(self) -> None:
-        choices = bridge._browser_choices()
-        self.assertIsInstance(choices, tuple)
-
-    def test_each_choice_is_runtime_path_pair(self) -> None:
-        choices = bridge._browser_choices()
-        for runtime, path in choices:
-            self.assertIn(runtime, bridge.BROWSER_RUNTIMES)
-            self.assertIsInstance(path, str)
-
-    def test_skip_runtimes_excludes(self) -> None:
-        choices = bridge._browser_choices(skipRuntimes={bridge.BROWSER_RUNTIME_CHROME})
-        for runtime, _path in choices:
-            self.assertNotEqual(bridge.BROWSER_RUNTIME_CHROME, runtime)
-
-
-# ---------------------------------------------------------------------------
-# browser_runtime_available
-# ---------------------------------------------------------------------------
-
-
-class BrowserRuntimeAvailableTests(unittest.TestCase):
-    """Verify browser_runtime_available and classmethod delegations."""
-
-    def test_browser_runtime_available_without_args(self) -> None:
-        avail = bridge.browser_runtime_available()
-        self.assertIsInstance(avail, bool)
-
-    def test_browser_runtime_available_with_known_runtimes(self) -> None:
-        for runtime in bridge.BROWSER_RUNTIMES:
-            avail = bridge.browser_runtime_available(runtime)
-            self.assertIsInstance(avail, bool)
-
-    def test_browser_runtime_available_unknown_runtime_returns_false(self) -> None:
+    def test_edge_webview2_blocks_and_availability_helpers(self) -> None:
+        # Edge is selected and installed, Chrome is also available -> Edge is blocked only if Edge is the sole option.
+        self.assertFalse(bridge.edge_webview2_blocks_effective_runtime("edge"))
+        self.assertEqual("chrome", bridge.effective_browser_runtime("edge"))
+        self.assertTrue(bridge.browser_executable_available("edge"))
+        self.assertFalse(bridge.browser_runtime_available("edge"))
+        self.assertTrue(bridge.browser_runtime_available("chrome"))
         self.assertFalse(bridge.browser_runtime_available("non_existent_browser_runtime"))
+        self.assertEqual([("chrome", r"C:\Chrome\chrome.exe")], list(bridge._browser_choices()))
+        self.assertEqual((), bridge._browser_choices(skipRuntimes={bridge.BROWSER_RUNTIME_CHROME}))
 
-    def test_browser_process_manager_delegation(self) -> None:
-        self.assertEqual(
-            bridge.browser_runtime_available(),
-            bridge.BrowserProcessManager.browser_runtime_available(),
-        )
-        for runtime in bridge.BROWSER_RUNTIMES:
-            self.assertEqual(
-                bridge.browser_runtime_available(runtime),
-                bridge.BrowserProcessManager.browser_runtime_available(runtime),
-            )
+        # When Chrome is also missing, missing WebView2 blocks effective runtime on Edge.
+        self._paths[bridge.BROWSER_RUNTIME_CHROME] = None
+        self.assertTrue(bridge.edge_webview2_blocks_effective_runtime("edge"))
+        self.assertIsNone(bridge.effective_browser_runtime("edge"))
+        self.assertFalse(bridge.browser_runtime_available())
 
-    def test_chrome_tts_bridge_delegation(self) -> None:
+        # Once WebView2 is present, Edge becomes usable.
+        self._edge_wv2 = True
+        self.assertFalse(bridge.edge_webview2_blocks_effective_runtime("edge"))
+        self.assertEqual("edge", bridge.effective_browser_runtime("edge"))
+        self.assertTrue(bridge.browser_runtime_available("edge"))
         self.assertEqual(
-            bridge.browser_runtime_available(),
-            bridge.ChromeTtsBridge.browser_runtime_available(),
+            bridge.browser_runtime_available("edge"),
+            bridge.BrowserProcessManager.browser_runtime_available("edge"),
         )
-        for runtime in bridge.BROWSER_RUNTIMES:
-            self.assertEqual(
-                bridge.browser_runtime_available(runtime),
-                bridge.ChromeTtsBridge.browser_runtime_available(runtime),
-            )
+        self.assertEqual(
+            bridge.browser_runtime_available("edge"),
+            bridge.ChromeTtsBridge.browser_runtime_available("edge"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -491,93 +413,79 @@ class BrowserProfileInUseErrorTests(unittest.TestCase):
 
 
 class ElevateChromePriorityTests(unittest.TestCase):
-    """Verify _elevate_chrome_priority handles process tree and invalid PIDs safely."""
+    """Verify _elevate_chrome_priority invokes Win32 priority/throttling APIs without mutating the test runner."""
 
-    def test_elevate_current_process_does_not_raise(self) -> None:
-        import ctypes
-        import os
-        import sys
+    class _DummyThrottling(ctypes.Structure):
+        _fields_ = [("Version", ctypes.c_uint32), ("ControlMask", ctypes.c_uint32), ("StateMask", ctypes.c_uint32)]
 
-        if sys.platform != "win32":
-            bridge._elevate_chrome_priority(os.getpid())
-            return
+    def _run_elevate(
+        self,
+        pids: tuple[int, ...],
+        *,
+        open_succeeds: bool,
+        with_throttling: bool,
+    ) -> tuple[list[int], list[tuple[int, int]], list[tuple[int, int, int]], list[int]]:
+        opened: list[int] = []
+        priorities: list[tuple[int, int]] = []
+        throttling_calls: list[tuple[int, int, int]] = []
+        closed: list[int] = []
 
-        class _PowerThrottlingState(ctypes.Structure):
-            _fields_ = [
-                ("Version", ctypes.c_uint32),
-                ("ControlMask", ctypes.c_uint32),
-                ("StateMask", ctypes.c_uint32),
-            ]
+        def _open_process(_access: int, _inherit: bool, pid: int) -> int:
+            opened.append(pid)
+            return (0x100 + pid) if open_succeeds else 0
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_process = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)(
-            ("OpenProcess", kernel32)
+        def _set_priority(handle: int, priority: int) -> int:
+            priorities.append((handle, priority))
+            return 1
+
+        def _set_process_info(handle: int, info_class: int, _ptr: object, size: int) -> int:
+            throttling_calls.append((handle, info_class, size))
+            return 1
+
+        def _close_handle(handle: int) -> int:
+            closed.append(handle)
+            return 1
+
+        fake_apis = {
+            "openProcess": _open_process,
+            "setPriorityClass": _set_priority,
+            "setProcessInformation": _set_process_info if with_throttling else None,
+            "closeHandle": _close_handle,
+            "powerThrottlingState": self._DummyThrottling,
+        }
+        with (
+            patch.object(bridge.os, "name", "nt"),
+            patch.object(bridge, "_win32_kernel32_control_apis", return_value=fake_apis),
+            patch.object(bridge, "_process_tree_ids", return_value=pids),
+        ):
+            bridge._elevate_chrome_priority(pids[0])
+        return opened, priorities, throttling_calls, closed
+
+    def test_elevate_sets_above_normal_priority_and_disables_ecoqos(self) -> None:
+        opened, priorities, throttling_calls, closed = self._run_elevate(
+            (111, 222),
+            open_succeeds=True,
+            with_throttling=True,
         )
-        get_priority_class = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(("GetPriorityClass", kernel32))
-        set_priority_class = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)(
-            ("SetPriorityClass", kernel32)
-        )
-        close_handle = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(("CloseHandle", kernel32))
+        self.assertEqual([111, 222], opened)
+        self.assertEqual([(0x100 + 111, 0x00008000), (0x100 + 222, 0x00008000)], priorities)
+        self.assertEqual(2, len(throttling_calls))
+        self.assertEqual([0x100 + 111, 0x100 + 222], closed)
 
-        process_power_throttling = 4
-        get_process_information = (
-            ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)(
-                ("GetProcessInformation", kernel32)
-            )
-            if hasattr(kernel32, "GetProcessInformation")
-            else None
+    def test_elevate_invalid_pid_skips_priority_and_close(self) -> None:
+        _, priorities, _, closed = self._run_elevate(
+            (999999,),
+            open_succeeds=False,
+            with_throttling=False,
         )
-        set_process_information = (
-            ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)(
-                ("SetProcessInformation", kernel32)
-            )
-            if hasattr(kernel32, "SetProcessInformation")
-            else None
-        )
-
-        process_query_limited_information = 0x1000
-        process_set_information = 0x0200
-        handle = open_process(process_query_limited_information | process_set_information, False, os.getpid())
-        prior_priority = get_priority_class(handle) if handle else 0
-        prior_throttling = _PowerThrottlingState(1, 0, 0)
-        has_prior_throttling = bool(
-            handle
-            and get_process_information is not None
-            and get_process_information(
-                handle,
-                process_power_throttling,
-                ctypes.cast(ctypes.byref(prior_throttling), ctypes.c_void_p),
-                ctypes.sizeof(prior_throttling),
-            )
-        )
-        try:
-            bridge._elevate_chrome_priority(os.getpid())
-        finally:
-            if handle:
-                if prior_priority:
-                    set_priority_class(handle, prior_priority)
-                if set_process_information is not None:
-                    restore_state = prior_throttling if has_prior_throttling else _PowerThrottlingState(1, 0, 0)
-                    set_process_information(
-                        handle,
-                        process_power_throttling,
-                        ctypes.cast(ctypes.byref(restore_state), ctypes.c_void_p),
-                        ctypes.sizeof(restore_state),
-                    )
-                close_handle(handle)
-
-    def test_elevate_invalid_pid_does_not_raise(self) -> None:
-        bridge._elevate_chrome_priority(999999)
+        self.assertEqual([], priorities)
+        self.assertEqual([], closed)
 
 
 class ProcessMemoryCountersTests(unittest.TestCase):
-    """Verify _process_memory_counters prefers limited query rights and falls back safely."""
+    """Verify _process_memory_counters prefers limited query rights and falls back to full read."""
 
     def test_prefers_limited_information_before_vm_read(self) -> None:
-        import ctypes
-        import os
-        from unittest.mock import MagicMock, patch
-
         if os.name != "nt":
             self.assertIsNone(bridge._process_memory_counters(os.getpid()))
             return
@@ -589,11 +497,8 @@ class ProcessMemoryCountersTests(unittest.TestCase):
             requested_access.append(desired_access)
             return fake_handle if desired_access == 0x1000 else 0
 
-        def fake_get_memory_info(_handle: int, counters_ptr: Any, _size: int) -> int:
-            counters = ctypes.cast(counters_ptr, ctypes.POINTER(ctypes.c_byte))
-            # Just return failure if size unexpected; otherwise leave zeroed counters with valid success.
-            _ = counters
-            return 1
+        def fake_get_memory_info(_handle: int, _counters_ptr: Any, size: int) -> int:
+            return 1 if size > 0 else 0
 
         fake_kernel32 = MagicMock()
         fake_psapi = MagicMock()
@@ -643,9 +548,6 @@ class HiddenChromeStartupKwargsTests(unittest.TestCase):
     """Verify _hidden_chrome_startup_kwargs returns proper startup flags."""
 
     def test_hidden_chrome_startup_kwargs(self) -> None:
-        import os
-        import subprocess
-
         kwargs = bridge._hidden_chrome_startup_kwargs()
         if os.name == "nt":
             self.assertIn("startupinfo", kwargs)
@@ -669,20 +571,17 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         read_devtools_port: Any = 9222,
         stop_calls: list[bool] | None = None,
     ) -> tuple[Any, Path, Any]:
-        from unittest.mock import MagicMock, patch
-
         profile_dir = Path(temp_dir)
         pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
         pm._serverPort = 8080
         mock_proc = MagicMock()
         mock_proc.pid = 4321
 
-        def _get_profile(runtime: str, usePersistentProfile: bool = True, cancelEvent: Any = None) -> Path:
-            if sync_profile_state:
-                pm._profileDir = profile_dir
-                pm._profileRuntime = runtime
-                pm._profileIsPersistent = usePersistentProfile
-            return profile_dir
+        profile_binder = (
+            BrowserProcessManagerSpawnTests._make_profile_binder(pm, profile_dir)
+            if sync_profile_state
+            else (lambda _rt, _persist=True, _cancel=None: profile_dir)
+        )
 
         original_stop = pm._stop_browser_process
 
@@ -697,7 +596,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             else patch.object(pm, "_read_devtools_port", return_value=read_devtools_port)
         )
         with (
-            patch.object(pm, "_get_browser_profile_dir", side_effect=_get_profile),
+            patch.object(pm, "_get_browser_profile_dir", side_effect=profile_binder),
             patch.object(pm, "_page_url", return_value="http://127.0.0.1:8080/index.html"),
             port_patch,
             patch.object(pm, "_stop_browser_process", side_effect=_spy_stop),
@@ -709,9 +608,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         return pm, profile_dir, mock_popen
 
     def test_start_browser_choice_passes_isolated_stdio_handles(self) -> None:
-        import subprocess
-        import tempfile
-
         with tempfile.TemporaryDirectory() as temp_dir:
             _pm, _profile_dir, mock_popen = self._spawn_browser_with_patches(temp_dir)
             mock_popen.assert_called_once()
@@ -723,31 +619,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             self.assertEqual(subprocess.DEVNULL, kwargs.get("stdout"))
             self.assertEqual(subprocess.PIPE, kwargs.get("stderr"))
 
-    def test_cdp_client_connect_suppresses_origin_header(self) -> None:
-        from unittest.mock import MagicMock, patch
-
-        client = bridge.CdpClient()
-        mock_ws = MagicMock()
-        mock_dispatcher = MagicMock()
-        with (
-            patch.object(
-                bridge.websocket,
-                "create_connection",
-                return_value=mock_ws,
-            ) as mock_create_conn,
-            patch.object(bridge, "CdpDispatcher", return_value=mock_dispatcher),
-        ):
-            client.connect("ws://127.0.0.1:9222/devtools/page/test")
-            mock_create_conn.assert_called_once_with(
-                "ws://127.0.0.1:9222/devtools/page/test",
-                timeout=15,
-                suppress_origin=True,
-                http_no_proxy=["127.0.0.1", "localhost", "::1"],
-            )
-
     def test_start_browser_choice_stops_spawned_process_without_removing_persistent_profile_on_cancel(self) -> None:
-        import tempfile
-
         with tempfile.TemporaryDirectory() as temp_dir:
             stop_calls: list[bool] = []
             with self.assertRaises(bridge.CdpCancelled):
@@ -762,9 +634,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             self.assertTrue(Path(temp_dir).exists())
 
     def test_get_browser_profile_dir_switches_between_persistent_and_temporary(self) -> None:
-        import tempfile
-        from unittest.mock import patch
-
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
@@ -785,8 +654,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
                 self.assertFalse(tempDir.exists())
 
     def test_get_page_websocket_url_matches_trailing_slash_and_index_html(self) -> None:
-        from unittest.mock import patch
-
         pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
         pm._serverPort = 8080
         pm._debugPort = 9222
@@ -804,9 +671,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
                     self.assertEqual("ws://127.0.0.1:9222/bridge", pm.get_page_websocket_url())
 
     def test_startup_stderr_capture_caps_bytes_and_ignores_non_byte_mocks(self) -> None:
-        import io
-        from unittest.mock import MagicMock
-
         longPayload = (b"noise\r\n" * 800) + b"FATAL: policy blocked headless mode\r\n"
         capture = bridge._StartupStderrCapture(io.BytesIO(longPayload))
         formatted = capture.wait_and_format(timeout=2.0)
@@ -824,12 +688,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         mockStream.close.assert_not_called()
 
     def test_startup_stderr_capture_utf8_ansi_error_close_and_thread_cancel(self) -> None:
-        import io
-        import os
-        import subprocess
-        import sys
-        import time
-        from unittest.mock import MagicMock, patch
 
         # 1. Ring-buffer truncation mid-UTF-8 multi-byte char + ANSI CSI/OSC/BOM/NUL/C1 sanitization.
         utf8Prefix = "Café 日本語 Привет العربية ".encode() * 3  # multi-byte UTF-8 across scripts
@@ -924,19 +782,15 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         pm._chromeProcess.poll.return_value = 1
         pm._profileRuntime = bridge.BROWSER_RUNTIME_CHROME
 
-        b = bridge.ChromeTtsBridge.__new__(bridge.ChromeTtsBridge)
-        b._lock = bridge.threading.RLock()
-        b._connectionLock = bridge.threading.Lock()
-        b._engineRefLock = bridge.threading.Lock()
-        b._lifecycleEpoch = 0
-        b._process_manager = pm
-        b._cdp_client = MagicMock()
-        b._cdp_client.is_connected.return_value = False
-        b._engine = MagicMock()
-        b._engine.wait_until_ready.side_effect = bridge.CdpError("not ready", "harness timed out")
+        cdpMock = MagicMock()
+        cdpMock.is_connected.return_value = False
+        engineMock = MagicMock()
+        engineMock.wait_until_ready.side_effect = bridge.CdpError("not ready", "harness timed out")
+        b = make_fake_bridge(engine=engineMock, cdp_client=cdpMock, process_manager=pm)
         with (
             patch.object(pm, "start_and_get_websocket_url", return_value="ws://127.0.0.1:9222/page"),
             patch.object(bridge, "_browser_choices", return_value=()),
+            self.assertLogs(bridge.log, level="WARNING"),
             self.assertRaises(bridge.CdpError) as errCtx,
         ):
             b.ensure_connection()
@@ -958,6 +812,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         with (
             patch.object(pm2, "start_and_get_websocket_url", return_value="ws://127.0.0.1:9222/page"),
             patch.object(bridge, "_browser_choices", return_value=()),
+            self.assertLogs(bridge.log, level="WARNING"),
             self.assertRaises(OSError) as osErrCtx,
         ):
             b.ensure_connection()
@@ -976,6 +831,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             patch.object(pm3, "startup_stderr_snippet", side_effect=RuntimeError("stderr probe failed")),
             patch.object(pm3, "terminate") as terminateMock,
             patch.object(bridge, "_browser_choices", return_value=()),
+            self.assertLogs(bridge.log, level="WARNING"),
             self.assertRaisesRegex(RuntimeError, "original connect failure"),
         ):
             b.ensure_connection()
@@ -991,10 +847,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         self.assertTrue(orphanStream.closed)
 
     def test_read_devtools_port_records_runtime_profile_and_stderr_on_temp_exit_zero(self) -> None:
-        import io
-        import tempfile
-        from unittest.mock import MagicMock
-
         with tempfile.TemporaryDirectory() as temp_dir:
             pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
             pm._profileDir = Path(temp_dir)
@@ -1032,9 +884,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         return _get_profile
 
     def test_start_browser_choice_preserves_persistent_failure_when_temporary_fails(self) -> None:
-        import tempfile
-        from unittest.mock import MagicMock, patch
-
         with tempfile.TemporaryDirectory() as temp_dir:
             pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
             pm._serverPort = 8080
@@ -1066,8 +915,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
             self.assertIn("persistent profile", detail)
 
     def test_start_and_get_websocket_url_logs_warning_and_aggregates_failures(self) -> None:
-        from unittest.mock import patch
-
         pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
         chromeErr = bridge._friendly_cdp_error("closed", "Chrome temp failed (exit 0)")
         edgeErr = bridge._friendly_cdp_error("closed", "Edge temp failed (exit 0)")
@@ -1094,10 +941,6 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         self.assertIn("Previous runtime failures: Google Chrome: Chrome temp failed (exit 0)", detail)
 
     def test_start_browser_choice_terminates_exited_process_tree_on_devtools_failure(self) -> None:
-        import io
-        import tempfile
-        from unittest.mock import MagicMock, patch
-
         with tempfile.TemporaryDirectory() as temp_dir:
             pm = bridge.BrowserProcessManager(catalog=bridge.VoiceCatalog([]))
             pm._serverPort = 8080
@@ -1189,13 +1032,86 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
         mgr.terminate()
         self.assertEqual(["shutdown", ("join", 2), "close"], aliveEvents)
 
+    def test_start_browser_choice_falls_back_to_temp_profile_when_devtools_unlink_raises_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            persistent_dir = root / "persistentSession"
+            temp_dir = root / "session-temp"
+            persistent_dir.mkdir()
+            temp_dir.mkdir()
+            locked_devtools = persistent_dir / "DevToolsActivePort"
+            locked_devtools.write_text("9222\n/devtools/browser/id\n", encoding="utf-8")
+
+            pm = bridge.BrowserProcessManager(bridge.VoiceCatalog([]))
+            pm._serverPort = 12345
+            profile_calls: list[bool] = []
+
+            def fake_get_profile(runtime: str, usePersistent: bool, cancelEvent: Any = None) -> Path:
+                profile_calls.append(usePersistent)
+                target_dir = persistent_dir if usePersistent else temp_dir
+                return self._make_profile_binder(pm, target_dir)(runtime, usePersistent, cancelEvent)
+
+            real_unlink = Path.unlink
+
+            def guarded_unlink(path_self: Path, *args, **kwargs) -> None:
+                if path_self == locked_devtools:
+                    raise PermissionError("locked by another browser process")
+                real_unlink(path_self, *args, **kwargs)
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 42
+            fake_proc.stderr = None
+            with (
+                patch.object(pm, "_get_browser_profile_dir", side_effect=fake_get_profile),
+                patch.object(pm, "_page_url", return_value="http://127.0.0.1:12345/index.html"),
+                patch.object(pm, "_read_devtools_port", return_value=55555),
+                patch.object(Path, "unlink", guarded_unlink),
+                patch.object(bridge.subprocess, "Popen", return_value=fake_proc),
+                patch.object(bridge, "_hide_chrome_windows"),
+                patch.object(bridge, "_elevate_chrome_priority"),
+            ):
+                server_port, debug_port = pm._start_browser_choice("chrome", "chrome.exe")
+
+            self.assertEqual((12345, 55555), (server_port, debug_port))
+            self.assertEqual([True, False], profile_calls)
+
+    def test_prepare_browser_start_cancels_before_starting_server_and_records_failed_runtimes(self) -> None:
+        # 1. Pre-set cancelEvent aborts before start_server() spawns an HTTP server.
+        pm = bridge.BrowserProcessManager(bridge.VoiceCatalog([]))
+        cancel = threading.Event()
+        cancel.set()
+        with (
+            patch.object(pm, "start_server", side_effect=AssertionError("start_server should not run when cancelled")),
+            self.assertRaises(bridge.CdpCancelled),
+        ):
+            pm._prepare_browser_start(cancelEvent=cancel)
+
+        # 2. start_and_get_websocket_url records failed runtimes into the caller's skipRuntimes set.
+        pm2 = bridge.BrowserProcessManager(bridge.VoiceCatalog([]))
+        skipped: set[str] = set()
+        chromeErr = bridge._friendly_cdp_error("closed", "Chrome failed")
+        with (
+            patch.object(pm2, "_prepare_browser_start", return_value=False),
+            patch.object(
+                pm2,
+                "_browser_choices_or_raise",
+                return_value=(("chrome", "chrome.exe"), ("edge", "msedge.exe")),
+            ),
+            patch.object(pm2, "_start_browser_choice", side_effect=[chromeErr, (8080, 9222)]),
+            patch.object(pm2, "get_page_websocket_url", return_value="ws://127.0.0.1:9222/page"),
+            patch.object(pm2, "_stop_browser_process"),
+            self.assertLogs(bridge.log, level="WARNING"),
+        ):
+            wsUrl = pm2.start_and_get_websocket_url(skipRuntimes=skipped)
+        self.assertEqual("ws://127.0.0.1:9222/page", wsUrl)
+        self.assertIn("chrome", skipped)
+        self.assertNotIn("edge", skipped)
+
 
 class ConfiguredKeepBrowserRuntimeReadyTests(unittest.TestCase):
     """Verify configured_keep_browser_runtime_ready parses bools, strings, and None properly."""
 
     def test_string_and_bool_values(self) -> None:
-        from unittest.mock import patch
-
         cases = (
             ("false", False),
             ("False", False),
@@ -1221,8 +1137,6 @@ class EnsureConfigSpecTests(unittest.TestCase):
     """Verify ensure_config_spec registers defaults and evicts poisoned cache entries."""
 
     def test_ensure_config_spec_evicts_poisoned_cache_entries(self) -> None:
-        from unittest.mock import patch
-
         fake_conf = FakeConf(
             cache={bridge.CONFIG_SECTION: SimpleNamespace(_spec={})},
             root_cache={bridge.CONFIG_SECTION: KeyError},
@@ -1243,8 +1157,6 @@ class BridgeNvdaLoggingTests(unittest.TestCase):
     """Verify ChromeTtsBridge INFO startup logs and synthDriver-gated CDP traces."""
 
     def test_ensure_connection_logs_info_with_runtime_and_profile_mode(self) -> None:
-        from tests.test_support import make_fake_bridge
-
         b = make_fake_bridge()
         b._process_manager._profileIsPersistent = True
         with self.assertLogs(bridge.log, level="INFO") as logs:

@@ -251,7 +251,7 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                 onSpeak: async (_t, _o, _u, engine) => {
                     workletNode.port.postMessage({
                         command: "addBuffer",
-                        buffer: new Float32Array(32).fill(0.1),
+                        buffer: new ctx.Float32Array(32).fill(0.1),
                     });
                     await ctx.googleTtsForNvdaStop();
                     engine.M = false;
@@ -278,7 +278,7 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                         setTimeout(() => {
                             workletNode.port.postMessage({
                                 command: "addBuffer",
-                                buffer: new Float32Array(128).fill(0.2),
+                                buffer: new ctx.Float32Array(128).fill(0.2),
                             });
                             const tail = new ctx.Float32Array(128);
                             tail.fill(0.3, 0, 40);
@@ -305,40 +305,34 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             """
             const ctx = createHarnessContext();
             let releaseInstall;
+            let onInstallEntered;
+            let installEntered = new Promise((resolve) => {
+                onInstallEntered = resolve;
+            });
             let callCount = 0;
-            const engine = {
-                j: { audioWorklet: {} },
-                M: false,
-                o: null,
-                init: async () => {
-                    engine.o = new ctx.AudioWorkletNode();
-                },
-                onInstallLanguageRequest: async (lang) => {
+            createFakeEngine(ctx, {
+                onInstallLanguageRequest: async () => {
                     callCount++;
                     if (callCount === 1) {
-                        await new Promise((resolve) => {
+                        const gate = new Promise((resolve) => {
                             releaseInstall = resolve;
                         });
+                        onInstallEntered();
+                        await gate;
                     }
                     return { status: "installed" };
                 },
-                onStop: async () => undefined,
-                onSpeak: async (_t, _o, utteranceId) => {
+                onSpeak: async (_t, _o, utteranceId, engine, workletNode) => {
                     engine.M = true;
                     setTimeout(() => {
-                        engine.o.port.postMessage({
+                        workletNode.port.postMessage({
                             command: "addBuffer",
-                            buffer: new Float32Array(64).fill(0.25),
+                            buffer: new ctx.Float32Array(64).fill(0.25),
                         });
-                        engine.M = false;
-                        ctx.chrome.runtime.sendMessage({
-                            type: "offscreenTtsEventResponse",
-                            event: { type: "end", utteranceId },
-                        });
+                        emitEndEvent(ctx, engine, { type: "end", utteranceId });
                     }, 5);
                 },
-            };
-            ctx.di = engine;
+            });
 
             // 1. Supersede googleTtsForNvdaPreload mid-install with googleTtsForNvdaSpeak
             const preloadPromise = ctx.googleTtsForNvdaPreload({
@@ -346,7 +340,7 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                 voiceName: "v1",
                 lang: "en-US",
             });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await installEntered;
             const speakPromise = speakWithDefaults(ctx, {
                 sessionId: "speak-2",
                 segments: ["first", "second"],
@@ -358,13 +352,16 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
 
             // 2. Cancel an in-flight googleTtsForNvdaSpeak via googleTtsForNvdaStop
             callCount = 0;
+            installEntered = new Promise((resolve) => {
+                onInstallEntered = resolve;
+            });
             const speak3Promise = speakWithDefaults(ctx, {
                 sessionId: "speak-3",
                 text: "slow",
                 voiceName: "v3",
                 lang: "fr-FR",
             });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await installEntered;
             await ctx.googleTtsForNvdaStop();
             releaseInstall();
             const speak3Res = await speak3Promise;
@@ -523,19 +520,26 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             const ctx = createHarnessContext();
             let installCalls = 0;
             let releaseInstall;
+            let markInstallEntered;
+            const installEntered = new Promise((resolve) => {
+                markInstallEntered = resolve;
+            });
             createFakeEngine(ctx, {
                 onInstallLanguageRequest: async () => {
                     installCalls++;
-                    await new Promise((resolve) => {
+                    const gate = new Promise((resolve) => {
                         releaseInstall = resolve;
                     });
+                    markInstallEntered();
+                    await gate;
                     return { status: "installed" };
                 },
             });
             const p1 = ctx.googleTtsForNvdaPreload({ sessionId: "p1", voiceName: "v1", lang: "vi-VN" });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await installEntered;
             const p2 = ctx.googleTtsForNvdaPreload({ sessionId: "p2", voiceName: "v1", lang: "vi-VN" });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await Promise.resolve();
+            await Promise.resolve();
             releaseInstall();
             const [r1, r2] = await Promise.all([p1, p2]);
             return { installCalls, r1, r2 };
@@ -640,10 +644,18 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                 },
             });
             const order = [];
+            let zeroDone;
+            const bothZerosDone = new Promise((resolve) => {
+                zeroDone = resolve;
+            });
             ctx.setTimeout((v) => order.push("zero:" + v), 0, "a");
-            ctx.setTimeout(() => order.push("undef"));
+            ctx.setTimeout(() => {
+                order.push("undef");
+                zeroDone();
+            });
             const cancelledId = ctx.setTimeout(() => order.push("never"), 0);
             ctx.clearTimeout(cancelledId);
+            await bothZerosDone;
             await new Promise((resolve) => ctx.setTimeout(() => {
                 order.push("delayed");
                 resolve();
@@ -663,6 +675,10 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             let activeSpeakInits = 0;
             let maxConcurrentSpeakInits = 0;
             let releaseFirstSpeak;
+            let markFirstSpeakEntered;
+            const firstSpeakEntered = new Promise((resolve) => {
+                markFirstSpeakEntered = resolve;
+            });
             createFakeEngine(ctx, {
                 extraProps: {
                     J: { v1: "pkg-dep", v2: "pkg-main" },
@@ -678,9 +694,11 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                     activeSpeakInits++;
                     maxConcurrentSpeakInits = Math.max(maxConcurrentSpeakInits, activeSpeakInits);
                     if (opts.voiceName === "v2") {
-                        await new Promise((resolve) => {
+                        const gate = new Promise((resolve) => {
                             releaseFirstSpeak = resolve;
                         });
+                        markFirstSpeakEntered();
+                        await gate;
                     }
                     activeSpeakInits--;
                     engine.M = true;
@@ -696,9 +714,10 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
 
             // Start v2 (which depends on pkg-dep), supersede with v1 (pkg-dep) before v2 resolves onSpeak.
             const p1 = speakWithDefaults(ctx, { sessionId: "s-dep-1", text: "one", voiceName: "v2" });
-            await new Promise((resolve) => setTimeout(resolve, 5));
+            await firstSpeakEntered;
             const p2 = speakWithDefaults(ctx, { sessionId: "s-dep-2", text: "two" });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await Promise.resolve();
+            await Promise.resolve();
             const concurrentWhileBlocked = maxConcurrentSpeakInits;
             releaseFirstSpeak();
             const [r1, r2] = await Promise.all([p1, p2]);
@@ -840,6 +859,10 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             const capturedUtteranceIds = [];
             const stopArgs = [];
             let callIndex = 0;
+            let markSecondSpeakEntered;
+            const secondSpeakEntered = new Promise((resolve) => {
+                markSecondSpeakEntered = resolve;
+            });
             createFakeEngine(ctx, {
                 onStop: async (clearPending) => {
                     stopArgs.push(clearPending);
@@ -863,6 +886,8 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
                                 emitEndEvent(ctx, engine, { type: "end", utteranceId });
                             }, 5);
                         }, 5);
+                    } else if (callIndex === 2) {
+                        markSecondSpeakEntered();
                     }
                 },
             });
@@ -871,7 +896,7 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             const firstAudio = ctx.events.filter((e) => e.sessionId === "utt-1" && e.type === "audio").length;
 
             const secondPromise = speakWithDefaults(ctx, { sessionId: "utt-2", text: "second" });
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await secondSpeakEntered;
             await ctx.googleTtsForNvdaStop();
             const secondRes = await secondPromise;
             return { capturedUtteranceIds, stopArgs, firstRes, firstAudio, secondRes };
@@ -1146,7 +1171,18 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
             const nextMarks = ctx3.events
                 .filter((e) => e.sessionId === "s-after-cancel" && e.type === "mark")
                 .map((e) => e.charIndex);
-            return { missingErr, syncErr, emptyNotified, cancelledRes, nextRes, nextMarks };
+            const nextAudioEvents = ctx3.events.filter((e) => e.sessionId === "s-after-cancel" && e.type === "audio");
+            let nextPeakPcm = 0;
+            for (const ev of nextAudioEvents) {
+                const buf = Buffer.from(ev.data, "base64");
+                for (let i = 0; i + 1 < buf.length; i += 2) {
+                    const sample = Math.abs(buf.readInt16LE(i));
+                    if (sample > nextPeakPcm) {
+                        nextPeakPcm = sample;
+                    }
+                }
+            }
+            return { missingErr, syncErr, emptyNotified, cancelledRes, nextRes, nextMarks, nextPeakPcm };
             """
         )
         self.assertIn("googleTtsForNvdaBridge is not available", result["missingErr"] or "")
@@ -1155,6 +1191,46 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
         self.assertTrue(result["cancelledRes"].get("cancelled"))
         self.assertEqual({"success": True}, result["nextRes"])
         self.assertEqual([0], result["nextMarks"])
+        # Default outputGain=1 on 0.4 sample gives ~13107 (not ~3277 if 0.25 leaked).
+        self.assertGreater(result["nextPeakPcm"], 10000)
+
+    def test_preload_does_not_preempt_active_speak_and_scoped_stop_ignores_other_session(self) -> None:
+        result = _run_harness_js(
+            """
+            const ctx = createHarnessContext();
+            let finishSpeak;
+            let speakStartedResolve;
+            const speakStarted = new Promise((resolve) => { speakStartedResolve = resolve; });
+            createFakeEngine(ctx, {
+                onSpeak: async (_text, _opts, utteranceId, engine, workletNode) => {
+                    engine.M = true;
+                    speakStartedResolve();
+                    await new Promise((resolve) => { finishSpeak = resolve; });
+                    workletNode.port.postMessage({
+                        command: "addBuffer",
+                        buffer: new ctx.Float32Array(128).fill(0.3),
+                    });
+                    emitEndEvent(ctx, engine, { type: "end", utteranceId });
+                },
+            });
+            const speakPromise = speakWithDefaults(ctx, { sessionId: "speak-live", text: "Hello" });
+            await speakStarted;
+            // A late preload or a stop scoped to an old preload session must NOT abort speak-live.
+            const preloadRes = await ctx.googleTtsForNvdaPreload({
+                sessionId: "preload-stale",
+                voiceName: "v1",
+                lang: "en-US",
+            });
+            await ctx.googleTtsForNvdaStop("preload-stale");
+            finishSpeak();
+            const speakRes = await speakPromise;
+            const speakAudioCount = ctx.events.filter((e) => e.sessionId === "speak-live" && e.type === "audio").length;
+            return { preloadRes, speakRes, speakAudioCount };
+            """
+        )
+        self.assertTrue(result["preloadRes"].get("cancelled"))
+        self.assertEqual({"success": True}, result["speakRes"])
+        self.assertGreater(result["speakAudioCount"], 0)
 
     def test_error_event_clears_worklet_timer_ignores_trailing_end_and_stops_audio_intake(self) -> None:
         result = _run_harness_js(
@@ -1201,6 +1277,74 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
         self.assertEqual(0, result["emptyCallbacks"])
         self.assertEqual(0, result["audioEvents"])
         self.assertEqual(0, result["doneEvents"])
+
+    def test_speak_preserves_control_owner_across_stop_if_active_blocking_late_preload(self) -> None:
+        result = _run_harness_js(
+            """
+            const ctx = createHarnessContext();
+            let releaseStop;
+            let stopEnteredResolve;
+            const stopEntered = new Promise((resolve) => {
+                stopEnteredResolve = resolve;
+            });
+            let firstSpeakEnteredResolve;
+            const firstSpeakEntered = new Promise((resolve) => {
+                firstSpeakEnteredResolve = resolve;
+            });
+            let speakCount = 0;
+            createFakeEngine(ctx, {
+                onStop: async () => {
+                    if (speakCount === 1 && stopEnteredResolve) {
+                        const notify = stopEnteredResolve;
+                        stopEnteredResolve = null;
+                        notify();
+                        await new Promise((resolve) => {
+                            releaseStop = resolve;
+                        });
+                    }
+                },
+                onSpeak: async (_text, _opts, utteranceId, engine, workletNode) => {
+                    speakCount++;
+                    engine.M = true;
+                    if (speakCount === 1) {
+                        firstSpeakEnteredResolve();
+                        return;
+                    }
+                    workletNode.port.postMessage({
+                        command: "addBuffer",
+                        buffer: new ctx.Float32Array(128).fill(0.25),
+                    });
+                    emitEndEvent(ctx, engine, { type: "end", utteranceId });
+                },
+            });
+            // Start an active prior preload so sessionActive is true when speak-owner arrives.
+            const firstPreload = ctx.googleTtsForNvdaPreload({
+                sessionId: "preload-prior",
+                voiceName: "v1",
+                lang: "en-US",
+            });
+            await firstSpeakEntered;
+            // Speak supersedes preload-prior and awaits stopIfActiveForControl(seq) inside onStop().
+            const speakPromise = speakWithDefaults(ctx, { sessionId: "speak-owner", text: "Hello" });
+            await stopEntered;
+            // A preload arriving while speak is awaiting stopIfActiveForControl MUST yield instead of stealing control.
+            const preloadRes = await ctx.googleTtsForNvdaPreload({
+                sessionId: "preload-intruder",
+                voiceName: "v1",
+                lang: "en-US",
+            });
+            // A stop scoped to the rejected preload session must NOT abort the waiting speak.
+            await ctx.googleTtsForNvdaStop("preload-intruder");
+            releaseStop();
+            await firstPreload;
+            const speakRes = await speakPromise;
+            const audioCount = ctx.events.filter((e) => e.sessionId === "speak-owner" && e.type === "audio").length;
+            return { preloadRes, speakRes, audioCount };
+            """
+        )
+        self.assertTrue(result["preloadRes"].get("cancelled"))
+        self.assertEqual({"success": True}, result["speakRes"])
+        self.assertGreater(result["audioCount"], 0)
 
 
 if __name__ == "__main__":

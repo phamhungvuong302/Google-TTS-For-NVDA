@@ -17,21 +17,23 @@ from synthDrivers.googleTtsForNvda.bridge import (
     CONFIG_SECTION,
     DEFAULT_AUTO_UPDATE_CHECK,
 )
+from synthDrivers.googleTtsForNvda.bridge import (
+    _set_config_value as _set_bridge_config_value,
+)
 
 from . import updater
 from .uiUtils import (
     _from_dip,
+    add_read_only_text_control,
     call_compat,
     dialog_parent,
+    display_dialog_as_modal,
     is_modal_dialog_open,
     is_secure_mode,
     is_windows_store_nvda,
     nvda_translate,
     popup_parent_context,
     show_message_box,
-)
-from .uiUtils import (
-    bind_read_only_text_focus_announcement as _bind_read_only_text_focus_announcement,
 )
 from .uiUtils import (
     resize_read_only_text_for_content as _resize_read_only_text_for_content,
@@ -43,6 +45,23 @@ addonHandler.initTranslation()
 
 _CHECK_MODE_MANUAL = "manual"
 _CHECK_MODE_AUTOMATIC = "automatic"
+
+
+def _focus_text_at_start(control: wx.TextCtrl) -> None:
+    try:
+        control.SetInsertionPoint(0)
+        control.SetFocus()
+    except RuntimeError:
+        pass
+
+
+def _close_response_quietly(response: object | None) -> None:
+    if response is None:
+        return
+    closeFn = getattr(response, "close", None)
+    if callable(closeFn):
+        with contextlib.suppress(Exception):
+            closeFn()
 
 
 def _message_box(message: str, style: int, parent: wx.Window | None = None) -> int:
@@ -65,7 +84,9 @@ def automatic_update_check_enabled() -> bool:
 
 def set_automatic_update_check_enabled(enabled: bool) -> None:
     try:
-        config.conf[CONFIG_SECTION][CONFIG_AUTO_UPDATE_CHECK] = bool(enabled)
+        value = bool(enabled)
+        config.conf[CONFIG_SECTION][CONFIG_AUTO_UPDATE_CHECK] = value
+        _set_bridge_config_value(CONFIG_AUTO_UPDATE_CHECK, value)
     except Exception:
         log.debugWarning("Could not save Google TTS For NVDA automatic update check setting.", exc_info=True)
 
@@ -170,14 +191,13 @@ class _UpdateAvailableDialog(wx.Dialog):
             lastTestedVersion=result.update.lastTestedNVDAVersion,
             changes=notes,
         )
-        updateInformation = helper.addLabeledControl(
-            _("Update information") + ":",
-            wx.TextCtrl,
-            value=information,
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        updateInformation = add_read_only_text_control(
+            helper,
+            _("Update information"),
+            information,
+            minLines=5,
+            maxLines=15,
         )
-        updateInformation.SetName(_("Update information"))
-        _bind_read_only_text_focus_announcement(updateInformation, minLines=5, maxLines=15)
         self._updateInformation = updateInformation
         buttonSizer = wx.BoxSizer(wx.HORIZONTAL)
         yesButton = wx.Button(self, id=wx.ID_YES)
@@ -192,11 +212,7 @@ class _UpdateAvailableDialog(wx.Dialog):
         wx.CallAfter(self._focus_update_information)
 
     def _focus_update_information(self) -> None:
-        try:
-            self._updateInformation.SetInsertionPoint(0)
-            self._updateInformation.SetFocus()
-        except RuntimeError:
-            pass
+        _focus_text_at_start(self._updateInformation)
 
 
 class _UpdateDownloadDialog(wx.Dialog):
@@ -216,14 +232,13 @@ class _UpdateDownloadDialog(wx.Dialog):
         )
         message.Wrap(_from_dip(self, 520))
         helper.addItem(message, flag=wx.EXPAND)
-        self.statusText = helper.addLabeledControl(
-            _("Download status") + ":",
-            wx.TextCtrl,
-            value=_("Preparing the update download..."),
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        self.statusText = add_read_only_text_control(
+            helper,
+            _("Download status"),
+            _("Preparing the update download..."),
+            minLines=2,
+            maxLines=5,
         )
-        self.statusText.SetName(_("Download status"))
-        _bind_read_only_text_focus_announcement(self.statusText, minLines=2, maxLines=5)
         self.gauge = wx.Gauge(self, range=100)
         mainSizer.Add(self.gauge, border=guiHelper.BORDER_FOR_DIALOGS, flag=wx.ALL | wx.EXPAND)
         buttonSizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -237,11 +252,7 @@ class _UpdateDownloadDialog(wx.Dialog):
         wx.CallAfter(self._focus_status)
 
     def _focus_status(self) -> None:
-        try:
-            self.statusText.SetInsertionPoint(0)
-            self.statusText.SetFocus()
-        except RuntimeError:
-            pass
+        _focus_text_at_start(self.statusText)
 
     def _set_status(self, message: str, *, fit: bool = True) -> None:
         try:
@@ -287,23 +298,23 @@ class _UpdateDownloadDialog(wx.Dialog):
             self._activeResponse = response
             shouldClose = response is not None and self.cancelEvent.is_set()
         if shouldClose:
-            closeFn = getattr(response, "close", None)
-            if callable(closeFn):
-                with contextlib.suppress(Exception):
-                    closeFn()
+            _close_response_quietly(response)
 
-    def _cancel_download(self) -> None:
+    def _cancel_download(self, *, quiet: bool = False) -> None:
         if self._finished or self.cancelEvent.is_set():
             return
         self.cancelEvent.set()
         with self._responseLock:
             response = self._activeResponse
-        if response is not None:
-            closeFn = getattr(response, "close", None)
-            if callable(closeFn):
-                with contextlib.suppress(Exception):
-                    closeFn()
+        _close_response_quietly(response)
+        if quiet:
+            return
         with contextlib.suppress(RuntimeError):
+            hasFocus = getattr(self.cancelButton, "HasFocus", None)
+            if callable(hasFocus) and hasFocus():
+                setFocus = getattr(self.statusText, "SetFocus", None)
+                if callable(setFocus):
+                    setFocus()
             self.cancelButton.Enable(False)
         message = _("Cancelling Google TTS For NVDA update download...")
         self._set_status(message)
@@ -325,6 +336,11 @@ class _UpdateDownloadDialog(wx.Dialog):
         self._cancel_download()
         if evt.CanVeto():
             evt.Veto()
+            return
+        if self.IsModal():
+            self.EndModal(wx.ID_CANCEL)
+        else:
+            evt.Skip()
 
     def finish(self, result: object) -> None:
         if self._finished:
@@ -377,159 +393,172 @@ class _UpdateCheckController:
 
         threading.Thread(target=run, name="googleTtsForNvda.updateCheck", daemon=True).start()
 
-    def _finish_check(self, result: object) -> None:
-        if isinstance(result, BaseException):
-            if self.manual:
-                log.warning(
-                    "Google TTS For NVDA update check failed: %s",
-                    result,
-                    exc_info=(type(result), result, result.__traceback__),
-                )
-                _message_box(
-                    _("Could not check for Google TTS For NVDA updates. Check your internet connection and try again."),
-                    wx.OK | wx.ICON_ERROR,
-                    self._parent(),
-                )
-            else:
-                log.debugWarning(
-                    "Automatic Google TTS For NVDA update check failed.",
-                    exc_info=(type(result), result, result.__traceback__),
-                )
-            updater.cleanup_update_files()
-            _finish_update_check()
-            return
-        if not isinstance(result, updater.UpdateCheckResult):
-            if self.manual:
-                _message_box(
-                    _("Could not check for Google TTS For NVDA updates. The update response was not understood."),
-                    wx.OK | wx.ICON_ERROR,
-                    self._parent(),
-                )
-            else:
-                log.warning("Automatic Google TTS For NVDA update check returned an unexpected result.")
-            updater.cleanup_update_files()
-            _finish_update_check()
-            return
-        if not result.available:
-            updater.remove_update_manifest(result)
-            if self.manual:
-                _message_box(
-                    _("Google TTS For NVDA is up to date. Current version: {version}.").format(
-                        version=result.currentVersion,
-                    ),
-                    wx.OK | wx.ICON_INFORMATION,
-                    self._parent(),
-                )
-            _finish_update_check()
-            return
-        parent = self._parent()
-        if parent is None:
-            updater.remove_update_manifest(result)
-            _finish_update_check()
-            return
-        if is_windows_store_nvda():
-            updater.remove_update_manifest(result)
-            _finish_update_check()
-            if self.manual:
+    def _reject_windows_store_update(
+        self,
+        updateCheckResult: updater.UpdateCheckResult,
+        parent: wx.Window,
+        *,
+        showMessage: bool,
+    ) -> None:
+        updater.remove_update_manifest(updateCheckResult)
+        try:
+            if showMessage:
                 _message_box(
                     _("Google TTS For NVDA updates cannot be installed in the Windows Store version of NVDA."),
                     wx.OK | wx.ICON_ERROR,
                     parent,
                 )
-            return
-        if not self.manual and is_modal_dialog_open():
-            log.debug("Skipping automatic Google TTS For NVDA update prompt while a modal dialog is active.")
-            updater.remove_update_manifest(result)
+        finally:
             _finish_update_check()
-            return
+
+    def _finish_check(self, result: object) -> None:
+        handedOff = False
         try:
-            answer = self._show_update_available_dialog(parent, result)
-        except Exception:
-            log.debugWarning("Could not show the Google TTS For NVDA update prompt.", exc_info=True)
+            if isinstance(result, BaseException):
+                if self.manual:
+                    log.warning(
+                        "Google TTS For NVDA update check failed: %s",
+                        result,
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
+                    _message_box(
+                        _(
+                            "Could not check for Google TTS For NVDA updates. Check your internet connection and try again."
+                        ),
+                        wx.OK | wx.ICON_ERROR,
+                        self._parent(),
+                    )
+                else:
+                    log.debugWarning(
+                        "Automatic Google TTS For NVDA update check failed.",
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
+                updater.cleanup_update_files()
+                return
+            if not isinstance(result, updater.UpdateCheckResult):
+                if self.manual:
+                    _message_box(
+                        _("Could not check for Google TTS For NVDA updates. The update response was not understood."),
+                        wx.OK | wx.ICON_ERROR,
+                        self._parent(),
+                    )
+                else:
+                    log.warning("Automatic Google TTS For NVDA update check returned an unexpected result.")
+                updater.cleanup_update_files()
+                return
+            if not result.available:
+                updater.remove_update_manifest(result)
+                if self.manual:
+                    _message_box(
+                        _("Google TTS For NVDA is up to date. Current version: {version}.").format(
+                            version=result.currentVersion,
+                        ),
+                        wx.OK | wx.ICON_INFORMATION,
+                        self._parent(),
+                    )
+                return
+            parent = self._parent()
+            if parent is None:
+                updater.remove_update_manifest(result)
+                return
+            if is_windows_store_nvda():
+                handedOff = True
+                self._reject_windows_store_update(result, parent, showMessage=self.manual)
+                return
+            if not self.manual and is_modal_dialog_open():
+                log.debug("Skipping automatic Google TTS For NVDA update prompt while a modal dialog is active.")
+                updater.remove_update_manifest(result)
+                return
+            try:
+                answer = self._show_update_available_dialog(parent, result)
+            except Exception:
+                log.debugWarning("Could not show the Google TTS For NVDA update prompt.", exc_info=True)
+                updater.remove_update_manifest(result)
+                return
+            if answer == wx.ID_YES:
+                handedOff = True
+                self._start_download(result)
+                return
             updater.remove_update_manifest(result)
-            _finish_update_check()
-            return
-        if answer == wx.ID_YES:
-            self._start_download(result)
-            return
-        updater.remove_update_manifest(result)
-        _finish_update_check()
+        finally:
+            if not handedOff:
+                _finish_update_check()
 
     def _show_update_available_dialog(self, parent: wx.Window, result: updater.UpdateCheckResult) -> int:
         with popup_parent_context(parent) as dialogParent:
             dialog = _UpdateAvailableDialog(dialogParent or parent, result)
             try:
-                return dialog.ShowModal()
+                return display_dialog_as_modal(dialog)
             finally:
                 dialog.Destroy()
 
     def _start_download(self, updateCheckResult: updater.UpdateCheckResult) -> None:
-        parent = self._parent()
-        if parent is None:
-            updater.cleanup_update_files()
-            _finish_update_check()
-            return
-        if is_windows_store_nvda():
-            updater.remove_update_manifest(updateCheckResult)
-            _finish_update_check()
-            _message_box(
-                _("Google TTS For NVDA updates cannot be installed in the Windows Store version of NVDA."),
-                wx.OK | wx.ICON_ERROR,
-                parent,
-            )
-            return
+        handedOff = False
         try:
-            result = self._download_update_with_dialog(parent, updateCheckResult)
-        except Exception as exc:
-            result = exc
-        self._finish_download(result, updateCheckResult, parent)
+            parent = self._parent()
+            if parent is None:
+                updater.cleanup_update_files()
+                return
+            if is_windows_store_nvda():
+                handedOff = True
+                self._reject_windows_store_update(updateCheckResult, parent, showMessage=True)
+                return
+            try:
+                result = self._download_update_with_dialog(parent, updateCheckResult)
+            except Exception as exc:
+                result = exc
+            handedOff = True
+            self._finish_download(result, updateCheckResult, parent)
+        finally:
+            if not handedOff:
+                _finish_update_check()
 
     def _download_update_with_dialog(self, parent: wx.Window, result: updater.UpdateCheckResult) -> object:
-        dialog = _UpdateDownloadDialog(parent, result)
-
-        def run() -> None:
-            lastProgressBucket = -1
-
-            def progress(received: int, total: int) -> None:
-                nonlocal lastProgressBucket
-                percent = int((received * 100) / max(1, total))
-                progressBucket = percent // 5
-                if progressBucket == lastProgressBucket and received < total:
-                    return
-                lastProgressBucket = progressBucket
-                with contextlib.suppress(RuntimeError, AttributeError, AssertionError):
-                    wx.CallAfter(dialog.update_progress, result.update.version, received, total)
-
+        with popup_parent_context(parent) as dialogParent:
+            dialog = _UpdateDownloadDialog(dialogParent or parent, result)
             try:
-                downloadedUpdate: object = call_compat(
-                    updater.download_update,
-                    result.update,
-                    progress=progress,
-                    cancel_requested=dialog.cancelEvent.is_set,
-                    on_response=dialog.set_active_response,
-                )
-            except Exception as exc:
-                downloadedUpdate = exc
-            try:
-                wx.CallAfter(dialog.finish, downloadedUpdate)
-            except Exception:
-                dialog.result = downloadedUpdate
-                dialog._finished = True
 
-        worker = threading.Thread(target=run, name="googleTtsForNvda.updateDownload", daemon=True)
-        callAfter = getattr(wx, "CallAfter", None)
-        if callable(callAfter):
-            callAfter(worker.start)
-        else:
-            worker.start()
-        with popup_parent_context(parent):
-            try:
+                def run() -> None:
+                    lastProgressBucket = -1
+
+                    def progress(received: int, total: int) -> None:
+                        nonlocal lastProgressBucket
+                        percent = int((received * 100) / max(1, total))
+                        progressBucket = percent // 5
+                        if progressBucket == lastProgressBucket and received < total:
+                            return
+                        lastProgressBucket = progressBucket
+                        with contextlib.suppress(RuntimeError, AttributeError, AssertionError):
+                            wx.CallAfter(dialog.update_progress, result.update.version, received, total)
+
+                    try:
+                        downloadedUpdate: object = call_compat(
+                            updater.download_update,
+                            result.update,
+                            progress=progress,
+                            cancel_requested=dialog.cancelEvent.is_set,
+                            on_response=dialog.set_active_response,
+                        )
+                    except Exception as exc:
+                        downloadedUpdate = exc
+                    try:
+                        wx.CallAfter(dialog.finish, downloadedUpdate)
+                    except Exception:
+                        dialog.result = downloadedUpdate
+                        dialog._finished = True
+
+                worker = threading.Thread(target=run, name="googleTtsForNvda.updateDownload", daemon=True)
+                callAfter = getattr(wx, "CallAfter", None)
+                if callable(callAfter):
+                    callAfter(worker.start)
+                else:
+                    worker.start()
                 if not dialog._finished:
-                    dialog.ShowModal()
+                    display_dialog_as_modal(dialog)
                 downloadResult = dialog.result
             finally:
                 if dialog.result is None:
-                    dialog._cancel_download()
+                    dialog._cancel_download(quiet=True)
                 dialog.Destroy()
         if downloadResult is None and dialog.cancelEvent.is_set():
             return updater.UpdateCancelled("The update download was cancelled.")
@@ -552,22 +581,28 @@ class _UpdateCheckController:
                 result,
                 exc_info=(type(result), result, result.__traceback__),
             )
-            _finish_update_check()
-            _message_box(
-                _("Could not download the Google TTS For NVDA update. Check your internet connection and try again."),
-                wx.OK | wx.ICON_ERROR,
-                parent,
-            )
+            try:
+                _message_box(
+                    _(
+                        "Could not download the Google TTS For NVDA update. Check your internet connection and try again."
+                    ),
+                    wx.OK | wx.ICON_ERROR,
+                    parent,
+                )
+            finally:
+                _finish_update_check()
             return
         if not isinstance(result, updater.DownloadedUpdate):
             updater.cleanup_update_files()
             log.warning("Google TTS For NVDA update download returned an unexpected result.")
-            _finish_update_check()
-            _message_box(
-                _("Could not download the Google TTS For NVDA update. The download result was not understood."),
-                wx.OK | wx.ICON_ERROR,
-                parent,
-            )
+            try:
+                _message_box(
+                    _("Could not download the Google TTS For NVDA update. The download result was not understood."),
+                    wx.OK | wx.ICON_ERROR,
+                    parent,
+                )
+            finally:
+                _finish_update_check()
             return
         updater.remove_update_manifest(updateCheckResult)
         installError = False
@@ -580,24 +615,26 @@ class _UpdateCheckController:
             _finish_update_check()
             return
         try:
-            with popup_parent_context(dialogParent) as resolvedParent:
-                from gui import addonGui as nvdaAddonGui
+            try:
+                with popup_parent_context(dialogParent) as resolvedParent:
+                    from gui import addonGui as nvdaAddonGui
 
-                addonGui = nvdaAddonGui
-                installed = bool(nvdaAddonGui.installAddon(resolvedParent, str(result.path)))
-        except Exception as exc:
-            log.error("Could not install downloaded Google TTS For NVDA update: %s", exc, exc_info=True)
-            installError = True
+                    addonGui = nvdaAddonGui
+                    installed = bool(nvdaAddonGui.installAddon(resolvedParent, str(result.path)))
+            except Exception as exc:
+                log.error("Could not install downloaded Google TTS For NVDA update: %s", exc, exc_info=True)
+                installError = True
+            finally:
+                updater.remove_downloaded_update(result)
+            if installError:
+                _message_box(
+                    _("The update was downloaded, but NVDA could not start the add-on installer."),
+                    wx.OK | wx.ICON_ERROR,
+                    dialogParent,
+                )
+                return
         finally:
-            updater.remove_downloaded_update(result)
             _finish_update_check()
-        if installError:
-            _message_box(
-                _("The update was downloaded, but NVDA could not start the add-on installer."),
-                wx.OK | wx.ICON_ERROR,
-                dialogParent,
-            )
-            return
         if installed:
             try:
                 wx.CallAfter(addonGui.promptUserForRestart)
@@ -634,7 +671,7 @@ def _finish_update_check() -> None:
 def _start_update_check(mode: str, parent: wx.Window | None = None) -> bool:
     if is_secure_mode():
         return False
-    if mode == _CHECK_MODE_AUTOMATIC and not automatic_update_check_enabled():
+    if mode == _CHECK_MODE_AUTOMATIC and (not automatic_update_check_enabled() or is_windows_store_nvda()):
         return False
     if not _begin_update_check(mode):
         if mode == _CHECK_MODE_MANUAL:

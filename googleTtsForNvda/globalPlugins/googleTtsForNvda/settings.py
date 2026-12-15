@@ -19,7 +19,7 @@ from synthDrivers.googleTtsForNvda.catalog import Speaker, VoiceCatalog
 
 from . import updateGui
 from .uiUtils import (
-    bind_read_only_text_focus_announcement,
+    add_read_only_text_control,
     dialog_parent,
     is_google_synth_current,
     nvda_translate,
@@ -162,32 +162,30 @@ def _schedule_runtime_change_after_synth_switch(runtime: str, parent: wx.Window 
     wx.CallAfter(open_dialog_and_wait)
 
 
-def cancel_pending_runtime_change() -> None:
+def _reset_pending_runtime_state(*, stopTimer: bool = False) -> None:
     global _pendingRuntimeChange, _pendingRuntimeTimer
     _pendingRuntimeChange = None
-    stop_call_later(_pendingRuntimeTimer)
+    if stopTimer:
+        stop_call_later(_pendingRuntimeTimer)
     _pendingRuntimeTimer = None
 
 
+def cancel_pending_runtime_change() -> None:
+    _reset_pending_runtime_state(stopTimer=True)
+
+
 def _clear_pending_runtime_change(runtime: str) -> None:
-    global _pendingRuntimeChange, _pendingRuntimeTimer
     if _pendingRuntimeChange == runtime:
-        _pendingRuntimeChange = None
-        stop_call_later(_pendingRuntimeTimer)
-        _pendingRuntimeTimer = None
+        _reset_pending_runtime_state(stopTimer=True)
 
 
 def _apply_runtime_after_synth_switch(runtime: str, attempts: int) -> None:
     def on_ready() -> None:
-        global _pendingRuntimeChange, _pendingRuntimeTimer
-        _pendingRuntimeChange = None
-        _pendingRuntimeTimer = None
+        _reset_pending_runtime_state()
         _save_browser_runtime(runtime)
 
     def on_timeout() -> None:
-        global _pendingRuntimeChange, _pendingRuntimeTimer
-        _pendingRuntimeChange = None
-        _pendingRuntimeTimer = None
+        _reset_pending_runtime_state()
         ui.message(
             _(
                 "The Chromium browser runtime was left unchanged because Google TTS For NVDA is still the current synthesizer."
@@ -219,6 +217,9 @@ class _SettingsGroup:
     def addLabeledControl(self, labelText: str, wxCtrlClass: type, **kwargs: object) -> wx.Window:
         return self.helper.addLabeledControl(labelText, wxCtrlClass, **kwargs)
 
+    def addReadOnlyText(self, label: str, value: str, *, minLines: int = 2, maxLines: int = 5) -> wx.TextCtrl:
+        return add_read_only_text_control(self.helper, label, value, minLines=minLines, maxLines=maxLines)
+
     def addCheckBox(self, label: str) -> wx.CheckBox:
         return self.helper.addItem(wx.CheckBox(self.box, label=label))
 
@@ -242,6 +243,16 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         label: str,
     ) -> _SettingsGroup:
         return _SettingsGroup(self, parentHelper, label)
+
+    def _set_status_text(self, control: wx.TextCtrl, message: str, *, relayout: bool = True) -> None:
+        control.SetValue(message)
+        resize_read_only_text_for_content(control, minLines=2, maxLines=5)
+        if relayout:
+            self._refresh_settings_layout()
+
+    def _revert_runtime_selection(self) -> None:
+        self._select_saved_runtime()
+        self._refresh_runtime_status(self._savedRuntime)
 
     def _refresh_settings_layout(self) -> None:
         self._settingsSizer.Layout()
@@ -291,28 +302,20 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self.runtimeChoice.SetSelection(self._runtimeValues.index(self._savedRuntime))
         self.runtimeChoice.SetName(_("Chromium browser runtime"))
         self.runtimeChoice.Bind(wx.EVT_CHOICE, self.on_runtime_choice_changed)
-        self.effectiveRuntimeText = runtimeGroup.addLabeledControl(
-            _("Chromium browser runtime status") + ":",
-            wx.TextCtrl,
-            value=self._effective_runtime_message(),
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        self.effectiveRuntimeText = runtimeGroup.addReadOnlyText(
+            _("Chromium browser runtime status"),
+            self._effective_runtime_message(),
         )
-        self.effectiveRuntimeText.SetName(_("Chromium browser runtime status"))
-        bind_read_only_text_focus_announcement(self.effectiveRuntimeText, minLines=2, maxLines=5)
         self.keepBrowserRuntimeReadyCheck = runtimeGroup.addCheckBox(
             _("&Keep Google TTS browser runtime ready in the background")
         )
         self.keepBrowserRuntimeReadyCheck.SetName(_("Keep Google TTS browser runtime ready in the background"))
         self.keepBrowserRuntimeReadyCheck.SetValue(self._savedKeepBrowserRuntimeReady)
         self.keepBrowserRuntimeReadyCheck.Bind(wx.EVT_CHECKBOX, self.on_keep_browser_runtime_ready_changed)
-        self.keepBrowserRuntimeReadyStatusText = runtimeGroup.addLabeledControl(
-            _("Background browser runtime status") + ":",
-            wx.TextCtrl,
-            value=self._keep_browser_runtime_ready_status_message(),
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        self.keepBrowserRuntimeReadyStatusText = runtimeGroup.addReadOnlyText(
+            _("Background browser runtime status"),
+            self._keep_browser_runtime_ready_status_message(),
         )
-        self.keepBrowserRuntimeReadyStatusText.SetName(_("Background browser runtime status"))
-        bind_read_only_text_focus_announcement(self.keepBrowserRuntimeReadyStatusText, minLines=2, maxLines=5)
 
         autoLanguageGroup = self._add_settings_group(helper, _("Automatic language profile"))
         self._autoLanguageSizer = autoLanguageGroup.sizer
@@ -411,14 +414,10 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                 sizer if sizer is not None and sizer is not self._autoLanguageSizer else control,
             )
         self._load_selected_auto_language_profile()
-        self.autoLanguageStatusText = autoLanguageGroup.addLabeledControl(
-            _("Automatic language profiles status") + ":",
-            wx.TextCtrl,
-            value=self._auto_language_status_message(),
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        self.autoLanguageStatusText = autoLanguageGroup.addReadOnlyText(
+            _("Automatic language profiles status"),
+            self._auto_language_status_message(),
         )
-        self.autoLanguageStatusText.SetName(_("Automatic language profiles status"))
-        bind_read_only_text_focus_announcement(self.autoLanguageStatusText, minLines=2, maxLines=5)
 
         self._unregisterUpdateStatusListener = None
         self._restoreFocusAfterUpdateCheck = False
@@ -427,14 +426,10 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self.autoUpdateCheck.SetName(_("Automatically check for add-on updates when NVDA starts"))
         self.autoUpdateCheck.SetValue(updateGui.automatic_update_check_enabled())
         self.autoUpdateCheck.Bind(wx.EVT_CHECKBOX, self.on_auto_update_check_changed)
-        self.updateFeatureStatusText = updatesGroup.addLabeledControl(
-            _("Add-on update status") + ":",
-            wx.TextCtrl,
-            value=updateGui.update_status_message(self.autoUpdateCheck.GetValue()),
-            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
+        self.updateFeatureStatusText = updatesGroup.addReadOnlyText(
+            _("Add-on update status"),
+            updateGui.update_status_message(self.autoUpdateCheck.GetValue()),
         )
-        self.updateFeatureStatusText.SetName(_("Add-on update status"))
-        bind_read_only_text_focus_announcement(self.updateFeatureStatusText, minLines=2, maxLines=5)
         self.checkUpdatesButton = updatesGroup.addButton(_("&Check for updates..."))
         self.checkUpdatesButton.Bind(wx.EVT_BUTTON, self.on_check_for_updates)
         self._unregisterUpdateStatusListener = updateGui.register_update_status_listener(self._refresh_update_controls)
@@ -498,6 +493,11 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             parentActivated()
         if not window_is_alive(self):
             return
+        configuredRuntime = browserBridge.configured_browser_runtime()
+        if configuredRuntime != self._savedRuntime and self._selected_runtime_choice() == self._savedRuntime:
+            self._savedRuntime = configuredRuntime
+            self._runtimeRevertedForPendingChange = False
+            self._revert_runtime_selection()
         self._refresh_installed_catalog_in_panel()
         self._refresh_runtime_status(self._selected_runtime_choice())
         self._refresh_runtime_choice_labels()
@@ -521,7 +521,8 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             standby.note_synth_active()
         self._refresh_runtime_snapshot(self._savedRuntime)
         if selectedRuntime == self._savedRuntime:
-            cancel_pending_runtime_change()
+            if not getattr(self, "_runtimeRevertedForPendingChange", False):
+                cancel_pending_runtime_change()
             standby.refresh_async("Google TTS standby browser runtime setting changed")
             return
         if not self._availability.get(selectedRuntime, False):
@@ -537,8 +538,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                         "Keeping the current Google TTS For NVDA Chromium browser runtime setting."
                     ),
                 )
-                self._select_saved_runtime()
-                self._refresh_runtime_status(self._savedRuntime)
+                self._revert_runtime_selection()
                 return
             ui.message(
                 _(
@@ -547,8 +547,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                     runtime=_runtime_label(selectedRuntime),
                 ),
             )
-            self._select_saved_runtime()
-            self._refresh_runtime_status(self._savedRuntime)
+            self._revert_runtime_selection()
             return
 
         effectiveRuntime = self._effectiveRuntime
@@ -566,18 +565,21 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                 wx.OK | wx.CANCEL | wx.ICON_WARNING,
                 parentWindow,
             )
-            if answer == wx.OK or answer == getattr(wx, "ID_OK", wx.OK):
+            scheduled = answer == wx.OK or answer == getattr(wx, "ID_OK", wx.OK)
+            if scheduled:
                 _schedule_runtime_change_after_synth_switch(selectedRuntime, parentWindow)
             if window_is_alive(self):
-                self._select_saved_runtime()
-                self._refresh_runtime_status(self._savedRuntime)
+                self._runtimeRevertedForPendingChange = scheduled
+                self._revert_runtime_selection()
             return
 
+        self._runtimeRevertedForPendingChange = False
         _save_browser_runtime(selectedRuntime)
         self._savedRuntime = selectedRuntime
         self._refresh_runtime_status(self._savedRuntime)
 
     def on_runtime_choice_changed(self, evt: wx.CommandEvent | None = None, *args: object, **kwargs: object) -> None:
+        self._runtimeRevertedForPendingChange = False
         self._refresh_runtime_status(self._selected_runtime_choice())
 
     def on_keep_browser_runtime_ready_changed(
@@ -603,15 +605,14 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         )
 
     def _refresh_keep_browser_runtime_ready_status(self) -> None:
-        self.keepBrowserRuntimeReadyStatusText.SetValue(self._keep_browser_runtime_ready_status_message())
-        resize_read_only_text_for_content(self.keepBrowserRuntimeReadyStatusText, minLines=2, maxLines=5)
-        self._refresh_settings_layout()
+        self._set_status_text(
+            self.keepBrowserRuntimeReadyStatusText,
+            self._keep_browser_runtime_ready_status_message(),
+        )
 
     def _refresh_runtime_status(self, runtime: str) -> None:
         self._refresh_runtime_snapshot(runtime)
-        self.effectiveRuntimeText.SetValue(self._effective_runtime_message())
-        resize_read_only_text_for_content(self.effectiveRuntimeText, minLines=2, maxLines=5)
-        self._refresh_settings_layout()
+        self._set_status_text(self.effectiveRuntimeText, self._effective_runtime_message())
 
     def on_check_for_updates(self, evt: wx.CommandEvent | None = None, *args: object, **kwargs: object) -> None:
         self._restoreFocusAfterUpdateCheck = True
@@ -637,8 +638,11 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         try:
             autoCheckEnabled = self.autoUpdateCheck.GetValue()
             updateInProgress = updateGui.update_check_in_progress()
-            self.updateFeatureStatusText.SetValue(updateGui.update_status_message(autoCheckEnabled))
-            resize_read_only_text_for_content(self.updateFeatureStatusText, minLines=2, maxLines=5)
+            self._set_status_text(
+                self.updateFeatureStatusText,
+                updateGui.update_status_message(autoCheckEnabled),
+                relayout=False,
+            )
             if updateInProgress and self.checkUpdatesButton.HasFocus():
                 self.updateFeatureStatusText.SetFocus()
             self.checkUpdatesButton.Enable(not updateInProgress)
@@ -862,26 +866,40 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             return self._preferredLanguageValues[index]
         return ""
 
+    def _match_preferred_language(self, preferred: str | None) -> str:
+        if not preferred:
+            return ""
+        if preferred in self._preferredLanguageValues:
+            return preferred
+        normalized = language_utils.normalize_language(preferred)
+        if not normalized:
+            return ""
+        return next(
+            (lang for lang in self._preferredLanguageValues if language_utils.normalize_language(lang) == normalized),
+            "",
+        )
+
     def _select_preferred_auto_language(self, preferred: str | None = None) -> None:
         if not self._preferredLanguageValues:
             self.preferredLanguageChoice.SetSelection(wx.NOT_FOUND)
             return
         if preferred is None:
             preferred = self._savedAutoLanguagePreferred
-        if preferred not in self._preferredLanguageValues:
+        matched = self._match_preferred_language(preferred)
+        if not matched:
             try:
                 currentSynth = synthDriverHandler.getSynth()
                 if getattr(currentSynth, "name", "") == SYNTH_NAME and hasattr(currentSynth, "catalog"):
                     currentVoice = str(getattr(currentSynth, "voice", "") or "")
                     if currentVoice in getattr(currentSynth, "availableVoices", {}):
-                        preferred = currentVoice
+                        matched = self._match_preferred_language(currentVoice)
                     else:
-                        preferred = currentSynth.catalog.language_for_voice(currentVoice)
+                        matched = self._match_preferred_language(currentSynth.catalog.language_for_voice(currentVoice))
             except Exception:
-                preferred = ""
-        if preferred not in self._preferredLanguageValues:
-            preferred = self._preferredLanguageValues[0]
-        self.preferredLanguageChoice.SetSelection(self._preferredLanguageValues.index(preferred))
+                matched = ""
+        if not matched:
+            matched = self._preferredLanguageValues[0]
+        self.preferredLanguageChoice.SetSelection(self._preferredLanguageValues.index(matched))
 
     def _refresh_preferred_language_choices(self) -> None:
         currentPreferred = self._selected_preferred_auto_language()
@@ -891,39 +909,60 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             self.preferredLanguageChoice.Append(_format_language_choice(language, self._languageCounts[language]))
         self._select_preferred_auto_language(currentPreferred)
 
+    def _normalize_auto_language_profile(
+        self,
+        rawProfile: dict[str, object],
+        *,
+        enabledDefault: bool = False,
+        voice: str | None = None,
+        defaults: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        base = defaults or {}
+        return {
+            "enabled": self._profile_bool(rawProfile.get("enabled"), enabledDefault),
+            "voice": str(rawProfile.get("voice") or "") if voice is None else voice,
+            "rate": self._profile_int(rawProfile.get("rate"), int(base.get("rate", 50))),  # type: ignore[call-overload]
+            "rateBoost": self._profile_bool(rawProfile.get("rateBoost"), bool(base.get("rateBoost", False))),
+            "pitch": self._profile_int(rawProfile.get("pitch"), int(base.get("pitch", 50))),  # type: ignore[call-overload]
+            "volume": self._profile_int(rawProfile.get("volume"), int(base.get("volume", 100))),  # type: ignore[call-overload]
+            "capPitchChange": self._profile_cap_pitch(
+                rawProfile.get("capPitchChange"),
+                int(base.get("capPitchChange", 30)),  # type: ignore[call-overload]
+            ),
+            "sayCapForCapitals": self._profile_bool(
+                rawProfile.get("sayCapForCapitals"),
+                bool(base.get("sayCapForCapitals", False)),
+            ),
+            "beepForCapitals": self._profile_bool(
+                rawProfile.get("beepForCapitals"),
+                bool(base.get("beepForCapitals", False)),
+            ),
+            "useSpellingFunctionality": self._profile_bool(
+                rawProfile.get("useSpellingFunctionality"),
+                bool(base.get("useSpellingFunctionality", True)),
+            ),
+        }
+
     def _ensure_auto_language_profiles(self) -> None:
         candidates = {language.lower() for language in self._savedAutoLanguageCandidates}
         for language in self._languageValues:
+            languageKey = language.lower()
             profile = dict(self._autoLanguageProfiles.get(language, {}))
-            if not profile:
-                languageKey = language.lower()
-                for configuredLanguage, configuredProfile in self._autoLanguageProfiles.items():
-                    if configuredLanguage.lower() == languageKey:
-                        profile = dict(configuredProfile)
-                        break
-            profile.setdefault("enabled", language.lower() in candidates)
-            profile["voice"] = self._valid_profile_variant(language, profile.get("voice"))
-            profile["rate"] = self._profile_int(profile.get("rate"), int(self._speechDefaults["rate"]))  # type: ignore[call-overload]
-            profile["rateBoost"] = self._profile_bool(profile.get("rateBoost"), bool(self._speechDefaults["rateBoost"]))
-            profile["pitch"] = self._profile_int(profile.get("pitch"), int(self._speechDefaults["pitch"]))  # type: ignore[call-overload]
-            profile["volume"] = self._profile_int(profile.get("volume"), int(self._speechDefaults["volume"]))  # type: ignore[call-overload]
-            profile["capPitchChange"] = self._profile_cap_pitch(
-                profile.get("capPitchChange"),
-                int(self._speechDefaults["capPitchChange"]),  # type: ignore[call-overload]
+            staleKeys = [
+                configuredLanguage
+                for configuredLanguage in self._autoLanguageProfiles
+                if configuredLanguage != language and configuredLanguage.lower() == languageKey
+            ]
+            if not profile and staleKeys:
+                profile = dict(self._autoLanguageProfiles[staleKeys[0]])
+            for staleKey in staleKeys:
+                self._autoLanguageProfiles.pop(staleKey, None)
+            self._autoLanguageProfiles[language] = self._normalize_auto_language_profile(
+                profile,
+                enabledDefault=languageKey in candidates,
+                voice=self._valid_profile_variant(language, profile.get("voice")),
+                defaults=self._speechDefaults,
             )
-            profile["sayCapForCapitals"] = self._profile_bool(
-                profile.get("sayCapForCapitals"),
-                bool(self._speechDefaults["sayCapForCapitals"]),
-            )
-            profile["beepForCapitals"] = self._profile_bool(
-                profile.get("beepForCapitals"),
-                bool(self._speechDefaults["beepForCapitals"]),
-            )
-            profile["useSpellingFunctionality"] = self._profile_bool(
-                profile.get("useSpellingFunctionality"),
-                bool(self._speechDefaults["useSpellingFunctionality"]),
-            )
-            self._autoLanguageProfiles[language] = profile
 
     def _format_voice_choice(self, speaker: Speaker) -> str:
         return _("{voice} ({package})").format(voice=speaker.name, package=speaker.packageId)
@@ -1053,9 +1092,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self.autoProfileBeepCapsCheck.Enable(profileEnabled)
         self.autoProfileSpellingCheck.Enable(profileEnabled)
         self._refresh_auto_language_profile_value_controls()
-        self.autoLanguageStatusText.SetValue(self._auto_language_status_message())
-        resize_read_only_text_for_content(self.autoLanguageStatusText, minLines=2, maxLines=5)
-        self._refresh_settings_layout()
+        self._set_status_text(self.autoLanguageStatusText, self._auto_language_status_message())
 
     def _refresh_auto_language_profile_value_controls(self) -> None:
         if not hasattr(self, "_autoProfileValueLayoutItems"):
@@ -1096,18 +1133,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                     self._refresh_auto_language_controls()
             ui.message(_("Automatic language profiles were disabled because no languages are selected."))
         profiles = {
-            language: {
-                "enabled": self._profile_bool(profile.get("enabled"), False),
-                "voice": str(profile.get("voice") or ""),
-                "rate": self._profile_int(profile.get("rate"), 50),
-                "rateBoost": self._profile_bool(profile.get("rateBoost"), False),
-                "pitch": self._profile_int(profile.get("pitch"), 50),
-                "volume": self._profile_int(profile.get("volume"), 100),
-                "capPitchChange": self._profile_cap_pitch(profile.get("capPitchChange"), 30),
-                "sayCapForCapitals": self._profile_bool(profile.get("sayCapForCapitals"), False),
-                "beepForCapitals": self._profile_bool(profile.get("beepForCapitals"), False),
-                "useSpellingFunctionality": self._profile_bool(profile.get("useSpellingFunctionality"), True),
-            }
+            language: self._normalize_auto_language_profile(profile)
             for language, profile in self._autoLanguageProfiles.items()
             if language and isinstance(profile, dict)
         }

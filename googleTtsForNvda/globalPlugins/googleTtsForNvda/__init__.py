@@ -105,7 +105,9 @@ from .settings import GoogleTtsSettingsPanel
 from .uiUtils import (
     bind_read_only_text_focus_announcement,
     dialog_parent,
+    is_modal_dialog_open,
     is_secure_mode,
+    notify_modal_dialog_blocked,
     open_web_url,
     post_popup,
     pre_popup,
@@ -127,6 +129,7 @@ ensure_config_spec()
 _AUTO_LANGUAGE_NOTICE_ID = "notice"
 _dialog: VoiceManagerDialog | None = None
 _originalSetSynth: Any | None = None
+_originalInternalSetSynth: Any | None = None
 _originalSettingsDialogSetSynth: Any | None = None
 _originalAutoSettingsGetSettingMaker: Any | None = None
 _originalAutoSettingsUpdateValueForControl: Any | None = None
@@ -179,14 +182,16 @@ _missingVoicesPromptActive = False
 _edgeWebView2PromptActive = False
 _voiceDictLock = threading.RLock()
 _speechConfigOverlayLock = threading.RLock()
-_autoProfileSpeakDepth = 0
 _speakPipelineState = threading.local()
 _EDGE_WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 _EDGE_WEBVIEW2_DOWNLOAD_PAGE_URL = "https://developer.microsoft.com/microsoft-edge/webview2"
 _UNSET = object()
 _SET_SYNTH_WRAPPER_METADATA: dict[str, Any] | None = None
+_INTERNAL_SET_SYNTH_WRAPPER_METADATA: dict[str, Any] | None = None
 _retainedSetSynth: Any | None = None
+_retainedInternalSetSynth: Any | None = None
 _synthSelectionPatchActive = False
+_synthSelectionGuard = threading.local()
 _readOnlyTextSettingPatchActive: list[bool] | None = None
 _voiceDictionaryDialogPatchActive: list[bool] | None = None
 _voiceDictionaryLoadingPatchActive: list[bool] | None = None
@@ -200,6 +205,11 @@ def _wrap_nvda_callable(wrapper: Any, original: Any) -> Any:
     with contextlib.suppress(Exception):
         functools.wraps(original)(wrapper)
     return wrapper
+
+
+def _restore_patched_attr(target: Any, attr: str, patched: Any, original: Any) -> None:
+    if target is not None and original is not None and getattr(target, attr, None) is patched:
+        setattr(target, attr, original)
 
 
 def _extract_named_arg(
@@ -374,10 +384,14 @@ def _open_voice_manager(initialPage: str = "installed") -> None:
     global _dialog
     if is_secure_mode():
         return
+    if is_modal_dialog_open():
+        notify_modal_dialog_blocked()
+        return
     if _dialog is not None:
         if not window_is_alive(_dialog):
             _dialog = None
         else:
+            pre_popup()
             try:
                 isIconized = getattr(_dialog, "IsIconized", None)
                 if callable(isIconized) and isIconized():
@@ -393,6 +407,8 @@ def _open_voice_manager(initialPage: str = "installed") -> None:
                 return
             except RuntimeError:
                 _dialog = None
+            finally:
+                post_popup()
     engineError: EngineLibraryError | None = None
     parent = dialog_parent()
     pre_popup()
@@ -501,6 +517,48 @@ def show_edge_webview2_prompt() -> None:
         _edgeWebView2PromptActive = False
 
 
+def _maybe_prompt_blocked_google_tts_selection(name: Any, isFallback: bool) -> bool:
+    if name != SYNTH_NAME or isFallback:
+        return False
+    try:
+        if synthDriverHandler.getSynth() is None:
+            return False
+    except Exception:
+        return False
+    if edge_webview2_blocks_effective_runtime():
+        wx.CallAfter(show_edge_webview2_prompt)
+        return True
+    try:
+        voiceStatus = _google_tts_voice_status()
+    except EngineLibraryError as exc:
+        wx.CallAfter(_show_engine_library_error, exc)
+        return True
+    if voiceStatus != "ready":
+        wx.CallAfter(show_missing_voices_prompt, None, unusable=(voiceStatus == "unusable"))
+        return True
+    return False
+
+
+def _snapshot_wrapper_metadata(func: Any) -> dict[str, Any]:
+    return {
+        "__module__": func.__module__,
+        "__name__": func.__name__,
+        "__qualname__": func.__qualname__,
+        "__doc__": func.__doc__,
+        "__annotations__": dict(getattr(func, "__annotations__", {})),
+    }
+
+
+def _restore_wrapper_metadata(func: Any, metadata: dict[str, Any] | None) -> None:
+    if metadata is None:
+        return
+    for attrName, attrValue in metadata.items():
+        with contextlib.suppress(Exception):
+            setattr(func, attrName, attrValue)
+    with contextlib.suppress(Exception):
+        delattr(func, "__wrapped__")
+
+
 def _set_synth_with_google_tts_voice_prompt(
     *args: Any,
     **kwargs: Any,
@@ -510,31 +568,40 @@ def _set_synth_with_google_tts_voice_prompt(
     )
     # Keep the current synthesizer active so NVDA can speak the prompt instead of
     # showing its generic "could not load synthesizer" error first.
-    if _synthSelectionPatchActive and name == SYNTH_NAME and not isFallback:
-        if edge_webview2_blocks_effective_runtime():
-            wx.CallAfter(show_edge_webview2_prompt)
-            return True
-        try:
-            voiceStatus = _google_tts_voice_status()
-        except EngineLibraryError as exc:
-            wx.CallAfter(_show_engine_library_error, exc)
-            return True
-        if voiceStatus != "ready":
-            wx.CallAfter(show_missing_voices_prompt, None, unusable=(voiceStatus == "unusable"))
-            return True
+    if _synthSelectionPatchActive and _maybe_prompt_blocked_google_tts_selection(name, isFallback):
+        return True
     originalSetSynth = _originalSetSynth if _synthSelectionPatchActive else _retainedSetSynth
     if originalSetSynth is None:
         return False
-    return _call_set_synth_compat(
-        originalSetSynth,
-        name,
-        isFallback,
-        _leftToTry,
-        extraArgs,
-        extraKwargs,
-        explicitIsFallback=explicitIsFallback,
-        explicitLeftToTry=explicitLeftToTry,
-    )
+    prevDepth = getattr(_synthSelectionGuard, "depth", 0)
+    _synthSelectionGuard.depth = prevDepth + 1
+    try:
+        return _call_set_synth_compat(
+            originalSetSynth,
+            name,
+            isFallback,
+            _leftToTry,
+            extraArgs,
+            extraKwargs,
+            explicitIsFallback=explicitIsFallback,
+            explicitLeftToTry=explicitLeftToTry,
+        )
+    finally:
+        _synthSelectionGuard.depth = max(0, getattr(_synthSelectionGuard, "depth", 1) - 1)
+
+
+def _internal_set_synth_with_google_tts_voice_prompt(*args: Any, **kwargs: Any) -> bool:
+    name = args[0] if args else kwargs.get("name")
+    if (
+        _synthSelectionPatchActive
+        and getattr(_synthSelectionGuard, "depth", 0) == 0
+        and _maybe_prompt_blocked_google_tts_selection(name, False)
+    ):
+        return False
+    originalInternalSetSynth = _originalInternalSetSynth if _synthSelectionPatchActive else _retainedInternalSetSynth
+    if originalInternalSetSynth is None:
+        return False
+    return bool(_call_compat(originalInternalSetSynth, *args, **kwargs))
 
 
 def _callable_contains_target(func: Any, target: Any) -> bool:
@@ -558,10 +625,57 @@ def _unwrap_self_reference(func: Any, target: Any) -> Any:
     return current
 
 
+def _patch_internal_set_synth() -> None:
+    global _originalInternalSetSynth, _retainedInternalSetSynth, _INTERNAL_SET_SYNTH_WRAPPER_METADATA
+    if _originalInternalSetSynth is not None or not hasattr(synthDriverHandler, "_setSynth"):
+        return
+    currentInternal = getattr(synthDriverHandler, "_setSynth", None)
+    if not callable(currentInternal):
+        return
+    if _retainedInternalSetSynth is not None and _callable_contains_target(
+        currentInternal, _internal_set_synth_with_google_tts_voice_prompt
+    ):
+        _originalInternalSetSynth = _retainedInternalSetSynth
+        _retainedInternalSetSynth = None
+        return
+    originalInternal = _unwrap_self_reference(currentInternal, _internal_set_synth_with_google_tts_voice_prompt)
+    if originalInternal is None:
+        return
+    _retainedInternalSetSynth = None
+    _originalInternalSetSynth = originalInternal
+    if _INTERNAL_SET_SYNTH_WRAPPER_METADATA is None:
+        _INTERNAL_SET_SYNTH_WRAPPER_METADATA = _snapshot_wrapper_metadata(
+            _internal_set_synth_with_google_tts_voice_prompt
+        )
+    _wrap_nvda_callable(_internal_set_synth_with_google_tts_voice_prompt, _originalInternalSetSynth)
+    synthDriverHandler._setSynth = _internal_set_synth_with_google_tts_voice_prompt
+
+
+def _unpatch_internal_set_synth() -> None:
+    global _originalInternalSetSynth, _retainedInternalSetSynth, _INTERNAL_SET_SYNTH_WRAPPER_METADATA
+    if _originalInternalSetSynth is None:
+        return
+    stillReferenced = False
+    if getattr(synthDriverHandler, "_setSynth", None) is _internal_set_synth_with_google_tts_voice_prompt:
+        synthDriverHandler._setSynth = _originalInternalSetSynth
+    else:
+        stillReferenced = True
+    if stillReferenced:
+        _retainedInternalSetSynth = _originalInternalSetSynth
+    else:
+        _retainedInternalSetSynth = None
+        _restore_wrapper_metadata(
+            _internal_set_synth_with_google_tts_voice_prompt, _INTERNAL_SET_SYNTH_WRAPPER_METADATA
+        )
+        _INTERNAL_SET_SYNTH_WRAPPER_METADATA = None
+    _originalInternalSetSynth = None
+
+
 def _patch_synth_selection() -> None:
     global _originalSetSynth, _originalSettingsDialogSetSynth, _SET_SYNTH_WRAPPER_METADATA
     global _retainedSetSynth, _synthSelectionPatchActive
     if _originalSetSynth is not None:
+        _patch_internal_set_synth()
         return
     currentSetSynth = synthDriverHandler.setSynth
     if _retainedSetSynth is not None and _callable_contains_target(
@@ -576,6 +690,7 @@ def _patch_synth_selection() -> None:
             if dialogSetSynth is _originalSetSynth:
                 _originalSettingsDialogSetSynth = dialogSetSynth
                 settingsDialogs.setSynth = _set_synth_with_google_tts_voice_prompt
+        _patch_internal_set_synth()
         return
     originalSetSynth = _unwrap_self_reference(currentSetSynth, _set_synth_with_google_tts_voice_prompt)
     if originalSetSynth is None:
@@ -584,13 +699,7 @@ def _patch_synth_selection() -> None:
     _retainedSetSynth = None
     _originalSetSynth = originalSetSynth
     if _SET_SYNTH_WRAPPER_METADATA is None:
-        _SET_SYNTH_WRAPPER_METADATA = {
-            "__module__": _set_synth_with_google_tts_voice_prompt.__module__,
-            "__name__": _set_synth_with_google_tts_voice_prompt.__name__,
-            "__qualname__": _set_synth_with_google_tts_voice_prompt.__qualname__,
-            "__doc__": _set_synth_with_google_tts_voice_prompt.__doc__,
-            "__annotations__": dict(getattr(_set_synth_with_google_tts_voice_prompt, "__annotations__", {})),
-        }
+        _SET_SYNTH_WRAPPER_METADATA = _snapshot_wrapper_metadata(_set_synth_with_google_tts_voice_prompt)
     _wrap_nvda_callable(_set_synth_with_google_tts_voice_prompt, _originalSetSynth)
     synthDriverHandler.setSynth = _set_synth_with_google_tts_voice_prompt
     settingsDialogs = getattr(gui, "settingsDialogs", None)
@@ -599,14 +708,17 @@ def _patch_synth_selection() -> None:
         if dialogSetSynth is None or dialogSetSynth is originalSetSynth:
             _originalSettingsDialogSetSynth = originalSetSynth
             settingsDialogs.setSynth = _set_synth_with_google_tts_voice_prompt
+    _patch_internal_set_synth()
 
 
 def _unpatch_synth_selection() -> None:
     global _originalSetSynth, _originalSettingsDialogSetSynth, _SET_SYNTH_WRAPPER_METADATA
     global _retainedSetSynth, _synthSelectionPatchActive
     if _originalSetSynth is None:
+        _unpatch_internal_set_synth()
         return
     _synthSelectionPatchActive = False
+    _unpatch_internal_set_synth()
     stillReferenced = False
     if getattr(synthDriverHandler, "setSynth", None) is _set_synth_with_google_tts_voice_prompt:
         synthDriverHandler.setSynth = _originalSetSynth
@@ -622,13 +734,8 @@ def _unpatch_synth_selection() -> None:
         _retainedSetSynth = _originalSetSynth
     else:
         _retainedSetSynth = None
-        if _SET_SYNTH_WRAPPER_METADATA is not None:
-            for attrName, attrValue in _SET_SYNTH_WRAPPER_METADATA.items():
-                with contextlib.suppress(Exception):
-                    setattr(_set_synth_with_google_tts_voice_prompt, attrName, attrValue)
-            with contextlib.suppress(Exception):
-                delattr(_set_synth_with_google_tts_voice_prompt, "__wrapped__")
-            _SET_SYNTH_WRAPPER_METADATA = None
+        _restore_wrapper_metadata(_set_synth_with_google_tts_voice_prompt, _SET_SYNTH_WRAPPER_METADATA)
+        _SET_SYNTH_WRAPPER_METADATA = None
     _originalSetSynth = None
     _originalSettingsDialogSetSynth = None
 
@@ -847,26 +954,28 @@ def _patch_read_only_text_setting() -> None:
         if not patchActive[0]:
             return _call_compat(originalRefreshGui, self, *args, **kwargs)
         try:
-            hadAliveSettingsRef = bool(
-                callable(getattr(self, "_currentSettingsRef", None)) and self._currentSettingsRef() is not None
-            )
+            ref = getattr(self, "_currentSettingsRef", None)
+            prevSettings = ref() if callable(ref) else None
             result = _call_compat(originalRefreshGui, self, *args, **kwargs)
-            if hadAliveSettingsRef:
-                try:
-                    settingsInst = self.getSettings()
-                    if getattr(settingsInst, "name", "") == SYNTH_NAME and isinstance(
-                        getattr(self, "sizerDict", None), dict
-                    ):
-                        supportedIds = {getattr(s, "id", "") for s in getattr(settingsInst, "supportedSettings", ())}
-                        for name, sizer in self.sizerDict.items():
-                            if name not in supportedIds:
-                                self.settingsSizer.Hide(sizer)
-                        self.updateDriverSettings()
-                        _hide_google_tts_auto_profile_speech_controls(self)
-                    elif getattr(self, "_googleTtsHidAutoProfileSpeechControls", False):
-                        _hide_google_tts_auto_profile_speech_controls(self)
-                except Exception:
-                    log.debugWarning("Could not sync Google TTS Speech Settings panel on refresh.", exc_info=True)
+            try:
+                settingsInst = self.getSettings()
+                if (
+                    prevSettings is settingsInst
+                    and getattr(settingsInst, "name", "") == SYNTH_NAME
+                    and isinstance(getattr(self, "sizerDict", None), dict)
+                ):
+                    supportedIds = {getattr(s, "id", "") for s in getattr(settingsInst, "supportedSettings", ())}
+                    for name, sizer in self.sizerDict.items():
+                        if name not in supportedIds:
+                            self.settingsSizer.Hide(sizer)
+                    self.updateDriverSettings()
+                    _hide_google_tts_auto_profile_speech_controls(self)
+                elif getattr(self, "_googleTtsHidAutoProfileSpeechControls", False) and (
+                    getattr(settingsInst, "name", "") != SYNTH_NAME or prevSettings is settingsInst
+                ):
+                    _hide_google_tts_auto_profile_speech_controls(self)
+            except Exception:
+                log.debugWarning("Could not sync Google TTS Speech Settings panel on refresh.", exc_info=True)
             return result
         except RuntimeError as exc:
             if window_is_alive(self) and "has been deleted" not in str(exc):
@@ -913,31 +1022,23 @@ def _unpatch_read_only_text_setting() -> None:
         _readOnlyTextSettingPatchActive[0] = False
         _readOnlyTextSettingPatchActive = None
     autoSettingsMixin = getattr(gui.settingsDialogs, "AutoSettingsMixin", None)
-    if autoSettingsMixin is not None:
-        if getattr(autoSettingsMixin, "_getSettingMaker", None) is _patchedAutoSettingsGetSettingMaker:
-            autoSettingsMixin._getSettingMaker = _originalAutoSettingsGetSettingMaker
-        if (
-            _originalAutoSettingsUpdateValueForControl is not None
-            and getattr(autoSettingsMixin, "_updateValueForControl", None) is _patchedAutoSettingsUpdateValueForControl
-        ):
-            autoSettingsMixin._updateValueForControl = _originalAutoSettingsUpdateValueForControl
-        if (
-            _originalAutoSettingsOnDiscard is not None
-            and getattr(autoSettingsMixin, "onDiscard", None) is _patchedAutoSettingsOnDiscard
-        ):
-            autoSettingsMixin.onDiscard = _originalAutoSettingsOnDiscard
-        if (
-            _originalAutoSettingsRefreshGui is not None
-            and getattr(autoSettingsMixin, "refreshGui", None) is _patchedAutoSettingsRefreshGui
-        ):
-            autoSettingsMixin.refreshGui = _originalAutoSettingsRefreshGui
+    _restore_patched_attr(
+        autoSettingsMixin, "_getSettingMaker", _patchedAutoSettingsGetSettingMaker, _originalAutoSettingsGetSettingMaker
+    )
+    _restore_patched_attr(
+        autoSettingsMixin,
+        "_updateValueForControl",
+        _patchedAutoSettingsUpdateValueForControl,
+        _originalAutoSettingsUpdateValueForControl,
+    )
+    _restore_patched_attr(autoSettingsMixin, "onDiscard", _patchedAutoSettingsOnDiscard, _originalAutoSettingsOnDiscard)
+    _restore_patched_attr(
+        autoSettingsMixin, "refreshGui", _patchedAutoSettingsRefreshGui, _originalAutoSettingsRefreshGui
+    )
     voiceSettingsPanel = getattr(gui.settingsDialogs, "VoiceSettingsPanel", None)
-    if (
-        voiceSettingsPanel is not None
-        and _originalVoiceSettingsMakeSettings is not None
-        and getattr(voiceSettingsPanel, "makeSettings", None) is _patchedVoiceSettingsMakeSettings
-    ):
-        voiceSettingsPanel.makeSettings = _originalVoiceSettingsMakeSettings
+    _restore_patched_attr(
+        voiceSettingsPanel, "makeSettings", _patchedVoiceSettingsMakeSettings, _originalVoiceSettingsMakeSettings
+    )
     _originalAutoSettingsGetSettingMaker = None
     _originalAutoSettingsUpdateValueForControl = None
     _originalAutoSettingsOnDiscard = None
@@ -1013,7 +1114,7 @@ def _patch_voice_dictionary_dialog() -> None:
 
     def popup_settings_dialog(dialog: Any, *args: Any, **kwargs: Any) -> Any:
         global _activeLoadedVoiceDictVariant
-        if patchActive[0] and _is_voice_dictionary_dialog(dialog):
+        if patchActive[0] and _is_voice_dictionary_dialog(dialog) and not is_modal_dialog_open():
             if _google_auto_language_detection_active():
                 _show_voice_dictionary_auto_language_message()
                 return None
@@ -1043,8 +1144,7 @@ def _unpatch_voice_dictionary_dialog() -> None:
         _voiceDictionaryDialogPatchActive[0] = False
         _voiceDictionaryDialogPatchActive = None
     mainFrame = getattr(gui, "mainFrame", None)
-    if mainFrame is not None and getattr(mainFrame, "popupSettingsDialog", None) is _patchedPopupSettingsDialog:
-        mainFrame.popupSettingsDialog = _originalPopupSettingsDialog
+    _restore_patched_attr(mainFrame, "popupSettingsDialog", _patchedPopupSettingsDialog, _originalPopupSettingsDialog)
     _originalPopupSettingsDialog = None
     _patchedPopupSettingsDialog = None
 
@@ -1074,19 +1174,23 @@ _same_language = _language_matches
 def _nvda_unicode_normalization_enabled() -> bool:
     try:
         speechConf = config.conf["speech"]
-        if isinstance(speechConf, dict):
-            value = speechConf.get("unicodeNormalization", False)
-        else:
-            value = speechConf["unicodeNormalization"]
-        if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on", "enabled")
-        return bool(value)
+        value = (
+            speechConf.get("unicodeNormalization", False)
+            if isinstance(speechConf, dict)
+            else speechConf["unicodeNormalization"]
+        )
+        return audio_math.coerce_bool(value, False)
     except Exception:
         return False
 
 
 def _google_lang_change_command(language: str | None, *, spelling: bool = False) -> LangChangeCommand:
-    command = LangChangeCommand(_normalize_nvda_locale_for_language(language) or _nvda_locale_for_language(language))
+    nvdaLocale = (
+        None
+        if language is None
+        else (_normalize_nvda_locale_for_language(language) or _nvda_locale_for_language(language))
+    )
+    command = LangChangeCommand(nvdaLocale)
     try:
         setattr(command, _GOOGLE_TTS_LANG_CHANGE_ATTR, language)
         if spelling:
@@ -1235,10 +1339,10 @@ def _auto_profile_character_settings_for_language(synth: Any, language: str | No
     }
 
 
-def _auto_profile_character_context_for_text(
+def _auto_profile_character_context_with_language(
     locale: str | None,
     text: str | None,
-) -> tuple[dict[str, Any], str | None] | None:
+) -> tuple[dict[str, Any], str | None, str | None] | None:
     if not isinstance(text, str):
         return None
     try:
@@ -1250,10 +1354,21 @@ def _auto_profile_character_context_for_text(
         if settings is None:
             return None
         effectiveLocale = _nvda_locale_for_language(targetLanguage) or _nvda_locale_for_language(locale) or locale
-        return settings, effectiveLocale
+        return settings, effectiveLocale, targetLanguage
     except Exception:
         log.debugWarning("Could not resolve Google TTS auto-language character settings.", exc_info=True)
         return None
+
+
+def _auto_profile_character_context_for_text(
+    locale: str | None,
+    text: str | None,
+) -> tuple[dict[str, Any], str | None] | None:
+    context = _auto_profile_character_context_with_language(locale, text)
+    if context is None:
+        return None
+    settings, effectiveLocale, _targetLanguage = context
+    return settings, effectiveLocale
 
 
 def _single_auto_profile_character_settings() -> dict[str, Any] | None:
@@ -1465,18 +1580,13 @@ def _unpatch_google_tts_voice_dictionary_loading() -> None:
     if _voiceDictionaryLoadingPatchActive is not None:
         _voiceDictionaryLoadingPatchActive[0] = False
         _voiceDictionaryLoadingPatchActive = None
-    if (
-        _originalSpeechDictLoadVoiceDict is not None
-        and getattr(speechDictHandler, "loadVoiceDict", None) is _patchedSpeechDictLoadVoiceDict
-    ):
-        speechDictHandler.loadVoiceDict = _originalSpeechDictLoadVoiceDict
+    _restore_patched_attr(
+        speechDictHandler, "loadVoiceDict", _patchedSpeechDictLoadVoiceDict, _originalSpeechDictLoadVoiceDict
+    )
     definitions = getattr(speechDictHandler, "definitions", None)
-    if (
-        definitions is not None
-        and _originalSpeechDictDefinitionsLoadVoiceDict is not None
-        and getattr(definitions, "loadVoiceDict", None) is _patchedSpeechDictLoadVoiceDict
-    ):
-        definitions.loadVoiceDict = _originalSpeechDictDefinitionsLoadVoiceDict
+    _restore_patched_attr(
+        definitions, "loadVoiceDict", _patchedSpeechDictLoadVoiceDict, _originalSpeechDictDefinitionsLoadVoiceDict
+    )
     _originalSpeechDictLoadVoiceDict = None
     _originalSpeechDictDefinitionsLoadVoiceDict = None
     _patchedSpeechDictLoadVoiceDict = None
@@ -1510,20 +1620,26 @@ def _strip_external_lang_changes_and_coalesce(speechSequence: list[Any]) -> list
     return normalizedSequence
 
 
+def _strip_google_profile_lang_commands(speechSequence: list[Any]) -> list[Any]:
+    if any(isinstance(item, _GoogleTtsProfileLangCommand) for item in speechSequence):
+        return [item for item in speechSequence if not isinstance(item, _GoogleTtsProfileLangCommand)]
+    return speechSequence
+
+
 def _filter_auto_language_speech_sequence(speechSequence: list[Any], *args: Any, **kwargs: Any) -> list[Any]:
     try:
         synth = synthDriverHandler.getSynth()
     except Exception:
-        return speechSequence
+        return _strip_google_profile_lang_commands(speechSequence)
     if getattr(synth, "name", "") != SYNTH_NAME:
-        return speechSequence
+        return _strip_google_profile_lang_commands(speechSequence)
     try:
         autoLanguageEnabled = bool(synth._auto_language_detection_enabled())
     except Exception:
         log.debugWarning("Could not read Google TTS automatic language profile state.", exc_info=True)
         autoLanguageEnabled = False
     if not autoLanguageEnabled:
-        return speechSequence
+        return _strip_google_profile_lang_commands(speechSequence)
     speechSequence = _strip_external_lang_changes_and_coalesce(speechSequence)
     try:
         candidates = synth._auto_language_candidates()
@@ -1534,7 +1650,7 @@ def _filter_auto_language_speech_sequence(speechSequence: list[Any], *args: Any,
     if len(candidates) <= 1:
         singleProfileFiltered: list[Any] = []
         for item in speechSequence:
-            if isinstance(item, LangChangeCommand):
+            if isinstance(item, (LangChangeCommand, _GoogleTtsProfileLangCommand)):
                 continue
             if isinstance(item, str) and item:
                 singleProfileFiltered.append(language_profiles.normalize_mathematical_alphanumeric(item))
@@ -1600,17 +1716,19 @@ def _filter_auto_language_speech_sequence(speechSequence: list[Any], *args: Any,
             if not stripped:
                 filtered.append(item)
                 continue
+            normalizedItem = language_profiles.normalize_mathematical_alphanumeric(item)
+            normalizedStripped = normalizedItem.strip() or stripped
             # Multi-item utterances with CharacterModeCommand (such as UI access key announcements)
             # stay in the active utterance language rather than switching to preferredLanguage.
             if inCharacterMode and not inSpellingSequence and nonEmptyStrCount > 1 and currentAutoLanguage is not None:
-                filtered.append(language_profiles.normalize_mathematical_alphanumeric(item))
+                filtered.append(normalizedItem)
                 continue
             # Typing, spelling, and character navigation mode:
             # Route directly to preferred language (or matching non-preferred candidate script for a single char).
-            isSingleGrapheme = language_profiles.is_single_grapheme_token(stripped)
+            isSingleGrapheme = language_profiles.is_single_grapheme_token(normalizedStripped)
             if preferred and (inCharacterMode or inSpellingSequence or (nonEmptyStrCount == 1 and isSingleGrapheme)):
                 nonPreferredMatch = (
-                    language_detector.resolve_single_grapheme_candidate(stripped, candidates, preferred)
+                    language_detector.resolve_single_grapheme_candidate(normalizedStripped, candidates, preferred)
                     if isSingleGrapheme
                     else None
                 )
@@ -1624,7 +1742,7 @@ def _filter_auto_language_speech_sequence(speechSequence: list[Any], *args: Any,
                 if targetLang is not None and not _same_language(currentAutoLanguage, targetLang):
                     _append_google_lang_change(filtered, targetLang)
                     currentAutoLanguage = targetLang
-                filtered.append(language_profiles.normalize_mathematical_alphanumeric(item))
+                filtered.append(normalizedItem)
                 continue
 
             if candidates and preferred:
@@ -1818,28 +1936,10 @@ def _patch_auto_language_voice_dictionary() -> None:
 
     def make_speak_with_auto_profile(targetSpeak: Any) -> Any:
         def wrapped_speak_with_auto_profile(*args: Any, **kwargs: Any) -> Any:
-            global _autoProfileSpeakDepth
             if targetSpeak is None:
                 return None
             if not patchActive[0] or not _google_auto_language_detection_active():
                 return _call_compat(targetSpeak, *args, **kwargs)
-            effectiveArgs = args
-            effectiveKwargs = kwargs
-            if (
-                not _autoLanguageSpeechFilterRegistered
-                and getattr(_speakPipelineState, "depth", 0) == 0
-                and not callable(getattr(_speech_filter_extension(), "register", None))
-            ):
-                speechSequence = _extract_named_arg(args, kwargs, "speechSequence", 0)
-                if speechSequence is not None:
-                    try:
-                        filteredSequence = _filter_auto_language_speech_sequence(list(speechSequence))
-                        effectiveArgs, effectiveKwargs = _replace_speech_sequence_arg(args, kwargs, filteredSequence)
-                    except Exception:
-                        log.debugWarning(
-                            "Could not apply Google TTS auto-language speech filter fallback.",
-                            exc_info=True,
-                        )
             multipleProfiles = _google_auto_language_multiple_profiles_active()
             with _speechConfigOverlayLock, contextlib.ExitStack() as stack:
                 try:
@@ -1853,13 +1953,31 @@ def _patch_auto_language_voice_dictionary() -> None:
                         stack.enter_context(_temporary_config_override(speechConfig, speechUpdates))
                 except Exception:
                     log.debugWarning("Could not apply Google TTS auto-language speech flags.", exc_info=True)
-                _autoProfileSpeakDepth += 1
-                _speakPipelineState.depth = getattr(_speakPipelineState, "depth", 0) + 1
+                prevDepth = getattr(_speakPipelineState, "depth", 0)
+                _speakPipelineState.depth = prevDepth + 1
                 try:
+                    effectiveArgs = args
+                    effectiveKwargs = kwargs
+                    if (
+                        not _autoLanguageSpeechFilterRegistered
+                        and prevDepth == 0
+                        and not callable(getattr(_speech_filter_extension(), "register", None))
+                    ):
+                        speechSequence = _extract_named_arg(args, kwargs, "speechSequence", 0)
+                        if speechSequence is not None:
+                            try:
+                                filteredSequence = _filter_auto_language_speech_sequence(list(speechSequence))
+                                effectiveArgs, effectiveKwargs = _replace_speech_sequence_arg(
+                                    args, kwargs, filteredSequence
+                                )
+                            except Exception:
+                                log.debugWarning(
+                                    "Could not apply Google TTS auto-language speech filter fallback.",
+                                    exc_info=True,
+                                )
                     return _call_compat(targetSpeak, *effectiveArgs, **effectiveKwargs)
                 finally:
                     _speakPipelineState.depth = max(0, getattr(_speakPipelineState, "depth", 1) - 1)
-                    _autoProfileSpeakDepth = max(0, _autoProfileSpeakDepth - 1)
 
         return _wrap_nvda_callable(wrapped_speak_with_auto_profile, targetSpeak)
 
@@ -1895,11 +2013,6 @@ def _patch_auto_language_voice_dictionary() -> None:
 
         return _wrap_nvda_callable(wrapped_speak_without_pauses_with_auto_profile, targetSpeakWithoutPauses)
 
-    def speak_without_pauses_with_auto_profile(*args: Any, **kwargs: Any) -> bool:
-        if _patchedSayAllSpeakWithoutPauses is not None:
-            return bool(_patchedSayAllSpeakWithoutPauses(*args, **kwargs))
-        return False
-
     def process_text_with_auto_voice_dictionary(*args: Any, **kwargs: Any) -> str:
         if not patchActive[0]:
             return str(_call_compat(originalProcessText, *args, **kwargs))
@@ -1924,44 +2037,52 @@ def _patch_auto_language_voice_dictionary() -> None:
             )
             return str(_call_compat(originalProcessText, *updatedArgs, **updatedKwargs))
 
+        if (locale is not None and not isinstance(locale, str)) or not isinstance(text, str):
+            return call_original_with_locale()
+
+        effectiveLocale: str | None = None
+        effectiveArgs = args
+        effectiveKwargs = kwargs
+        synth: Any = None
+        currentVariant = ""
+        restoreVoiceDict = False
         try:
-            if not isinstance(locale, str) or not isinstance(text, str):
-                return call_original_with_locale()
             synth = synthDriverHandler.getSynth()
-            if getattr(synth, "name", "") != SYNTH_NAME:
-                return call_original_with_locale()
-            normalizedText = _normalize_text_for_auto_profile(text)
-            effectiveArgs = args
-            effectiveKwargs = kwargs
-            if normalizedText != text:
-                text = normalizedText
-                effectiveArgs, effectiveKwargs = _replace_text_locale(
-                    args,
-                    kwargs,
-                    textIndex=1,
-                    localeIndex=0,
-                    text=normalizedText,
-                )
-            if not synth._auto_language_detection_enabled():
-                return call_original_with_locale(None, effectiveArgs, effectiveKwargs)
-            targetLanguage = _auto_language_for_process_text(synth, locale, text)
-            effectiveLocale = _nvda_locale_for_language(targetLanguage) or _nvda_locale_for_language(locale) or locale
-            targetVariant = _auto_profile_variant_for_language(synth, targetLanguage or effectiveLocale)
-            currentVariant = _current_google_tts_speaker_id(synth)
-            restoreVoiceDict = False
-            try:
-                if targetVariant and targetVariant != currentVariant:
-                    restoreVoiceDict = _load_voice_dictionary_for_voice(synth, targetVariant)
-                return call_original_with_locale(effectiveLocale, effectiveArgs, effectiveKwargs)
-            finally:
-                if restoreVoiceDict:
-                    try:
-                        _load_voice_dictionary_for_voice(synth, currentVariant)
-                    except Exception:
-                        log.debugWarning("Could not restore Google TTS voice dictionary.", exc_info=True)
+            if getattr(synth, "name", "") == SYNTH_NAME:
+                normalizedText = _normalize_text_for_auto_profile(text)
+                if normalizedText != text:
+                    text = normalizedText
+                    effectiveArgs, effectiveKwargs = _replace_text_locale(
+                        args,
+                        kwargs,
+                        textIndex=1,
+                        localeIndex=0,
+                        text=normalizedText,
+                    )
+                if synth._auto_language_detection_enabled():
+                    targetLanguage = _auto_language_for_process_text(synth, locale, text)
+                    effectiveLocale = (
+                        _nvda_locale_for_language(targetLanguage) or _nvda_locale_for_language(locale) or locale
+                    )
+                    targetVariant = _auto_profile_variant_for_language(synth, targetLanguage or effectiveLocale)
+                    currentVariant = _current_google_tts_speaker_id(synth)
+                    if targetVariant and targetVariant != currentVariant:
+                        restoreVoiceDict = _load_voice_dictionary_for_voice(synth, targetVariant)
         except Exception:
             log.debugWarning("Could not apply Google TTS auto-language voice dictionary.", exc_info=True)
-            return call_original_with_locale()
+            effectiveLocale = None
+            effectiveArgs = args
+            effectiveKwargs = kwargs
+            restoreVoiceDict = False
+
+        try:
+            return call_original_with_locale(effectiveLocale, effectiveArgs, effectiveKwargs)
+        finally:
+            if restoreVoiceDict and synth is not None:
+                try:
+                    _load_voice_dictionary_for_voice(synth, currentVariant)
+                except Exception:
+                    log.debugWarning("Could not restore Google TTS voice dictionary.", exc_info=True)
 
     _wrap_nvda_callable(process_text_with_auto_voice_dictionary, originalProcessText)
 
@@ -1990,18 +2111,13 @@ def _patch_auto_language_voice_dictionary() -> None:
             if isinstance(text, str) and text != rawText
             else (args, kwargs)
         )
-        context = _auto_profile_character_context_for_text(rawLocale, text)
+        context = _auto_profile_character_context_with_language(rawLocale, text)
         if not context:
             yield from _call_compat(targetFunc, *rawArgs, **rawKwargs)
             return
-        settings, effectiveLocale = context
+        settings, effectiveLocale, targetLanguage = context
         multipleProfiles = _google_auto_language_multiple_profiles_active()
-        try:
-            if synth is None:
-                synth = synthDriverHandler.getSynth()
-            spellingLanguage = _auto_language_for_spelling_text(synth, text) or effectiveLocale
-        except Exception:
-            spellingLanguage = effectiveLocale
+        spellingLanguage = targetLanguage or effectiveLocale
         effectiveArgs, effectiveKwargs = _replace_text_locale(
             rawArgs,
             rawKwargs,
@@ -2122,29 +2238,28 @@ def _patch_auto_language_voice_dictionary() -> None:
         originalShouldMakeLangChangeCommand,
     )
 
-    def should_switch_voice_with_auto_profile(*args: Any, **kwargs: Any) -> bool:
-        if patchActive[0] and _google_auto_language_detection_active():
-            return _google_auto_language_multiple_profiles_active()
-        if originalShouldSwitchVoice is not None:
-            return bool(_call_compat(originalShouldSwitchVoice, *args, **kwargs))
-        if originalManagerShouldSwitchVoice is not None:
-            return bool(_call_compat(originalManagerShouldSwitchVoice, *args, **kwargs))
-        return False
+    def _make_should_switch_voice_wrapper(targetFn: Any, fallbackFn: Any = None) -> Any:
+        def should_switch_voice_with_auto_profile(*args: Any, **kwargs: Any) -> bool:
+            if patchActive[0] and _google_auto_language_detection_active():
+                return _google_auto_language_multiple_profiles_active()
+            if targetFn is not None:
+                return bool(_call_compat(targetFn, *args, **kwargs))
+            if fallbackFn is not None:
+                return bool(_call_compat(fallbackFn, *args, **kwargs))
+            return False
 
-    _wrap_nvda_callable(
-        should_switch_voice_with_auto_profile,
-        originalShouldSwitchVoice or originalManagerShouldSwitchVoice,
+        return _wrap_nvda_callable(should_switch_voice_with_auto_profile, targetFn or fallbackFn)
+
+    should_switch_voice_with_auto_profile = _make_should_switch_voice_wrapper(
+        originalShouldSwitchVoice,
+        originalManagerShouldSwitchVoice,
     )
     if originalManagerShouldSwitchVoice is None or originalManagerShouldSwitchVoice is originalShouldSwitchVoice:
         manager_should_switch_voice_with_auto_profile = should_switch_voice_with_auto_profile
     else:
-
-        def manager_should_switch_voice_with_auto_profile(*args: Any, **kwargs: Any) -> bool:
-            if patchActive[0] and _google_auto_language_detection_active():
-                return _google_auto_language_multiple_profiles_active()
-            return bool(_call_compat(originalManagerShouldSwitchVoice, *args, **kwargs))
-
-        _wrap_nvda_callable(manager_should_switch_voice_with_auto_profile, originalManagerShouldSwitchVoice)
+        manager_should_switch_voice_with_auto_profile = _make_should_switch_voice_wrapper(
+            originalManagerShouldSwitchVoice
+        )
 
     def _patch_say_all_handler() -> None:
         global _originalSayAllSpeak, _originalSayAllSpeakWithoutPauses
@@ -2247,81 +2362,65 @@ def _unpatch_auto_language_voice_dictionary() -> None:
     if _autoLanguagePatchActive is not None:
         _autoLanguagePatchActive[0] = False
         _autoLanguagePatchActive = None
-    if _originalSpeechSpeak is not None and getattr(speechModule, "speak", None) is _patchedSpeechSpeak:
-        speechModule.speak = _originalSpeechSpeak
-    if _originalSpeechPackageSpeak is not None and getattr(speech, "speak", None) is _patchedSpeechPackageSpeak:
-        speech.speak = _originalSpeechPackageSpeak
+    _restore_patched_attr(speechModule, "speak", _patchedSpeechSpeak, _originalSpeechSpeak)
+    _restore_patched_attr(speech, "speak", _patchedSpeechPackageSpeak, _originalSpeechPackageSpeak)
     sayAllSpeechWithoutPauses = (
         getattr(getattr(sayAllModule, "SayAllHandler", None), "speechWithoutPausesInstance", None)
         if sayAllModule is not None
         else None
     )
-    if (
-        sayAllSpeechWithoutPauses is not None
-        and _originalSayAllSpeak is not None
-        and getattr(sayAllSpeechWithoutPauses, "speak", None) is _patchedSayAllSpeak
-    ):
-        sayAllSpeechWithoutPauses.speak = _originalSayAllSpeak
-    if (
-        sayAllSpeechWithoutPauses is not None
-        and _originalSayAllSpeakWithoutPauses is not None
-        and getattr(sayAllSpeechWithoutPauses, "speakWithoutPauses", None) is _patchedSayAllSpeakWithoutPauses
-    ):
-        sayAllSpeechWithoutPauses.speakWithoutPauses = _originalSayAllSpeakWithoutPauses
-    if (
-        sayAllModule is not None
-        and _originalSayAllInitialize is not None
-        and getattr(sayAllModule, "initialize", None) is _patchedSayAllInitialize
-    ):
-        sayAllModule.initialize = _originalSayAllInitialize
-    if getattr(speechModule, "processText", None) is _patchedSpeechProcessText:
-        speechModule.processText = _originalSpeechProcessText
-    if (
-        _originalSpeechPackageProcessText is not None
-        and getattr(speech, "processText", None) is _patchedSpeechProcessText
-    ):
-        speech.processText = _originalSpeechPackageProcessText
-    if getattr(speechModule, "getSpellingSpeech", None) is _patchedSpeechGetSpellingSpeech:
-        speechModule.getSpellingSpeech = _originalSpeechGetSpellingSpeech
-    if (
-        _originalSpeechPackageGetSpellingSpeech is not None
-        and getattr(speech, "getSpellingSpeech", None) is _patchedSpeechGetSpellingSpeech
-    ):
-        speech.getSpellingSpeech = _originalSpeechPackageGetSpellingSpeech
-    if (
-        _originalSpeechGetSingleCharDescription is not None
-        and getattr(speechModule, "getSingleCharDescription", None) is _patchedSpeechGetSingleCharDescription
-    ):
-        speechModule.getSingleCharDescription = _originalSpeechGetSingleCharDescription
-    if (
-        _originalSpeechPackageGetSingleCharDescription is not None
-        and getattr(speech, "getSingleCharDescription", None) is _patchedSpeechGetSingleCharDescription
-    ):
-        speech.getSingleCharDescription = _originalSpeechPackageGetSingleCharDescription
-    if (
-        _originalShortcutKeysShouldUseSpellingFunctionality is not None
-        and getattr(shortcutKeysModule, "shouldUseSpellingFunctionality", None)
-        is _patchedShortcutKeysShouldUseSpellingFunctionality
-    ):
-        shortcutKeysModule.shouldUseSpellingFunctionality = _originalShortcutKeysShouldUseSpellingFunctionality
-    if languageHandlingModule is not None:
-        if (
-            _originalLanguageHandlingShouldMakeLangChangeCommand is not None
-            and getattr(languageHandlingModule, "shouldMakeLangChangeCommand", None)
-            is _patchedLanguageHandlingShouldMakeLangChangeCommand
-        ):
-            languageHandlingModule.shouldMakeLangChangeCommand = _originalLanguageHandlingShouldMakeLangChangeCommand
-        if (
-            _originalLanguageHandlingShouldSwitchVoice is not None
-            and getattr(languageHandlingModule, "shouldSwitchVoice", None) is _patchedLanguageHandlingShouldSwitchVoice
-        ):
-            languageHandlingModule.shouldSwitchVoice = _originalLanguageHandlingShouldSwitchVoice
-    if (
-        speechManagerModule is not None
-        and _originalSpeechManagerShouldSwitchVoice is not None
-        and getattr(speechManagerModule, "shouldSwitchVoice", None) is _patchedSpeechManagerShouldSwitchVoice
-    ):
-        speechManagerModule.shouldSwitchVoice = _originalSpeechManagerShouldSwitchVoice
+    _restore_patched_attr(sayAllSpeechWithoutPauses, "speak", _patchedSayAllSpeak, _originalSayAllSpeak)
+    _restore_patched_attr(
+        sayAllSpeechWithoutPauses,
+        "speakWithoutPauses",
+        _patchedSayAllSpeakWithoutPauses,
+        _originalSayAllSpeakWithoutPauses,
+    )
+    _restore_patched_attr(sayAllModule, "initialize", _patchedSayAllInitialize, _originalSayAllInitialize)
+    _restore_patched_attr(speechModule, "processText", _patchedSpeechProcessText, _originalSpeechProcessText)
+    _restore_patched_attr(speech, "processText", _patchedSpeechProcessText, _originalSpeechPackageProcessText)
+    _restore_patched_attr(
+        speechModule, "getSpellingSpeech", _patchedSpeechGetSpellingSpeech, _originalSpeechGetSpellingSpeech
+    )
+    _restore_patched_attr(
+        speech, "getSpellingSpeech", _patchedSpeechGetSpellingSpeech, _originalSpeechPackageGetSpellingSpeech
+    )
+    _restore_patched_attr(
+        speechModule,
+        "getSingleCharDescription",
+        _patchedSpeechGetSingleCharDescription,
+        _originalSpeechGetSingleCharDescription,
+    )
+    _restore_patched_attr(
+        speech,
+        "getSingleCharDescription",
+        _patchedSpeechGetSingleCharDescription,
+        _originalSpeechPackageGetSingleCharDescription,
+    )
+    _restore_patched_attr(
+        shortcutKeysModule,
+        "shouldUseSpellingFunctionality",
+        _patchedShortcutKeysShouldUseSpellingFunctionality,
+        _originalShortcutKeysShouldUseSpellingFunctionality,
+    )
+    _restore_patched_attr(
+        languageHandlingModule,
+        "shouldMakeLangChangeCommand",
+        _patchedLanguageHandlingShouldMakeLangChangeCommand,
+        _originalLanguageHandlingShouldMakeLangChangeCommand,
+    )
+    _restore_patched_attr(
+        languageHandlingModule,
+        "shouldSwitchVoice",
+        _patchedLanguageHandlingShouldSwitchVoice,
+        _originalLanguageHandlingShouldSwitchVoice,
+    )
+    _restore_patched_attr(
+        speechManagerModule,
+        "shouldSwitchVoice",
+        _patchedSpeechManagerShouldSwitchVoice,
+        _originalSpeechManagerShouldSwitchVoice,
+    )
     _originalSpeechSpeak = None
     _originalSpeechPackageSpeak = None
     _originalSayAllSpeak = None
@@ -2398,6 +2497,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._startupUpdateCheckRegistered = False
         if not is_secure_mode():
             standby.initialize()
+            try:
+                if getattr(synthDriverHandler.getSynth(), "name", "") == SYNTH_NAME:
+                    standby.note_synth_active()
+            except Exception:
+                pass
             _patch_synth_selection()
             _patch_read_only_text_setting()
             _patch_voice_dictionary_dialog()
@@ -2415,6 +2519,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self._startupUpdateCheckRegistered = True
             except Exception:
                 log.debugWarning("Could not register Google TTS For NVDA automatic update check.", exc_info=True)
+            try:
+                app = wx.GetApp()
+                isMainLoopRunning = getattr(app, "IsMainLoopRunning", None)
+                if callable(isMainLoopRunning) and isMainLoopRunning():
+                    _refresh_standby_runtime("global plugin reload")
+            except Exception:
+                log.debugWarning("Could not refresh Google TTS standby runtime on plugin reload.", exc_info=True)
             settingsDialogCls = getattr(getattr(gui, "settingsDialogs", None), "NVDASettingsDialog", None)
             categoryClasses = getattr(settingsDialogCls, "categoryClasses", None)
             if isinstance(categoryClasses, list) and GoogleTtsSettingsPanel not in categoryClasses:

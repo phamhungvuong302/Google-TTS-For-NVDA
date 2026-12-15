@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import ast
 import re
+import statistics
 import time
 import unittest
 from collections.abc import Callable
 
-from tests.test_support import ROOT, load_driver_module
+from tests.test_support import DRIVER_PATH, ROOT, load_driver_module
 from tests.test_support import pcm_bytes as _pcm
 
 processing = load_driver_module("speech_processing")
@@ -27,12 +28,16 @@ _SEGMENTER = processing.DEFAULT_TEXT_SEGMENTER
 
 def _read_driver_constant(name: str) -> object:
     """Read a module-level literal constant from __init__.py without importing it."""
-    path = ROOT / "googleTtsForNvda" / "synthDrivers" / "googleTtsForNvda" / "__init__.py"
-    text = path.read_text(encoding="utf-8")
-    match = re.search(rf"^{name}\s*=\s*(.+)$", text, re.MULTILINE)
-    if match is None:
-        raise AssertionError(f"Constant {name!r} not found in __init__.py")
-    return ast.literal_eval(match.group(1).strip())
+    tree = ast.parse(DRIVER_PATH.read_text(encoding="utf-8"), filename=str(DRIVER_PATH))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    return ast.literal_eval(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if node.value is not None:
+                return ast.literal_eval(node.value)
+    raise AssertionError(f"Constant {name!r} not found in __init__.py")
 
 
 class SegmentFlushThresholdTests(unittest.TestCase):
@@ -127,11 +132,10 @@ class AdaptiveAudioPacketSizingTests(unittest.TestCase):
 class SegmentationPerformanceTests(unittest.TestCase):
     """Verify segmentation performance for long multilingual text."""
 
-    processing = processing
     segmenter = _SEGMENTER
 
     def _measure(self, fn: Callable[[], object], iterations: int = 10) -> float:
-        """Measure average elapsed seconds for a callable over multiple iterations."""
+        """Measure median elapsed seconds for a callable after warmup to reduce scheduler jitter."""
         fn()
         times: list[float] = []
         for _ in range(iterations):
@@ -139,7 +143,7 @@ class SegmentationPerformanceTests(unittest.TestCase):
             fn()
             end = time.perf_counter()
             times.append(end - start)
-        return sum(times) / len(times)
+        return statistics.median(times)
 
     def test_latin_1000_chars_sentence_splits(self) -> None:
         """1000 chars of Latin text with punctuation should split in <5ms."""
@@ -226,16 +230,21 @@ class PcmProcessingThroughputTests(unittest.TestCase):
         pcm = _pcm(*([1000] * 100), *([0] * 200), *([800] * 100), *([0] * 200))
         iterations = 100
 
+        warmup = processing.create_pcm_silence_shortener(processing.PAUSE_MODE_SHORTEN_ALL, sample_rate)
+        warmupOut = warmup.feed(pcm) + warmup.finish()
+        self.assertGreater(len(warmupOut), 0)
+
+        lastOut = b""
         start = time.perf_counter()
         for _ in range(iterations):
             s = processing.create_pcm_silence_shortener(
                 processing.PAUSE_MODE_SHORTEN_ALL,
                 sample_rate,
             )
-            s.feed(pcm)
-            s.finish()
+            lastOut = s.feed(pcm) + s.finish()
         elapsed = time.perf_counter() - start
 
+        self.assertEqual(len(warmupOut), len(lastOut))
         self.assertLess(elapsed, 0.1, f"PCM processing took {elapsed:.3f}s")
 
     def test_pcm_silence_shortener_multisecond_speech_fast_path(self) -> None:
