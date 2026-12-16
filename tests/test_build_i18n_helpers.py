@@ -3268,7 +3268,22 @@ class BuildI18nEdgeCaseTests(unittest.TestCase):
 
                 ok_md, msg_md = build_i18n._convert_html_file_to_md(out_html, rt_md)
                 self.assertTrue(ok_md, msg_md)
-                self.assertIn("```python\ndef f():\n\treturn 1\n```", rt_md.read_text(encoding="utf-8"))
+                active_exts = build_i18n._get_active_doc_markdown_extensions()
+                expected_indent = "\t" if "pymdownx.superfences" in active_exts else "    "
+                self.assertIn(f"```python\ndef f():\n{expected_indent}return 1\n```", rt_md.read_text(encoding="utf-8"))
+
+                # Also verify standard built-in markdown extensions without optional fence extensions.
+                with mock.patch.object(
+                    build_i18n,
+                    "_RESOLVED_DOC_MARKDOWN_EXTENSIONS",
+                    ["markdown.extensions.extra", "markdown.extensions.toc"],
+                ):
+                    ok_basic_html, msg_basic_html = build_i18n._convert_md_file_to_html(src_md, out_html, "en")
+                    self.assertTrue(ok_basic_html, msg_basic_html)
+                    self.assertIn('class="language-python"', out_html.read_text(encoding="utf-8"))
+                    ok_basic_md, msg_basic_md = build_i18n._convert_html_file_to_md(out_html, rt_md)
+                    self.assertTrue(ok_basic_md, msg_basic_md)
+                    self.assertIn("```python\ndef f():\n    return 1\n```", rt_md.read_text(encoding="utf-8"))
 
         with (
             mock.patch.object(build_i18n, "_RESOLVED_DOC_MARKDOWN_EXTENSIONS", None),

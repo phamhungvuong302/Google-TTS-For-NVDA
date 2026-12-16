@@ -353,6 +353,9 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
 
     logHandlerMod = ModuleType("logHandler")
     logger = logging.getLogger("nvda-shim-test")
+    if not any(isinstance(handler, logging.NullHandler) for handler in logger.handlers):
+        logger.addHandler(logging.NullHandler())
+    logger.propagate = False
     logHandlerMod.log = logger  # type: ignore[attr-defined]
 
     nvwaveMod = ModuleType("nvwave")
