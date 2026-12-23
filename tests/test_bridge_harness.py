@@ -1346,6 +1346,67 @@ class BridgeHarnessRuntimeTests(unittest.TestCase):
         self.assertEqual({"success": True}, result["speakRes"])
         self.assertGreater(result["audioCount"], 0)
 
+    def test_dataview_worklet_buffer_and_no_stale_empty_after_stop(self) -> None:
+        """FakeAudioWorkletNode decodes DataView buffers and suppresses empty notifications once stopped."""
+        result = _run_harness_js(
+            """
+            const ctx = createHarnessContext();
+            let capturedWorklet = null;
+            let emptyMessages = 0;
+            createFakeEngine(ctx, {
+                onSpeak: async (_text, _opts, utteranceId, engine, workletNode) => {
+                    capturedWorklet = workletNode;
+                    const prevOnMessage = workletNode.port.onmessage;
+                    workletNode.port.onmessage = (evt) => {
+                        if (evt && evt.data === "empty") {
+                            emptyMessages += 1;
+                        }
+                        if (typeof prevOnMessage === "function") {
+                            prevOnMessage(evt);
+                        }
+                    };
+                    engine.M = false;
+                    const raw = new ctx.Float32Array(128).fill(0.25);
+                    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    workletNode.port.postMessage({
+                        command: "addBuffer",
+                        buffer: view,
+                    });
+                    emitEndEvent(ctx, engine, { type: "end", utteranceId });
+                },
+            });
+            const speakRes = await speakWithDefaults(ctx, { sessionId: "dv-1", text: "Hello" });
+            const audioEvents = ctx.events.filter((e) => e.sessionId === "dv-1" && e.type === "audio");
+            const pcmBytes = Buffer.concat(
+                audioEvents
+                    .filter((e) => typeof e.data === "string")
+                    .map((e) => Buffer.from(e.data, "base64"))
+            );
+            const firstSample = pcmBytes.length >= 2 ? pcmBytes.readInt16LE(0) : 0;
+
+            // After stopping the active run, draining worklet buffers must not fire a stale "empty" notification.
+            emptyMessages = 0;
+            await ctx.googleTtsForNvdaStop("dv-1");
+            capturedWorklet.port.postMessage({
+                command: "addBuffer",
+                buffer: new ctx.Float32Array(32).fill(0.1),
+            });
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return {
+                speakRes,
+                audioCount: audioEvents.length,
+                pcmByteLen: pcmBytes.length,
+                firstSample,
+                emptyMessagesAfterStop: emptyMessages,
+            };
+            """
+        )
+        self.assertEqual({"success": True}, result["speakRes"])
+        self.assertGreater(result["audioCount"], 0)
+        self.assertGreaterEqual(result["pcmByteLen"], 256)
+        self.assertGreater(result["firstSample"], 4000)
+        self.assertEqual(0, result["emptyMessagesAfterStop"])
+
 
 if __name__ == "__main__":
     unittest.main()

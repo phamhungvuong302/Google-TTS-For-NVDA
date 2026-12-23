@@ -486,7 +486,8 @@ def _resolve_alive_dialog_parent(parent: Any, guiMod: Any) -> Any:
 
 
 def _button_with_default_focus(button: Any, focused: bool) -> Any:
-    replaceFn = getattr(button, "_replace", None) or getattr(getattr(button, "value", None), "_replace", None)
+    value = getattr(button, "value", None)
+    replaceFn = getattr(value, "_replace", None) or getattr(button, "_replace", None)
     if callable(replaceFn):
         return replaceFn(defaultFocus=focused)
     return button
@@ -617,8 +618,13 @@ def show_message_box(
                 try:
                     rawResult = dialog.ShowModal()
                 finally:
+                    isBeingDeleted = getattr(dialog, "IsBeingDeleted", None)
+                    alreadyDeleting = False
+                    if callable(isBeingDeleted):
+                        with contextlib.suppress(Exception):
+                            alreadyDeleting = bool(isBeingDeleted())
                     destroyFn = getattr(dialog, "Destroy", None)
-                    if callable(destroyFn):
+                    if not alreadyDeleting and callable(destroyFn):
                         with contextlib.suppress(Exception):
                             destroyFn()
                 try:
@@ -633,14 +639,12 @@ def show_message_box(
 
     def _show_legacy() -> int:
         dialogParent = _resolve_alive_dialog_parent(parent, gui)
-        if callable(guiMsgBox):
-            return int(guiMsgBox(message, caption, style, dialogParent))
-        wxMsgBox = getattr(wx, "MessageBox", None)
-        if callable(wxMsgBox):
+        msgBoxFn = guiMsgBox if callable(guiMsgBox) else getattr(wx, "MessageBox", None)
+        if callable(msgBoxFn):
             mainFrame = getattr(gui, "mainFrame", None)
             needPopupWrap = dialogParent is mainFrame and mainFrame is not None
             with _main_frame_popup_guard(mainFrame, needPopupWrap):
-                return int(wxMsgBox(message, caption, style, dialogParent))
+                return int(msgBoxFn(message, caption, style, dialogParent))
         return int(getattr(wx, "CANCEL", 16))
 
     if not onMainThread:

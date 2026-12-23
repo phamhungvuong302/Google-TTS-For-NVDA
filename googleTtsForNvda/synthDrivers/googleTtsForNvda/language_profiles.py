@@ -410,30 +410,33 @@ _UCD_CURRENCY_SYMBOLS = _ranges_to_regex_class(CURRENCY_SYMBOL_RANGES)
 # Active ISO 4217 Currency Codes from CLDR (matched case-sensitively)
 _ISO_CURRENCY_CODES = "(?-i:" + "|".join((*CLDR_ACTIVE_CURRENCIES, "XXX")) + ")"
 _CURRENCY_PATTERN = rf"(?:{_UCD_CURRENCY_SYMBOLS}|(?:{_ISO_CURRENCY_CODES})\b)"
+_PERCENT_CHARS = frozenset({"%", "\u066a", "\u0609", "\u060a", "\ufe6a", "\uff05", "\u2030", "\u2031"})
 _PERCENT_PATTERN = r"[%\u066a\u0609\u060a\ufe6a\uff05\u2030\u2031]"
 
 # International measurement, computing, physical, and scientific units from CLDR (matched case-sensitively)
-_INTERNATIONAL_UNITS = sorted(CLDR_UNIT_SYMBOLS, key=len, reverse=True)
-_UNITS_PATTERN = rf"(?-i:(?:{'|'.join(re.escape(u) for u in _INTERNATIONAL_UNITS)}))(?!\w)"
+_INTERNATIONAL_UNITS = sorted(
+    (u for u in CLDR_UNIT_SYMBOLS if u not in _PERCENT_CHARS),
+    key=len,
+    reverse=True,
+)
+_UNITS_PATTERN = rf"(?-i:(?>{'|'.join(re.escape(u) for u in _INTERNATIONAL_UNITS)}))(?!\w)"
 
 # Time format: standard 24h/12h with optional AM/PM (hh:mm[:ss]), or colloquial hh'h'mm
 _TIME_PATTERN = (
-    r"(?:"
-    r"\d{1,2}:\d{2}:\d{2}(?:\s*(?:am|pm|a\.m\.|p\.m\.)(?![^\W\d_]))?"
-    r"|\d{1,2}[h:]\d{2}(?:\s*(?:am|pm|a\.m\.|p\.m\.)|(?:sa|ch|[hmps]))(?![^\W\d_])"
-    r"|\d{1,2}[h:]\d{2}(?![^\W\d_])"
-    r"|\d{1,2}:\d{2}"
+    r"(?>"
+    r"\d{1,2}:\d{2}:\d{2}(?![.,/:\u066b\u066c\u060d]\d)(?>\s*(?:am|pm|a\.m\.|p\.m\.)(?![^\W\d_]))?"
+    r"|\d{1,2}[h:]\d{2}(?![.,/:\u066b\u066c\u060d]\d)(?>(?:\s*(?:am|pm|a\.m\.|p\.m\.)|(?:sa|ch|[hmps]))(?![^\W\d_]))?"
     r")"
 )
 _NUM_CORE = r"(?:\d++(?:[.,/:\u066b\u066c\u060d]\d++)*+)"
 _NUM_RANGE_OP = r"(?:[–—~×xX*+±\-]|/(?!\d)|(?<!\d)/)"
 
 _NUMBER_ATOM_PATTERN = (
-    rf"(?:(?:[±~]\s*|[+\-])?(?:(?:{_CURRENCY_PATTERN}|{_PERCENT_PATTERN})\s*)?"
-    rf"(?:{_TIME_PATTERN}|{_NUM_CORE})"
-    rf"(?:\s*(?:{_CURRENCY_PATTERN}|{_PERCENT_PATTERN}|{_UNITS_PATTERN}))?)"
+    rf"(?>(?:[±~]\s*|[+\-])?(?>(?:{_CURRENCY_PATTERN}|{_PERCENT_PATTERN})\s*)?"
+    rf"(?>{_TIME_PATTERN}|{_NUM_CORE})"
+    rf"(?>\s*(?:{_CURRENCY_PATTERN}|{_PERCENT_PATTERN}|{_UNITS_PATTERN}))?)"
 )
-_NUMBER_CHUNK_PATTERN = rf"(?:{_NUMBER_ATOM_PATTERN}(?:\s*{_NUM_RANGE_OP}\s*{_NUMBER_ATOM_PATTERN})*)"
+_NUMBER_CHUNK_PATTERN = rf"(?:{_NUMBER_ATOM_PATTERN}(?>\s*{_NUM_RANGE_OP}\s*{_NUMBER_ATOM_PATTERN})*+)"
 
 _NUMBER_TOKEN_RE = re.compile(rf"\A{_NUMBER_CHUNK_PATTERN}\Z", re.IGNORECASE | re.UNICODE)
 

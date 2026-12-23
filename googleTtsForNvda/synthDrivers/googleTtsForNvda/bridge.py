@@ -1259,10 +1259,6 @@ def browser_runtime_available(runtime: str | None = None) -> bool:
     return True
 
 
-def browser_availability() -> dict[str, bool]:
-    return {runtime: browser_runtime_available(runtime) for runtime in BROWSER_RUNTIMES}
-
-
 def _browser_choices(
     runtime: str | None = None,
     skipRuntimes: set[str] | None = None,
@@ -1513,15 +1509,23 @@ class BrowserProcessManager:
             if self._server is not None and self._serverPort is not None:
                 return self._serverPort
             self._write_runtime_voices_json()
-            self._server = _ThreadingTcpServer(("127.0.0.1", 0), _BridgeRequestHandler)
-            self._serverPort = int(self._server.server_address[1])
-            self._serverThread = threading.Thread(
+            server = _ThreadingTcpServer(("127.0.0.1", 0), _BridgeRequestHandler)
+            port = int(server.server_address[1])
+            thread = threading.Thread(
                 name="googleTtsForNvda.http",
-                target=self._server.serve_forever,
+                target=server.serve_forever,
                 daemon=True,
             )
-            self._serverThread.start()
-            return self._serverPort
+            try:
+                thread.start()
+            except Exception:
+                with suppress(Exception):
+                    server.server_close()
+                raise
+            self._server = server
+            self._serverPort = port
+            self._serverThread = thread
+            return port
 
     def update_catalog(self, catalog: VoiceCatalog) -> None:
         with self._lock:
@@ -1707,35 +1711,6 @@ class BrowserProcessManager:
             assert self._serverPort is not None and self._debugPort is not None
             return self._serverPort, self._debugPort
         raise _browser_profile_in_use_error(context=_browser_attempt_context(browserRuntime, False))
-
-    def _start_first_available_browser(
-        self,
-        choices: tuple[tuple[str, str], ...],
-        cancelEvent: threading.Event | None = None,
-    ) -> tuple[int, int]:
-        lastError: Exception | None = None
-        for index, (browserRuntime, browserPath) in enumerate(choices):
-            _raise_if_cancelled(cancelEvent)
-            try:
-                return self._start_browser_choice(browserRuntime, browserPath, cancelEvent)
-            except CdpCancelled:
-                raise
-            except Exception as exc:
-                lastError = exc
-                self._log_browser_runtime_failure(browserRuntime, exc, index < len(choices) - 1)
-        if lastError is not None:
-            raise lastError
-        raise _no_browser_runtime_error()
-
-    def start_browser(self, cancelEvent: threading.Event | None = None) -> tuple[int, int]:
-        with self._lock:
-            if self._prepare_browser_start(cancelEvent):
-                assert self._serverPort is not None and self._debugPort is not None
-                return self._serverPort, self._debugPort
-            return self._start_first_available_browser(
-                self._browser_choices_or_raise(),
-                cancelEvent,
-            )
 
     def get_page_websocket_url(self, cancelEvent: threading.Event | None = None) -> str:
         with self._lock:
@@ -2174,14 +2149,22 @@ class CdpClient:
             with suppress(Exception):
                 dispatcher.stop()
         if ws is not None:
-            with suppress(Exception):
-                ws.close()
+            abortFn = getattr(ws, "abort", None)
+            if callable(abortFn):
+                with suppress(Exception):
+                    abortFn()
         if (
             isinstance(readerThread, threading.Thread)
             and readerThread is not threading.current_thread()
             and readerThread.is_alive()
         ):
-            readerThread.join(timeout=1.0)
+            readerThread.join(timeout=0.3)
+        if ws is not None:
+            with suppress(Exception):
+                try:
+                    ws.close(timeout=0.1)
+                except TypeError:
+                    ws.close()
 
     def connect(self, wsUrl: str) -> None:
         self.close()
@@ -2349,7 +2332,7 @@ class CdpClient:
         if isinstance(exceptionDetails, dict):
             raise _friendly_cdp_error(
                 _("The Chromium browser runtime reported an error while preparing speech."),
-                self.format_exception(exceptionDetails),
+                f"CDP exception for {method}: {self.format_exception(exceptionDetails)}",
             )
         return response
 
@@ -2793,6 +2776,7 @@ class ChromeTtsBridge:
         self._connectionLock = threading.Lock()
         self._activeConnectCancelEvent: threading.Event | None = None
         self._lifecycleEpoch = 0
+        self._terminated = False
         self._reset_recycle_state()
 
     def _reset_recycle_state(self) -> None:
@@ -2948,6 +2932,8 @@ class ChromeTtsBridge:
     def ensure_connection(self, cancelEvent: threading.Event | None = None) -> None:
         _raise_if_cancelled(cancelEvent)
         with self._lock:
+            if getattr(self, "_terminated", False):
+                raise CdpCancelled()
             if self._cdp_client.is_connected():
                 return
             startEpoch = getattr(self, "_lifecycleEpoch", 0)
@@ -2957,7 +2943,7 @@ class ChromeTtsBridge:
             self._connectionLock = connLock
         while not connLock.acquire(timeout=0.05):
             _raise_if_cancelled(cancelEvent)
-            if getattr(self, "_lifecycleEpoch", 0) != startEpoch:
+            if getattr(self, "_terminated", False) or getattr(self, "_lifecycleEpoch", 0) != startEpoch:
                 raise CdpCancelled()
         connectAbortEvent = threading.Event()
         effectiveCancelEvent: Any = (
@@ -2965,7 +2951,7 @@ class ChromeTtsBridge:
         )
         try:
             with self._lock:
-                if getattr(self, "_lifecycleEpoch", 0) != startEpoch:
+                if getattr(self, "_terminated", False) or getattr(self, "_lifecycleEpoch", 0) != startEpoch:
                     raise CdpCancelled()
                 if self._cdp_client.is_connected():
                     return
@@ -2975,7 +2961,7 @@ class ChromeTtsBridge:
             while True:
                 _raise_if_cancelled(effectiveCancelEvent)
                 with self._lock:
-                    if getattr(self, "_lifecycleEpoch", 0) != startEpoch:
+                    if getattr(self, "_terminated", False) or getattr(self, "_lifecycleEpoch", 0) != startEpoch:
                         raise CdpCancelled()
                     processManager = self._process_manager
                     cdpClient = self._cdp_client
@@ -3130,12 +3116,25 @@ class ChromeTtsBridge:
         onSegmentEnd: SegmentEndCallback | None = None,
         segments: list[str] | None = None,
         hasPreviousSegment: bool = False,
+        *,
+        allowReconnect: bool = True,
     ) -> dict[str, Any]:
         attempt = 0
         while True:
             connected = False
             try:
-                engine = self._connect_engine(cancelEvent=cancelEvent)
+                if allowReconnect:
+                    engine = self._connect_engine(cancelEvent=cancelEvent)
+                else:
+                    _raise_if_cancelled(cancelEvent)
+                    with self._lock:
+                        if (
+                            getattr(self, "_terminated", False)
+                            or not self._cdp_client.is_connected()
+                            or (self._needsRecycle and self._recycleUrgent)
+                        ):
+                            return {"success": False, "cancelled": True}
+                        engine = self._engine
                 connected = True
                 return engine.speak(
                     text,
@@ -3148,10 +3147,22 @@ class ChromeTtsBridge:
                     hasPreviousSegment=hasPreviousSegment,
                 )
             except CdpCancelled:
+                if (
+                    allowReconnect
+                    and not connected
+                    and attempt == 0
+                    and not getattr(self, "_terminated", False)
+                    and (cancelEvent is None or not cancelEvent.is_set())
+                ):
+                    attempt += 1
+                    log.debug("Retrying Google TTS connection after runtime recycle.")
+                    continue
                 raise
             except Exception as exc:
                 if connected:
                     self._mark_runtime_error_for_recycle(exc)
+                if not allowReconnect:
+                    raise
                 detail = str(getattr(exc, "technicalDetail", "") or "")
                 retryableConnectionLoss = connected and (
                     isinstance(exc, _BrowserSpeechError)
@@ -3195,6 +3206,7 @@ class ChromeTtsBridge:
         engine.cancel_current()
 
     def terminate(self) -> None:
+        self._terminated = True
         activeConnectCancel = getattr(self, "_activeConnectCancelEvent", None)
         if activeConnectCancel is not None:
             activeConnectCancel.set()

@@ -159,7 +159,13 @@ def _speakers_for_language(catalog: VoiceCatalog, language: str | None) -> list[
 
 
 def _available_languages(catalog: VoiceCatalog) -> list[str]:
-    return list(catalog.voices_by_language())
+    return sorted(
+        catalog.voices_by_language(),
+        key=lambda lang: (
+            language_utils.visible_language_sort_key(language_utils.get_language_display_name(lang)),
+            lang.lower(),
+        ),
+    )
 
 
 def _configured_synth_section() -> Any:
@@ -425,11 +431,22 @@ def _auto_language_profile(
     fallbackRateBoost: bool,
     fallbackPitch: int,
     fallbackVolume: int,
+    *,
+    speakersByLanguage: dict[str, list[Any]] | None = None,
+    availableLanguages: Any = None,
+    defaultVoice: str | None = None,
 ) -> dict[str, Any]:
     profile = _auto_language_profile_for_language(language)
     voice = str(profile.get("voice") or "")
     if not _voice_matches_language(catalog, voice, language):
-        voice = _voice_for_language(catalog, language, fallbackVoice)
+        voice = _voice_for_language(
+            catalog,
+            language,
+            fallbackVoice,
+            speakersByLanguage=speakersByLanguage,
+            availableLanguages=availableLanguages,
+            defaultVoice=defaultVoice,
+        )
     return {
         "voice": voice,
         "rate": clamp_int(profile.get("rate"), fallbackRate, 0, 100),
@@ -699,18 +716,30 @@ class _StandbyRuntimeManager:
             and previousWorker.is_alive()
         ):
             previousWorker.join(timeout=0.5)
+        abortedBridge: ChromeTtsBridge | None = None
         with self._lock:
+            keepReady = keep_browser_runtime_ready_enabled()
             if (
                 self._shutdown
                 or self._synthActive
-                or not keep_browser_runtime_ready_enabled()
+                or not keepReady
                 or self._generation != pendingGeneration
                 or self._worker is not worker
             ):
                 if self._worker is worker:
                     self._worker = None
-                return
-            worker.start()
+                if self._shutdown or not keepReady:
+                    abortedBridge = self._clear_standby_locked(cancelWorker=False)
+                worker = None
+            else:
+                try:
+                    worker.start()
+                except Exception:
+                    if self._worker is worker:
+                        self._worker = None
+                    raise
+        if abortedBridge is not None:
+            self._dispose_detached_async(None, abortedBridge)
 
     def _dispose_detached_async(
         self,
@@ -742,7 +771,11 @@ class _StandbyRuntimeManager:
             else:
                 runInline = False
                 self._cleanupThreads.add(cleanupThread)
-                cleanupThread.start()
+                try:
+                    cleanupThread.start()
+                except Exception:
+                    self._cleanupThreads.discard(cleanupThread)
+                    runInline = True
         if runInline:
             self._stop_watcher(watcher)
             self._terminate_bridge(bridge)
@@ -984,11 +1017,12 @@ class _StandbyRuntimeManager:
         if self._shutdown or self._synthActive or not keep_browser_runtime_ready_enabled():
             return oldWatcher
         generation = self._generation
-        self._watcher = DirectoryChangeWatcher(
+        newWatcher = DirectoryChangeWatcher(
             self._watch_paths,
             lambda reason: self._refresh_from_watcher(reason, generation),
         )
-        self._watcher.start()
+        newWatcher.start()
+        self._watcher = newWatcher
         return oldWatcher
 
     def _detach_watchers_locked(self) -> DirectoryChangeWatcher | None:

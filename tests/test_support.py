@@ -40,9 +40,6 @@ def ensure_test_driver_package() -> ModuleType:
     return _ensure_driver_package(_TEST_DRIVER_PACKAGE)
 
 
-_test_driver_package = ensure_test_driver_package
-
-
 def load_module_from_path(qualname: str, path: Path) -> Any:
     """Load and register a Python module from an arbitrary file path."""
     if not path.is_file():
@@ -65,7 +62,7 @@ def load_driver_module(moduleName: str) -> Any:
     """Load one pure driver module without executing its NVDA package initializer."""
     if not moduleName.isidentifier():
         raise ValueError(f"Invalid driver module name: {moduleName!r}")
-    _test_driver_package()
+    ensure_test_driver_package()
     qualname = f"{_TEST_DRIVER_PACKAGE}.{moduleName}"
     existing = sys.modules.get(qualname)
     if existing is not None:
@@ -207,7 +204,7 @@ class FakeProcessManager:
     """Minimal stand-in for BrowserProcessManager."""
 
     def __init__(self, *, urls: list[str] | None = None) -> None:
-        self._urls = list(urls or ["ws://fake:9222/devtools/page/1"])
+        self._urls = list(["ws://fake:9222/devtools/page/1"] if urls is None else urls)
         self._index = 0
         self._started_count = 0
         self._terminated = False
@@ -486,3 +483,27 @@ def patched_i18n_cli(
             stack.enter_context(mock.patch("sys.stderr", stderr_buf))
         print_mock = stack.enter_context(mock.patch("builtins.print")) if capture_print else None
         yield SimpleNamespace(print_mock=print_mock, stderr=stderr_buf)
+
+
+class SyncThread:
+    """Thread test double that executes its target synchronously inside ``start()``."""
+
+    def __init__(
+        self, *, target: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None, **_kw: Any
+    ) -> None:
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+
+    def start(self) -> None:
+        self._target(*self._args, **self._kwargs)
+
+
+class FailingThread:
+    """Thread test double whose ``start()`` raises ``RuntimeError``."""
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def start(self) -> None:
+        raise RuntimeError("cannot start thread")

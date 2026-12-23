@@ -332,7 +332,7 @@
 				}
 				return response;
 			}
-			for (const listener of messageListeners) {
+			for (const listener of messageListeners.slice()) {
 				let listenerResponse;
 				const maybePromise = listener(message, { id: "google-tts-for-nvda" }, (value) => {
 					listenerResponse = value;
@@ -1020,7 +1020,6 @@
 		if (
 			event.utteranceId !== undefined
 			&& event.utteranceId !== null
-			&& currentUtteranceId !== null
 			&& event.utteranceId !== currentUtteranceId
 		) {
 			return;
@@ -1074,11 +1073,28 @@
 			const count = Math.min(engine.A, engine.v.length);
 			const leftover = engine.v instanceof Float32Array
 				? engine.v.slice(0, count)
-				: new Float32Array(engine.v.subarray ? engine.v.subarray(0, count) : engine.v).slice(0, count);
+				: (
+					engine.v.subarray
+						? new Float32Array(engine.v.subarray(0, count))
+						: new Float32Array(engine.v).slice(0, count)
+				);
 			engine.v = null;
 			engine.A = 0;
 			lastChunkAt = performance.now();
 			queueAudio(leftover, sessionToken);
+		}
+	}
+
+	function notifyPortEmptyIfActive(port, sessionToken) {
+		flushEngineLeftoverSamples(sessionToken);
+		if (
+			!stopped
+			&& !sawSynthesisEnd
+			&& !synthesisErrorMessage
+			&& isCurrentSession(sessionToken)
+			&& typeof port.onmessage === "function"
+		) {
+			port.onmessage({ data: { type: "empty" } });
 		}
 	}
 
@@ -1103,10 +1119,7 @@
 				return;
 			}
 			drainPendingWorkletChunks(false);
-			flushEngineLeftoverSamples(sessionToken);
-			if (!sawSynthesisEnd && !synthesisErrorMessage && typeof port.onmessage === "function") {
-				port.onmessage({ data: { type: "empty" } });
-			}
+			notifyPortEmptyIfActive(port, sessionToken);
 		};
 		const engine = getTtsEngine();
 		const hasNativeBusyFlag = Boolean(engine && typeof engine.M === "boolean");
@@ -1195,10 +1208,7 @@
 		const engine = getTtsEngine();
 		if (engine && typeof engine.M === "boolean" && !engine.M) {
 			clearPortEmptyTimer(port);
-			flushEngineLeftoverSamples(sessionToken);
-			if (!sawSynthesisEnd && !synthesisErrorMessage && typeof port.onmessage === "function") {
-				port.onmessage({ data: { type: "empty" } });
-			}
+			notifyPortEmptyIfActive(port, sessionToken);
 			return;
 		}
 		scheduleWorkletEmpty(port, sessionToken);
@@ -1256,6 +1266,12 @@
 					let samples;
 					if (message.buffer instanceof Float32Array) {
 						samples = message.buffer.slice();
+					} else if (ArrayBuffer.isView(message.buffer) && typeof message.buffer.BYTES_PER_ELEMENT !== "number") {
+						samples = new Float32Array(
+							message.buffer.buffer,
+							message.buffer.byteOffset,
+							Math.floor(message.buffer.byteLength / Float32Array.BYTES_PER_ELEMENT)
+						).slice();
 					} else if (ArrayBuffer.isView(message.buffer)) {
 						samples = new Float32Array(message.buffer);
 					} else if (
@@ -1717,6 +1733,18 @@
 			if (!(await stopIfActiveForControl(seq))) {
 				return { success: false, preloaded: false, cancelled: true };
 			}
+			const lang = typeof request.lang === "string" ? request.lang : "";
+			const voiceName = typeof request.voiceName === "string" ? request.voiceName : "";
+			const engine = await prepareEngineAndLanguage(lang, voiceName, seq);
+			if (!engine || controlSequence !== seq) {
+				return { success: false, preloaded: false, cancelled: true };
+			}
+			if (!voiceName) {
+				throw new Error("Missing voiceName for preload.");
+			}
+			if (readyVoices.has(voiceName)) {
+				return { success: true, preloaded: true, cached: true };
+			}
 			sessionToken = beginSession(request.sessionId, true);
 			currentOutputGain = 0;
 			resetSynthesisRunState();
@@ -1726,18 +1754,6 @@
 			currentArtificialRate = 1;
 			currentTempoRate = 1;
 			currentPostPitchFactor = 1;
-			const lang = typeof request.lang === "string" ? request.lang : "";
-			const voiceName = typeof request.voiceName === "string" ? request.voiceName : "";
-			const engine = await prepareEngineAndLanguage(lang, voiceName, seq);
-			if (!engine || controlSequence !== seq || !isCurrentSession(sessionToken)) {
-				return { success: false, preloaded: false, cancelled: true };
-			}
-			if (!voiceName) {
-				throw new Error("Missing voiceName for preload.");
-			}
-			if (readyVoices.has(voiceName)) {
-				return { success: true, preloaded: true, cached: true };
-			}
 			const preloadPort = getEngineWorkletPort(engine);
 			if (preloadPort) {
 				preloadPort._sessionToken = sessionToken;

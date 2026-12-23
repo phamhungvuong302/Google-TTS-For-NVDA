@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.client
 import json
 import os
 import re
-import shutil
+import socket
 import stat
 import tempfile
 import urllib.request
@@ -433,6 +434,50 @@ def _ensure_safe_download_dir() -> Path:
     return downloadDir
 
 
+def _is_https_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _parse_nvda_api_version(versionText: str) -> tuple[int, int, int] | None:
+    text = versionText.strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if not 1 <= len(parts) <= 3 or any(not part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    while len(numbers) < 3:
+        numbers.append(0)
+    return (numbers[0], numbers[1], numbers[2])
+
+
+def _is_update_compatible_with_nvda(update: UpdateInfo) -> bool:
+    """Return True unless the running NVDA API version is older than minimumNVDAVersion."""
+    try:
+        import addonAPIVersion
+    except Exception:
+        return True
+    currentApi = getattr(addonAPIVersion, "CURRENT", None)
+    if not isinstance(currentApi, tuple) or len(currentApi) < 2 or not all(isinstance(x, int) for x in currentApi):
+        return True
+    currentTuple = (currentApi[0], currentApi[1], currentApi[2] if len(currentApi) > 2 else 0)
+    minTuple: tuple[int, int, int] | None = None
+    parseFn = getattr(addonAPIVersion, "getAPIVersionTupleFromString", None)
+    if callable(parseFn):
+        try:
+            parsed = parseFn(update.minimumNVDAVersion)
+            if isinstance(parsed, tuple) and len(parsed) >= 2 and all(isinstance(x, int) for x in parsed):
+                minTuple = (parsed[0], parsed[1], parsed[2] if len(parsed) > 2 else 0)
+        except Exception:
+            minTuple = None
+    if minTuple is None:
+        minTuple = _parse_nvda_api_version(update.minimumNVDAVersion)
+    if minTuple is None:
+        return False
+    return minTuple <= currentTuple
+
+
 def _parse_update_info(data: dict[str, Any], locale: str | None) -> UpdateInfo:
     addonId = _required_string(data, "addonId")
     if addonId != ADDON_ID:
@@ -441,7 +486,7 @@ def _parse_update_info(data: dict[str, Any], locale: str | None) -> UpdateInfo:
     if channel is not None and (not isinstance(channel, str) or channel != UPDATE_CHANNEL):
         raise UpdateError("The update manifest is not for the stable channel.")
     url = _required_string(data, "url")
-    if urlparse(url).scheme.lower() != "https":
+    if not _is_https_url(url):
         raise UpdateError("The update download URL must use HTTPS.")
     version = _required_string(data, "version")
     baseVersion = _optional_string(data, "baseVersion") or version
@@ -464,7 +509,7 @@ def _response_uses_https(response: Any, fallbackUrl: str) -> bool:
     finalUrl = getattr(response, "geturl", lambda: fallbackUrl)()
     if not isinstance(finalUrl, str) or not finalUrl:
         finalUrl = fallbackUrl
-    return urlparse(finalUrl).scheme.lower() == "https"
+    return _is_https_url(finalUrl)
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -472,7 +517,10 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         resolvedUrl = urljoin(req.full_url, str(newurl))
-        if urlparse(resolvedUrl).scheme.lower() != "https":
+        if not _is_https_url(resolvedUrl):
+            if fp is not None:
+                with contextlib.suppress(Exception):
+                    fp.close()
             raise UpdateError("The update URL must use HTTPS.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -491,11 +539,11 @@ def fetch_update_manifest(
     manifestUrl: str = UPDATE_MANIFEST_URL,
     timeout: int = 20,
 ) -> tuple[dict[str, Any], Path]:
-    if urlparse(manifestUrl).scheme.lower() != "https":
+    if not _is_https_url(manifestUrl):
         raise UpdateError("The update manifest URL must use HTTPS.")
     manifestPath = _update_manifest_path()
     try:
-        downloadDir = _ensure_safe_download_dir()
+        _ensure_safe_download_dir()
     except OSError as exc:
         raise UpdateError("Could not save the update manifest.") from exc
     if _is_reparse_or_symlink(manifestPath):
@@ -557,7 +605,9 @@ def check_for_update(locale: str | None, manifestUrl: str = UPDATE_MANIFEST_URL)
     manifest, manifestPath = fetch_update_manifest(manifestUrl)
     try:
         update = _parse_update_info(manifest, locale)
-        available = _is_update_available(update, currentVersion, currentUpdateBuild)
+        available = _is_update_available(
+            update, currentVersion, currentUpdateBuild
+        ) and _is_update_compatible_with_nvda(update)
     except Exception:
         with contextlib.suppress(OSError):
             _remove_file_if_present(manifestPath)
@@ -599,8 +649,46 @@ def _remove_update_dir_if_empty() -> None:
         _update_download_dir().rmdir()
     except FileNotFoundError:
         pass
-    except OSError:
+    except OSError as exc:
+        if exc.errno in (errno.ENOTEMPTY, errno.EEXIST) or getattr(exc, "winerror", None) == 145:
+            return
         log.debugWarning("Could not clean temporary Google TTS For NVDA update files.", exc_info=True)
+
+
+def _response_raw_socket(response: Any) -> socket.socket | None:
+    current = response
+    for _ in range(4):
+        sock = getattr(current, "_sock", None)
+        if isinstance(sock, socket.socket):
+            return sock
+        raw = getattr(current, "raw", None)
+        if raw is not None and raw is not current:
+            current = raw
+            continue
+        fp = getattr(current, "fp", None)
+        if fp is not None and fp is not current:
+            current = fp
+            continue
+        break
+    return None
+
+
+def abort_response(response: object | None) -> None:
+    """Abort an active HTTP response without blocking on a buffered reader lock."""
+    if response is None:
+        return
+    rawSock = _response_raw_socket(response)
+    if rawSock is not None:
+        # Use base socket.shutdown directly so SSLSocket._sslobj is not mutated
+        # concurrently with the worker thread's recv/SSL_read, and let the worker's
+        # `with response:` context own closing the OS socket handle.
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(rawSock, socket.SHUT_RDWR)
+        return
+    closeFn = getattr(response, "close", None)
+    if callable(closeFn):
+        with contextlib.suppress(Exception):
+            closeFn()
 
 
 def _raise_if_cancelled(cancel_requested: Callable[[], bool] | None) -> None:
@@ -620,8 +708,7 @@ def download_update(
         raise UpdateError("The update manifest has an invalid size.")
     if update.size > MAX_UPDATE_PACKAGE_BYTES:
         raise UpdateError("The update package is too large.")
-    parsedUrl = urlparse(update.url)
-    if parsedUrl.scheme.lower() != "https":
+    if not _is_https_url(update.url):
         raise UpdateError("The update download URL must use HTTPS.")
     try:
         downloadDir = _ensure_safe_download_dir()
@@ -662,9 +749,12 @@ def download_update(
                             on_response(response)
                     if not _response_uses_https(response, update.url):
                         raise UpdateError("The update download URL must use HTTPS.")
+                    readChunk = getattr(response, "read1", None)
+                    if not callable(readChunk):
+                        readChunk = response.read
                     while True:
                         _raise_if_cancelled(cancel_requested)
-                        chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                        chunk = readChunk(DOWNLOAD_CHUNK_SIZE)
                         _raise_if_cancelled(cancel_requested)
                         if not chunk:
                             break
@@ -745,22 +835,26 @@ def _remove_reparse_or_symlink(path: Path) -> None:
             os.rmdir(path)
 
 
+def _remove_tree_no_follow(path: Path) -> None:
+    for entry in list(path.iterdir()):
+        with contextlib.suppress(OSError):
+            if _is_reparse_or_symlink(entry):
+                _remove_reparse_or_symlink(entry)
+            elif entry.is_dir():
+                _remove_tree_no_follow(entry)
+            else:
+                _remove_file_if_present(entry)
+    with contextlib.suppress(OSError):
+        path.rmdir()
+
+
 def cleanup_update_files() -> None:
     downloadDir = _update_download_dir()
     try:
         if _is_reparse_or_symlink(downloadDir):
             _remove_reparse_or_symlink(downloadDir)
         elif downloadDir.is_dir():
-            for entry in list(downloadDir.iterdir()):
-                with contextlib.suppress(OSError):
-                    if _is_reparse_or_symlink(entry):
-                        _remove_reparse_or_symlink(entry)
-                    elif entry.is_dir():
-                        shutil.rmtree(entry)
-                    else:
-                        _remove_file_if_present(entry)
-            with contextlib.suppress(OSError):
-                downloadDir.rmdir()
+            _remove_tree_no_follow(downloadDir)
         else:
             _remove_file_if_present(downloadDir)
     except FileNotFoundError:

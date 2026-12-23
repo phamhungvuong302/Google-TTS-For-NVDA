@@ -22,6 +22,7 @@ from .uiUtils import (
     add_read_only_text_control,
     dialog_parent,
     is_google_synth_current,
+    is_modal_dialog_open,
     nvda_translate,
     open_synthesizer_dialog,
     resize_read_only_text_for_content,
@@ -51,10 +52,6 @@ def _normalize_language_code(language: str | None) -> str:
 def _bounded_profile_int(value: object, default: int, minimum: int = 0, maximum: int = 100) -> int:
     """Coerce a stored profile value to a bounded int, tolerating floats, numeric strings, NaN and infinity."""
     return audio_math.clamp_int(value, default, minimum, maximum)
-
-
-def _parse_language_codes(value: str | None) -> list[str]:
-    return language_utils.parse_language_codes(value)
 
 
 def _format_language_choice(language: str, count: int | None = None) -> str:
@@ -116,10 +113,6 @@ def _is_google_synth_current() -> bool:
     return is_google_synth_current()
 
 
-def _open_synthesizer_dialog(parent: wx.Window | None = None) -> bool:
-    return open_synthesizer_dialog(parent)
-
-
 def _save_browser_runtime(runtime: str) -> None:
     cancel_pending_runtime_change()
     saved = browserBridge.set_configured_browser_runtime(runtime)
@@ -129,10 +122,6 @@ def _save_browser_runtime(runtime: str) -> None:
         ),
     )
     standby.refresh_async("Chromium browser runtime setting changed")
-
-
-def _configured_keep_browser_runtime_ready() -> bool:
-    return browserBridge.configured_keep_browser_runtime_ready()
 
 
 def _save_keep_browser_runtime_ready(enabled: bool) -> None:
@@ -152,7 +141,7 @@ def _schedule_runtime_change_after_synth_switch(runtime: str, parent: wx.Window 
         global _pendingRuntimeTimer
         if _pendingRuntimeChange != runtime:
             return
-        if _open_synthesizer_dialog(dialog_parent(parent)):
+        if open_synthesizer_dialog(dialog_parent(parent)):
             if _pendingRuntimeChange == runtime:
                 stop_call_later(_pendingRuntimeTimer)
                 _pendingRuntimeTimer = wx.CallLater(500, _apply_runtime_after_synth_switch, runtime, 0)
@@ -266,7 +255,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self._runtimeValues = list(browserBridge.BROWSER_RUNTIMES)
         self._refresh_runtime_snapshot()
         self._savedRuntime = self._runtimeSnapshot["selectedRuntime"]
-        self._savedKeepBrowserRuntimeReady = _configured_keep_browser_runtime_ready()
+        self._savedKeepBrowserRuntimeReady = browserBridge.configured_keep_browser_runtime_ready()
         self._speakersByLanguage = self._installed_speakers_by_language()
         self._languageValues = list(self._speakersByLanguage)
         self._languageCounts = {language: len(speakers) for language, speakers in self._speakersByLanguage.items()}
@@ -277,7 +266,6 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self._autoLanguageProfiles = self._configured_auto_language_profiles()
         self._ensure_auto_language_profiles()
         self._loadingAutoLanguageProfile = False
-        self._voiceSettingName = _nvda_synth_setting_name(synthDriverHandler.SynthDriver.VoiceSetting, "Voice")
         self._variantSettingName = _nvda_synth_setting_name(synthDriverHandler.SynthDriver.VariantSetting, "Variant")
         self._rateSettingName = _nvda_synth_setting_name(synthDriverHandler.SynthDriver.RateSetting, "Rate")
         self._rateBoostSettingName = _nvda_synth_setting_name(
@@ -463,6 +451,9 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             for language, profile in self._autoLanguageProfiles.items()
             if language in installedLanguages
         }
+        with contextlib.suppress(Exception):
+            if browserBridge.CONFIG_SECTION in config.conf:
+                self._savedAutoLanguageCandidates = self._configured_auto_language_candidates()
         self._ensure_auto_language_profiles()
         self.autoProfileLanguageChoice.Clear()
         for language in self._languageValues:
@@ -473,6 +464,12 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             self.autoProfileLanguageChoice.SetSelection(0)
         else:
             self.autoProfileLanguageChoice.SetSelection(wx.NOT_FOUND)
+            voiceChoice = getattr(self, "autoProfileVoiceChoice", None)
+            if voiceChoice is not None and callable(getattr(voiceChoice, "Clear", None)):
+                voiceChoice.Clear()
+            enabledCheck = getattr(self, "autoProfileEnabledCheck", None)
+            if enabledCheck is not None and callable(getattr(enabledCheck, "SetValue", None)):
+                enabledCheck.SetValue(False)
         self._selectedAutoLanguageProfileIndex = self.autoProfileLanguageChoice.GetSelection()
         self._refresh_preferred_language_choices()
         self._load_selected_auto_language_profile()
@@ -490,7 +487,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
     def onPanelActivated(self, *args: object, **kwargs: object) -> None:
         parentActivated = getattr(super(), "onPanelActivated", None)
         if callable(parentActivated):
-            parentActivated()
+            _call_compat(parentActivated, *args, **kwargs)
         if not window_is_alive(self):
             return
         configuredRuntime = browserBridge.configured_browser_runtime()
@@ -510,8 +507,17 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             return self._savedRuntime
         return self._runtimeValues[selection]
 
+    def onDiscard(self, *args: object, **kwargs: object) -> None:
+        if getattr(self, "_runtimeRevertedForPendingChange", False):
+            self._runtimeRevertedForPendingChange = False
+            cancel_pending_runtime_change()
+        parentDiscard = getattr(super(), "onDiscard", None)
+        if callable(parentDiscard):
+            _call_compat(parentDiscard, *args, **kwargs)
+
     def onSave(self, *args: object, **kwargs: object) -> None:
         selectedRuntime = self._selected_runtime_choice()
+        self._refresh_installed_catalog_in_panel()
         self._store_selected_auto_language_profile(self._selectedAutoLanguageProfileIndex)
         self._save_auto_language_settings()
         updateGui.set_automatic_update_check_enabled(self.autoUpdateCheck.GetValue())
@@ -655,9 +661,20 @@ class GoogleTtsSettingsPanel(SettingsPanel):
     def _restore_update_check_focus(self) -> None:
         self._restoreFocusAfterUpdateCheck = False
         button = getattr(self, "checkUpdatesButton", None)
-        if not window_is_alive(self) or not window_is_alive(button):
+        if not window_is_alive(self) or not window_is_alive(button) or is_modal_dialog_open():
             return
         try:
+            getTopLevel = getattr(self, "GetTopLevelParent", None)
+            topLevel = getTopLevel() if callable(getTopLevel) else None
+            isActiveFn = getattr(topLevel, "IsActive", None)
+            if callable(isActiveFn) and not isActiveFn():
+                return
+            findFocus = getattr(wx.Window, "FindFocus", None)
+            if callable(findFocus):
+                focused = findFocus()
+                statusText = getattr(self, "updateFeatureStatusText", None)
+                if focused is not None and focused not in (self, statusText, button):
+                    return
             isShownOnScreen = getattr(button, "IsShownOnScreen", None)
             isShown = isShownOnScreen() if callable(isShownOnScreen) else button.IsShown()
             if button.IsEnabled() and isShown:
@@ -839,7 +856,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             rawValue = config.conf[browserBridge.CONFIG_SECTION][browserBridge.CONFIG_AUTO_LANGUAGE_CANDIDATES]
         except Exception:
             rawValue = browserBridge.DEFAULT_AUTO_LANGUAGE_CANDIDATES
-        return _parse_language_codes(rawValue)
+        return language_utils.parse_language_codes(rawValue)
 
     def _configured_auto_language_profiles(self) -> dict[str, dict[str, object]]:
         try:
@@ -907,7 +924,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
         self.preferredLanguageChoice.Clear()
         for language in self._preferredLanguageValues:
             self.preferredLanguageChoice.Append(_format_language_choice(language, self._languageCounts[language]))
-        self._select_preferred_auto_language(currentPreferred)
+        self._select_preferred_auto_language(currentPreferred or None)
 
     def _normalize_auto_language_profile(
         self,
@@ -1041,14 +1058,11 @@ class GoogleTtsSettingsPanel(SettingsPanel):
             "rateBoost": bool(self.autoProfileRateBoostCheck.GetValue()),
             "pitch": self._profile_int(self.autoProfilePitchSlider.GetValue(), 50),
             "volume": self._profile_int(self.autoProfileVolumeSlider.GetValue(), 100),
-            "capPitchChange": self._profile_cap_pitch(self.autoProfileCapPitchEdit.Value, 30),
+            "capPitchChange": self._profile_cap_pitch(self.autoProfileCapPitchEdit.GetValue(), 30),
             "sayCapForCapitals": bool(self.autoProfileSayCapCheck.GetValue()),
             "beepForCapitals": bool(self.autoProfileBeepCapsCheck.GetValue()),
             "useSpellingFunctionality": bool(self.autoProfileSpellingCheck.GetValue()),
         }
-
-    def _checked_auto_language_candidates(self) -> list[str]:
-        return self._enabled_auto_language_candidates()
 
     def _enabled_auto_language_candidates(self) -> list[str]:
         return [
@@ -1116,7 +1130,7 @@ class GoogleTtsSettingsPanel(SettingsPanel):
                     log.debugWarning("Could not disable Google TTS automatic language profiles.", exc_info=True)
             return
         enabled = self.autoLanguageCheck.GetValue() and bool(self._languageValues)
-        candidates = self._checked_auto_language_candidates()
+        candidates = self._enabled_auto_language_candidates()
         preferredIndex = self.preferredLanguageChoice.GetSelection()
         preferred = (
             self._preferredLanguageValues[preferredIndex]

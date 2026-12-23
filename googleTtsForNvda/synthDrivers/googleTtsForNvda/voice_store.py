@@ -70,7 +70,11 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         resolvedUrl = urllib.parse.urljoin(req.full_url, str(newurl))
-        if urllib.parse.urlparse(resolvedUrl).scheme.lower() != "https":
+        parsed = urllib.parse.urlparse(resolvedUrl)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            if fp is not None:
+                with contextlib.suppress(Exception):
+                    fp.close()
             raise VoicePackageError(_("Voice package downloads must remain on a secure HTTPS connection."))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -694,7 +698,8 @@ def copy_existing_package(source: Path, package: VoicePackage) -> Path:
             _clear_readonly_attr(target)
             _remember_verified_package(package, targetStat, actualHash)
             return target
-        if source.stat().st_size > VOICE_PACKAGE_MAX_BYTES:
+        sourceSize = source.stat().st_size
+        if sourceSize > VOICE_PACKAGE_MAX_BYTES or (package.compressedSize and sourceSize != package.compressedSize):
             raise VoicePackageError(verifyError)
         tmpPath: Path | None = None
         try:

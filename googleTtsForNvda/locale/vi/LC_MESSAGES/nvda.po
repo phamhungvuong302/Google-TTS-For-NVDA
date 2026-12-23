@@ -15,60 +15,60 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "X-Generator: Poedit 3.9\n"
 
-#: globalPlugins/googleTtsForNvda/settings.py:425
+#: globalPlugins/googleTtsForNvda/settings.py:413
 msgid "&Automatically check for add-on updates when NVDA starts"
 msgstr "&Tự động kiểm tra cập nhật add-on khi NVDA khởi động"
 
-#: globalPlugins/googleTtsForNvda/settings.py:433
+#: globalPlugins/googleTtsForNvda/settings.py:421
 msgid "&Check for updates..."
 msgstr "&Kiểm tra cập nhật..."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:580
-#: globalPlugins/googleTtsForNvda/uiUtils.py:702
+#: globalPlugins/googleTtsForNvda/uiUtils.py:574
+#: globalPlugins/googleTtsForNvda/uiUtils.py:700
 msgid "&Close"
 msgstr "Đón&g"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:579
+#: globalPlugins/googleTtsForNvda/uiUtils.py:573
 msgid "&Copy link"
 msgstr "Sao &chép liên kết"
 
-#: globalPlugins/googleTtsForNvda/settings.py:440
+#: globalPlugins/googleTtsForNvda/settings.py:428
 msgid "&Donate..."
 msgstr "Ủng &hộ..."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:218
+#: globalPlugins/googleTtsForNvda/voiceManager.py:217
 msgid "&Download checked voice packages"
 msgstr "Tải &xuống các gói giọng đã chọn"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:508
+#: globalPlugins/googleTtsForNvda/__init__.py:497
 msgid "&Download online installer"
 msgstr "Tải xuống trình cài đặt &trực tuyến"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:161
+#: globalPlugins/googleTtsForNvda/voiceManager.py:162
 msgid "&Filter by language:"
 msgstr "Lọc theo &ngôn ngữ:"
 
-#: globalPlugins/googleTtsForNvda/settings.py:310
+#: globalPlugins/googleTtsForNvda/settings.py:298
 msgid "&Keep Google TTS browser runtime ready in the background"
 msgstr "Giữ runtime trình duyệt của Google TTS sẵn sàng trong &nền"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:510
+#: globalPlugins/googleTtsForNvda/__init__.py:499
 msgid "&Maybe later"
 msgstr "Để &sau"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:509
+#: globalPlugins/googleTtsForNvda/__init__.py:498
 msgid "&Open Microsoft WebView2 page"
 msgstr "Mở trang Microsoft &WebView2"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:133
+#: globalPlugins/googleTtsForNvda/voiceManager.py:134
 msgid "&Open voice packages folder"
 msgstr "Mở t&hư mục gói giọng"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:275
+#: synthDrivers/googleTtsForNvda/__init__.py:358
 msgid "&Pauses"
 msgstr "Khoảng &lặng"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:132
+#: globalPlugins/googleTtsForNvda/voiceManager.py:133
 msgid "&Refresh"
 msgstr "Làm &mới"
 
@@ -76,19 +76,19 @@ msgstr "Làm &mới"
 msgid "&Remove checked voice packages"
 msgstr "Xóa &bỏ các gói giọng đã chọn"
 
-#: globalPlugins/googleTtsForNvda/settings.py:322
+#: globalPlugins/googleTtsForNvda/settings.py:310
 msgid "&Use automatic language profiles"
 msgstr "&Sử dụng hồ sơ ngôn ngữ tự động"
 
-#: globalPlugins/googleTtsForNvda/settings.py:350
+#: globalPlugins/googleTtsForNvda/settings.py:338
 msgid "&Use this language profile"
 msgstr "Sử &dụng hồ sơ ngôn ngữ này"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:701
+#: globalPlugins/googleTtsForNvda/uiUtils.py:699
 msgid "&View payment methods"
 msgstr "&Xem các phương thức thanh toán"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1377
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1438
 msgid ""
 "A file system error occurred while managing voice packages. Check the voice "
 "packages folder and try again."
@@ -96,11 +96,11 @@ msgstr ""
 "Đã xảy ra lỗi hệ thống tập tin khi quản lý các gói giọng. Hãy kiểm tra thư "
 "mục gói giọng rồi thử lại."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1425
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1486
 msgid "A voice package operation is still running."
 msgstr "Hiện vẫn còn thao tác với gói giọng đang chạy."
 
-#: globalPlugins/googleTtsForNvda/settings.py:430
+#: globalPlugins/googleTtsForNvda/settings.py:418
 msgid "Add-on update status"
 msgstr "Trạng thái cập nhật add-on"
 
@@ -108,16 +108,16 @@ msgstr "Trạng thái cập nhật add-on"
 msgid "Albanian"
 msgstr "Tiếng Albania"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:241
+#: globalPlugins/googleTtsForNvda/voiceManager.py:240
 msgid "All"
 msgstr "Tất cả"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1245
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1386
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1264
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1447
 msgid "An unexpected error occurred while managing voice packages."
 msgstr "Đã xảy ra lỗi không mong muốn khi quản lý các gói giọng."
 
-#: synthDrivers/googleTtsForNvda/catalog.py:341
+#: synthDrivers/googleTtsForNvda/catalog.py:347
 msgid "another version"
 msgstr "một phiên bản khác"
 
@@ -129,16 +129,16 @@ msgstr "Tiếng Ả Rập"
 msgid "Assamese"
 msgstr "Tiếng Assam"
 
-#: globalPlugins/googleTtsForNvda/settings.py:341
+#: globalPlugins/googleTtsForNvda/settings.py:329
 msgid "Automatic language &profile:"
 msgstr "Hồ sơ ngôn n&gữ tự động:"
 
-#: globalPlugins/googleTtsForNvda/settings.py:320
-#: globalPlugins/googleTtsForNvda/settings.py:345
+#: globalPlugins/googleTtsForNvda/settings.py:308
+#: globalPlugins/googleTtsForNvda/settings.py:333
 msgid "Automatic language profile"
 msgstr "Hồ sơ ngôn ngữ tự động"
 
-#: globalPlugins/googleTtsForNvda/settings.py:1064
+#: globalPlugins/googleTtsForNvda/settings.py:1078
 msgid ""
 "Automatic language profiles are off. Google TTS uses NVDA's normal Speech "
 "Settings for voice, variant, rate, pitch, volume, capitals, and spelling."
@@ -147,12 +147,12 @@ msgstr ""
 "thường của NVDA cho giọng, biến thể, tốc độ, cao độ, âm lượng, chữ hoa và "
 "đánh vần."
 
-#: globalPlugins/googleTtsForNvda/settings.py:418
-#: synthDrivers/googleTtsForNvda/__init__.py:305
+#: globalPlugins/googleTtsForNvda/settings.py:406
+#: synthDrivers/googleTtsForNvda/__init__.py:388
 msgid "Automatic language profiles status"
 msgstr "Trạng thái hồ sơ ngôn ngữ tự động"
 
-#: globalPlugins/googleTtsForNvda/settings.py:1070
+#: globalPlugins/googleTtsForNvda/settings.py:1084
 msgid ""
 "Automatic language profiles use the selected installed language profiles. If "
 "only one language is selected, that profile is used for every sentence."
@@ -160,37 +160,37 @@ msgstr ""
 "Hồ sơ ngôn ngữ tự động sử dụng các hồ sơ ngôn ngữ đã cài đặt mà bạn đã chọn. "
 "Nếu chỉ chọn một ngôn ngữ, hồ sơ đó sẽ được dùng cho mọi câu."
 
-#: globalPlugins/googleTtsForNvda/settings.py:1134
+#: globalPlugins/googleTtsForNvda/settings.py:1148
 msgid ""
 "Automatic language profiles were disabled because no languages are selected."
 msgstr "Đã tắt hồ sơ ngôn ngữ tự động vì chưa chọn ngôn ngữ nào."
 
-#: globalPlugins/googleTtsForNvda/settings.py:426
+#: globalPlugins/googleTtsForNvda/settings.py:414
 msgid "Automatically check for add-on updates when NVDA starts"
 msgstr "Tự động kiểm tra cập nhật add-on khi NVDA khởi động"
 
-#: globalPlugins/googleTtsForNvda/settings.py:676
-#: globalPlugins/googleTtsForNvda/settings.py:678
+#: globalPlugins/googleTtsForNvda/settings.py:693
+#: globalPlugins/googleTtsForNvda/settings.py:695
 msgid "Available"
 msgstr "Có sẵn"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:491
+#: globalPlugins/googleTtsForNvda/voiceManager.py:484
 msgid "Available to download"
 msgstr "Có sẵn để tải xuống"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:488
+#: globalPlugins/googleTtsForNvda/voiceManager.py:481
 msgid "Available. Required by {count} downloadable packages"
 msgstr "Có sẵn. Cần thiết cho {count} gói có thể tải xuống"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:480
+#: globalPlugins/googleTtsForNvda/voiceManager.py:473
 msgid "Available. Required package is installed: {dependency}"
 msgstr "Có sẵn. Gói bắt buộc đã được cài đặt: {dependency}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:483
+#: globalPlugins/googleTtsForNvda/voiceManager.py:476
 msgid "Available. Requires package: {dependency}"
 msgstr "Có sẵn. Yêu cầu gói: {dependency}"
 
-#: globalPlugins/googleTtsForNvda/settings.py:316
+#: globalPlugins/googleTtsForNvda/settings.py:304
 msgid "Background browser runtime status"
 msgstr "Trạng thái runtime trình duyệt trong nền"
 
@@ -214,7 +214,7 @@ msgstr "Tiếng Bosnia"
 msgid "Bulgarian"
 msgstr "Tiếng Bulgaria"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:319
+#: globalPlugins/googleTtsForNvda/updateGui.py:315
 msgid "Cancelling Google TTS For NVDA update download..."
 msgstr "Đang hủy tải xuống cập nhật Google TTS Cho NVDA..."
 
@@ -226,24 +226,24 @@ msgstr "Tiếng Quảng Đông"
 msgid "Catalan"
 msgstr "Tiếng Catalan"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:169
+#: globalPlugins/googleTtsForNvda/voiceManager.py:170
 msgid "Check &all voice packages"
 msgstr "Chọn &tất cả gói giọng"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:378
+#: globalPlugins/googleTtsForNvda/updateGui.py:375
 msgid "Checking for Google TTS For NVDA updates..."
 msgstr "Đang kiểm tra cập nhật Google TTS Cho NVDA..."
 
-#: globalPlugins/googleTtsForNvda/settings.py:298
+#: globalPlugins/googleTtsForNvda/settings.py:286
 msgid "Chromium browser &runtime:"
 msgstr "&Runtime trình duyệt nhân Chromium:"
 
-#: globalPlugins/googleTtsForNvda/settings.py:295
-#: globalPlugins/googleTtsForNvda/settings.py:303
+#: globalPlugins/googleTtsForNvda/settings.py:283
+#: globalPlugins/googleTtsForNvda/settings.py:291
 msgid "Chromium browser runtime"
 msgstr "Runtime trình duyệt nhân Chromium"
 
-#: globalPlugins/googleTtsForNvda/settings.py:306
+#: globalPlugins/googleTtsForNvda/settings.py:294
 msgid "Chromium browser runtime status"
 msgstr "Trạng thái runtime trình duyệt nhân Chromium"
 
@@ -263,7 +263,7 @@ msgstr ""
 "Không thể kiểm tra cập nhật Google TTS Cho NVDA. Không nhận dạng được phản "
 "hồi cập nhật."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:586
+#: globalPlugins/googleTtsForNvda/updateGui.py:608
 msgid ""
 "Could not download the Google TTS For NVDA update. Check your internet "
 "connection and try again."
@@ -271,7 +271,7 @@ msgstr ""
 "Không thể tải xuống cập nhật Google TTS Cho NVDA. Hãy kiểm tra kết nối "
 "internet rồi thử lại."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:600
+#: globalPlugins/googleTtsForNvda/updateGui.py:622
 msgid ""
 "Could not download the Google TTS For NVDA update. The download result was "
 "not understood."
@@ -279,14 +279,14 @@ msgstr ""
 "Không thể tải xuống cập nhật Google TTS Cho NVDA. Không nhận dạng được kết "
 "quả tải xuống."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1375
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1436
 msgid ""
 "Could not download the voice package. Check your internet connection and try "
 "again."
 msgstr ""
 "Không thể tải xuống gói giọng. Hãy kiểm tra kết nối internet rồi thử lại."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1361
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1422
 msgid ""
 "Could not write to the voice packages folder. Check folder permissions and "
 "try again."
@@ -298,7 +298,7 @@ msgstr ""
 msgid "Croatian"
 msgstr "Tiếng Croatia"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:113
+#: globalPlugins/googleTtsForNvda/updateGui.py:111
 msgid ""
 "Current Google TTS For NVDA version: {version}. An automatic update check is "
 "running in the background. Manual checking will be available when it "
@@ -308,7 +308,7 @@ msgstr ""
 "tra cập nhật add-on đang chạy trong nền. Bạn có thể kiểm tra thủ công sau "
 "khi quá trình này hoàn tất."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:129
+#: globalPlugins/googleTtsForNvda/updateGui.py:127
 msgid ""
 "Current Google TTS For NVDA version: {version}. Automatic update checks are "
 "off. Google TTS For NVDA will not check the next time NVDA starts. You can "
@@ -318,7 +318,7 @@ msgstr ""
 "add-on đang tắt. Google TTS Cho NVDA sẽ không kiểm tra vào lần khởi động "
 "NVDA tiếp theo. Bạn vẫn có thể kiểm tra thủ công."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:124
+#: globalPlugins/googleTtsForNvda/updateGui.py:122
 msgid ""
 "Current Google TTS For NVDA version: {version}. Automatic update checks are "
 "on. Google TTS For NVDA will check once the next time NVDA starts. You can "
@@ -328,7 +328,7 @@ msgstr ""
 "add-on đang bật. Google TTS Cho NVDA sẽ kiểm tra một lần vào lần khởi động "
 "NVDA tiếp theo. Bạn cũng có thể kiểm tra thủ công."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:118
+#: globalPlugins/googleTtsForNvda/updateGui.py:116
 msgid ""
 "Current Google TTS For NVDA version: {version}. Checking for updates now."
 msgstr ""
@@ -343,7 +343,7 @@ msgstr "Tiếng Séc"
 msgid "Danish"
 msgstr "Tiếng Đan Mạch"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:295
+#: synthDrivers/googleTtsForNvda/__init__.py:378
 msgid "Do not shorten"
 msgstr "Không rút ngắn"
 
@@ -351,23 +351,23 @@ msgstr "Không rút ngắn"
 msgid "Dogri"
 msgstr "Tiếng Dogri"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:690
+#: globalPlugins/googleTtsForNvda/uiUtils.py:688
 msgid "Donate to Google TTS For NVDA"
 msgstr "Ủng hộ Google TTS Cho NVDA"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:116
+#: globalPlugins/googleTtsForNvda/voiceManager.py:117
 msgid "Download"
 msgstr "Tải xuống"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:576
+#: globalPlugins/googleTtsForNvda/uiUtils.py:570
 msgid "Download address"
 msgstr "Địa chỉ tải xuống"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2541
+#: globalPlugins/googleTtsForNvda/__init__.py:2737
 msgid "Download or remove Google TTS For NVDA voice packages"
 msgstr "Tải xuống hoặc xóa bỏ các gói giọng Google TTS Cho NVDA"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1052
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1057
 msgid ""
 "Download required voice packages?\n"
 "Selected: {selected}\n"
@@ -377,7 +377,7 @@ msgstr ""
 "Đã chọn: {selected}\n"
 "Đồng thời tải xuống các gói bắt buộc cho lựa chọn của bạn: {dependencies}"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:185
+#: globalPlugins/googleTtsForNvda/updateGui.py:183
 msgid ""
 "Download size: {size}. Minimum NVDA version: {minimumVersion}. Last tested "
 "NVDA version: {lastTestedVersion}.\n"
@@ -391,23 +391,23 @@ msgstr ""
 "Thay đổi trong phiên bản này:\n"
 "{changes}"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:237
+#: globalPlugins/googleTtsForNvda/updateGui.py:235
 msgid "Download status"
 msgstr "Trạng thái tải xuống"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:216
+#: globalPlugins/googleTtsForNvda/voiceManager.py:215
 msgid "Downloadable voice packages"
 msgstr "Các gói giọng có thể tải xuống"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1149
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1166
 msgid "Downloaded {count} voice packages."
 msgstr "Đã tải xuống {count} gói giọng."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1147
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1164
 msgid "Downloaded {package}."
 msgstr "Đã tải xuống {package}."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1138
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1155
 msgid ""
 "Downloaded {succeeded} of {total} packages. Could not download: {failList}. "
 "First error: {reason}"
@@ -415,15 +415,15 @@ msgstr ""
 "Đã tải xuống {succeeded} trên {total} gói. Không thể tải xuống: {failList}. "
 "Lỗi đầu tiên: {reason}"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:220
+#: globalPlugins/googleTtsForNvda/updateGui.py:218
 msgid "Downloading Google TTS For NVDA update"
 msgstr "Đang tải xuống cập nhật Google TTS Cho NVDA"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:231
+#: globalPlugins/googleTtsForNvda/updateGui.py:229
 msgid "Downloading Google TTS For NVDA {version}."
 msgstr "Đang tải xuống Google TTS Cho NVDA {version}."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:276
+#: globalPlugins/googleTtsForNvda/updateGui.py:274
 msgid ""
 "Downloading Google TTS For NVDA {version}: {percent}% ({received} of "
 "{total})."
@@ -431,22 +431,22 @@ msgstr ""
 "Đang tải xuống Google TTS Cho NVDA {version}: {percent}% ({received} trên "
 "{total})."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1169
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1186
 msgid "Downloading voice packages..."
 msgstr "Đang tải xuống các gói giọng..."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1094
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1099
 msgid "Downloading {current}/{total}: {package}"
 msgstr "Đang tải xuống {current}/{total}: {package}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1084
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1089
 msgid ""
 "Downloading {current}/{total}: {package}, overall {percent} percent complete"
 msgstr ""
 "Đang tải xuống {current}/{total}: {package}, tổng tiến độ {percent} phần trăm"
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:623
-#: synthDrivers/googleTtsForNvda/voice_store.py:663
+#: synthDrivers/googleTtsForNvda/voice_store.py:627
+#: synthDrivers/googleTtsForNvda/voice_store.py:667
 msgid "Downloading {package}."
 msgstr "Đang tải xuống {package}."
 
@@ -482,7 +482,7 @@ msgstr "Tiếng Estonia"
 msgid "Filipino"
 msgstr "Tiếng Philippines"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:213
+#: globalPlugins/googleTtsForNvda/voiceManager.py:212
 msgid "Filter downloadable voice packages by language"
 msgstr "Lọc các gói giọng có thể tải xuống theo ngôn ngữ"
 
@@ -498,8 +498,8 @@ msgstr "Tiếng Phần Lan"
 msgid "Flemish"
 msgstr "Tiếng Flemish"
 
-#: globalPlugins/googleTtsForNvda/settings.py:685
-#: globalPlugins/googleTtsForNvda/settings.py:688
+#: globalPlugins/googleTtsForNvda/settings.py:702
+#: globalPlugins/googleTtsForNvda/settings.py:705
 msgid "found"
 msgstr "đã tìm thấy"
 
@@ -515,24 +515,24 @@ msgstr "Tiếng Pháp (Pháp)"
 msgid "German"
 msgstr "Tiếng Đức"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:1083
-#: globalPlugins/googleTtsForNvda/__init__.py:2491
-#: globalPlugins/googleTtsForNvda/__init__.py:476
-#: globalPlugins/googleTtsForNvda/settings.py:231
-#: globalPlugins/googleTtsForNvda/settings.py:564
-#: globalPlugins/googleTtsForNvda/uiUtils.py:325
-#: globalPlugins/googleTtsForNvda/uiUtils.py:443
-#: globalPlugins/googleTtsForNvda/uiUtils.py:502
-#: globalPlugins/googleTtsForNvda/uiUtils.py:566
-#: globalPlugins/googleTtsForNvda/uiUtils.py:592
-#: globalPlugins/googleTtsForNvda/uiUtils.py:599 manifest.ini:summary
-#: synthDrivers/googleTtsForNvda/__init__.py:272
-#: synthDrivers/googleTtsForNvda/__init__.py:626
-#: synthDrivers/googleTtsForNvda/__init__.py:690
+#: globalPlugins/googleTtsForNvda/__init__.py:1186
+#: globalPlugins/googleTtsForNvda/__init__.py:2687
+#: globalPlugins/googleTtsForNvda/__init__.py:468
+#: globalPlugins/googleTtsForNvda/settings.py:220
+#: globalPlugins/googleTtsForNvda/settings.py:570
+#: globalPlugins/googleTtsForNvda/uiUtils.py:313
+#: globalPlugins/googleTtsForNvda/uiUtils.py:437
+#: globalPlugins/googleTtsForNvda/uiUtils.py:496
+#: globalPlugins/googleTtsForNvda/uiUtils.py:560
+#: globalPlugins/googleTtsForNvda/uiUtils.py:586
+#: globalPlugins/googleTtsForNvda/uiUtils.py:593 manifest.ini:summary
+#: synthDrivers/googleTtsForNvda/__init__.py:355
+#: synthDrivers/googleTtsForNvda/__init__.py:723
+#: synthDrivers/googleTtsForNvda/__init__.py:787
 msgid "Google TTS For NVDA"
 msgstr "Google TTS Cho NVDA"
 
-#: synthDrivers/googleTtsForNvda/catalog.py:353
+#: synthDrivers/googleTtsForNvda/catalog.py:359
 msgid ""
 "Google TTS For NVDA could not be loaded because the WASM TTS Engine library "
 "is incomplete.\n"
@@ -544,7 +544,7 @@ msgstr ""
 "\n"
 "Hãy cài đặt lại Google TTS Cho NVDA với thư viện WASM TTS Engine đầy đủ."
 
-#: synthDrivers/googleTtsForNvda/catalog.py:348
+#: synthDrivers/googleTtsForNvda/catalog.py:354
 msgid ""
 "Google TTS For NVDA could not be loaded because the WASM TTS Engine library "
 "is missing.\n"
@@ -555,7 +555,7 @@ msgstr ""
 "\n"
 "Hãy cài đặt lại Google TTS Cho NVDA với thư viện WASM TTS Engine đi kèm."
 
-#: synthDrivers/googleTtsForNvda/catalog.py:342
+#: synthDrivers/googleTtsForNvda/catalog.py:348
 msgid ""
 "Google TTS For NVDA could not be loaded because the WASM TTS Engine version "
 "is not supported.\n"
@@ -574,7 +574,7 @@ msgstr ""
 "\n"
 "Hãy cài đặt gói Google TTS Cho NVDA có WASM TTS Engine được hỗ trợ."
 
-#: synthDrivers/googleTtsForNvda/catalog.py:357
+#: synthDrivers/googleTtsForNvda/catalog.py:363
 msgid ""
 "Google TTS For NVDA could not be loaded because the WASM TTS Engine voice "
 "catalog could not be read.\n"
@@ -586,7 +586,7 @@ msgstr ""
 "\n"
 "Hãy cài đặt lại Google TTS Cho NVDA với thư viện WASM TTS Engine được hỗ trợ."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1817
+#: synthDrivers/googleTtsForNvda/bridge.py:1792
 msgid ""
 "Google TTS For NVDA could not find its speech page in the Chromium browser "
 "runtime."
@@ -594,37 +594,37 @@ msgstr ""
 "Google TTS Cho NVDA không tìm thấy trang giọng nói trong runtime trình duyệt "
 "nhân Chromium."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2444
+#: synthDrivers/googleTtsForNvda/bridge.py:2427
 msgid "Google TTS For NVDA could not finish loading the browser speech engine."
 msgstr ""
 "Google TTS Cho NVDA không thể hoàn tất việc nạp công cụ giọng nói của trình "
 "duyệt."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2558
-#: synthDrivers/googleTtsForNvda/bridge.py:2703
+#: synthDrivers/googleTtsForNvda/bridge.py:2541
+#: synthDrivers/googleTtsForNvda/bridge.py:2686
 msgid "Google TTS For NVDA could not speak this text."
 msgstr "Google TTS Cho NVDA không thể đọc văn bản này."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2144
+#: synthDrivers/googleTtsForNvda/bridge.py:2119
 msgid "Google TTS For NVDA could not start its local browser bridge."
 msgstr "Google TTS Cho NVDA không thể khởi động cầu nối trình duyệt cục bộ."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:503
-#: synthDrivers/googleTtsForNvda/__init__.py:147
-#: synthDrivers/googleTtsForNvda/__init__.py:1569
-#: synthDrivers/googleTtsForNvda/__init__.py:689
-#: synthDrivers/googleTtsForNvda/bridge.py:2697
+#: globalPlugins/googleTtsForNvda/uiUtils.py:497
+#: synthDrivers/googleTtsForNvda/__init__.py:1678
+#: synthDrivers/googleTtsForNvda/__init__.py:194
+#: synthDrivers/googleTtsForNvda/__init__.py:786
+#: synthDrivers/googleTtsForNvda/bridge.py:2680
 msgid ""
 "Google TTS For NVDA could not start speech in the Chromium browser runtime."
 msgstr ""
 "Google TTS Cho NVDA không thể bắt đầu đọc trong runtime trình duyệt nhân "
 "Chromium."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:678
+#: globalPlugins/googleTtsForNvda/updateGui.py:700
 msgid "Google TTS For NVDA is already checking for updates."
 msgstr "Google TTS Cho NVDA hiện đang kiểm tra cập nhật."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:691
+#: globalPlugins/googleTtsForNvda/uiUtils.py:689
 msgid ""
 "Google TTS For NVDA is free, open-source software, and donations are "
 "completely optional.\n"
@@ -648,7 +648,7 @@ msgstr ""
 "phương thức thanh toán để xem thông tin chuyển khoản ngân hàng tại Việt Nam, "
 "Mỹ và chuyển khoản quốc tế SWIFT trên GitHub."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2276
+#: synthDrivers/googleTtsForNvda/bridge.py:2259
 msgid "Google TTS For NVDA is not connected to the Chromium browser runtime."
 msgstr ""
 "Google TTS Cho NVDA chưa kết nối với runtime trình duyệt nhân Chromium."
@@ -658,7 +658,7 @@ msgid "Google TTS For NVDA is up to date. Current version: {version}."
 msgstr ""
 "Google TTS Cho NVDA đang ở phiên bản mới nhất. Phiên bản hiện tại: {version}."
 
-#: globalPlugins/googleTtsForNvda/settings.py:558
+#: globalPlugins/googleTtsForNvda/settings.py:564
 msgid ""
 "Google TTS For NVDA is using the selected Chromium browser runtime now. To "
 "change it safely, switch to another synthesizer first.\n"
@@ -672,21 +672,21 @@ msgstr ""
 "Chọn Đồng ý để mở hộp thoại Chọn bộ đọc. Chọn Hủy bỏ để giữ runtime trình "
 "duyệt nhân Chromium hiện tại."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:70
+#: globalPlugins/googleTtsForNvda/updateGui.py:68
 msgid "Google TTS For NVDA update"
 msgstr "Cập nhật Google TTS Cho NVDA"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:172
+#: globalPlugins/googleTtsForNvda/updateGui.py:170
 msgid "Google TTS For NVDA update available"
 msgstr "Đã có bản cập nhật Google TTS Cho NVDA"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:644
+#: globalPlugins/googleTtsForNvda/updateGui.py:666
 msgid ""
 "Google TTS For NVDA update installation was cancelled or did not complete."
 msgstr ""
 "Quá trình cài đặt cập nhật Google TTS Cho NVDA đã bị hủy hoặc chưa hoàn tất."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:407
+#: globalPlugins/googleTtsForNvda/updateGui.py:404
 msgid ""
 "Google TTS For NVDA updates cannot be installed in the Windows Store version "
 "of NVDA."
@@ -694,12 +694,12 @@ msgstr ""
 "Không thể cài đặt cập nhật Google TTS Cho NVDA trong phiên bản Windows Store "
 "của NVDA."
 
-#: globalPlugins/googleTtsForNvda/settings.py:127
+#: globalPlugins/googleTtsForNvda/settings.py:120
 msgid "Google TTS For NVDA will use {runtime} as its Chromium browser runtime."
 msgstr ""
 "Google TTS Cho NVDA sẽ dùng {runtime} làm runtime trình duyệt nhân Chromium."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:177
+#: globalPlugins/googleTtsForNvda/updateGui.py:175
 msgid ""
 "Google TTS For NVDA {version} is available. You are using {currentVersion}.\n"
 "\n"
@@ -709,15 +709,15 @@ msgstr ""
 "\n"
 "Chọn Có để tải xuống và cài đặt bản cập nhật này."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1393
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1426
-#: globalPlugins/googleTtsForNvda/voiceManager.py:608
-#: globalPlugins/googleTtsForNvda/voiceManager.py:613
-#: globalPlugins/googleTtsForNvda/voiceManager.py:71
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1454
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1487
+#: globalPlugins/googleTtsForNvda/voiceManager.py:598
+#: globalPlugins/googleTtsForNvda/voiceManager.py:603
+#: globalPlugins/googleTtsForNvda/voiceManager.py:72
 msgid "Google TTS Voice Manager"
 msgstr "Trình quản lý giọng Google TTS"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2540
+#: globalPlugins/googleTtsForNvda/__init__.py:2736
 msgid "Google TTS Voice Manager..."
 msgstr "Trình quản lý giọng Google TTS..."
 
@@ -749,7 +749,7 @@ msgstr "Tiếng Iceland"
 msgid "Indonesian"
 msgstr "Tiếng Indonesia"
 
-#: globalPlugins/googleTtsForNvda/settings.py:1062
+#: globalPlugins/googleTtsForNvda/settings.py:1076
 msgid ""
 "Install at least one language voice package to use automatic language "
 "profiles."
@@ -757,7 +757,7 @@ msgstr ""
 "Hãy cài đặt gói giọng cho ít nhất một ngôn ngữ để sử dụng hồ sơ ngôn ngữ tự "
 "động."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:115
+#: globalPlugins/googleTtsForNvda/voiceManager.py:116
 msgid "Installed"
 msgstr "Đã cài đặt"
 
@@ -765,7 +765,7 @@ msgstr "Đã cài đặt"
 msgid "Installed voice packages"
 msgstr "Gói giọng đã cài đặt"
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:676
+#: synthDrivers/googleTtsForNvda/voice_store.py:680
 msgid "Installed {package}."
 msgstr "Đã cài đặt {package}."
 
@@ -789,7 +789,7 @@ msgstr "Tiếng Kannada"
 msgid "Kashmiri"
 msgstr "Tiếng Kashmir"
 
-#: globalPlugins/googleTtsForNvda/settings.py:312
+#: globalPlugins/googleTtsForNvda/settings.py:300
 msgid "Keep Google TTS browser runtime ready in the background"
 msgstr "Giữ runtime trình duyệt của Google TTS sẵn sàng trong nền"
 
@@ -805,7 +805,7 @@ msgstr "Tiếng Konkani"
 msgid "Korean"
 msgstr "Tiếng Hàn"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:227
+#: globalPlugins/googleTtsForNvda/voiceManager.py:226
 msgid "Language"
 msgstr "Ngôn ngữ"
 
@@ -845,7 +845,7 @@ msgstr "Tiếng Manipuri"
 msgid "Marathi"
 msgstr "Tiếng Marathi"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:501
+#: globalPlugins/googleTtsForNvda/__init__.py:490
 msgid ""
 "Microsoft Edge is available, but Microsoft Edge WebView2 Runtime is not "
 "available.\n"
@@ -869,7 +869,7 @@ msgstr ""
 "Microsoft. Chọn Mở trang Microsoft WebView2 nếu bạn cần trình cài đặt ngoại "
 "tuyến hoặc gói phiên bản cố định."
 
-#: globalPlugins/googleTtsForNvda/settings.py:536
+#: globalPlugins/googleTtsForNvda/settings.py:542
 msgid ""
 "Microsoft Edge was found, but Microsoft Edge WebView2 Runtime was not found. "
 "Keeping the current Google TTS For NVDA Chromium browser runtime setting."
@@ -878,11 +878,11 @@ msgstr ""
 "Runtime. Giữ nguyên cấu hình runtime trình duyệt nhân Chromium hiện tại của "
 "Google TTS Cho NVDA."
 
-#: globalPlugins/googleTtsForNvda/__init__.py:500
+#: globalPlugins/googleTtsForNvda/__init__.py:489
 msgid "Microsoft Edge WebView2 Runtime is needed"
 msgstr "Cần có Microsoft Edge WebView2 Runtime"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:437
+#: synthDrivers/googleTtsForNvda/__init__.py:520
 msgid ""
 "Microsoft Edge WebView2 Runtime was not found. Install it before using "
 "Microsoft Edge as the Google TTS For NVDA Chromium browser runtime."
@@ -891,7 +891,7 @@ msgstr ""
 "dụng Microsoft Edge làm runtime trình duyệt nhân Chromium của Google TTS Cho "
 "NVDA."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1598
+#: synthDrivers/googleTtsForNvda/bridge.py:1602
 msgid ""
 "Microsoft Edge WebView2 Runtime was not found. Install or repair Microsoft "
 "Edge WebView2 Runtime before using Microsoft Edge as the Google TTS For NVDA "
@@ -901,7 +901,7 @@ msgstr ""
 "Microsoft Edge WebView2 Runtime trước khi sử dụng Microsoft Edge làm runtime "
 "trình duyệt nhân Chromium của Google TTS Cho NVDA."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1118
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1123
 msgid "Missing required package: {dependency}"
 msgstr "Thiếu gói bắt buộc: {dependency}"
 
@@ -909,15 +909,15 @@ msgstr "Thiếu gói bắt buộc: {dependency}"
 msgid "Nepali"
 msgstr "Tiếng Nepal"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:184
+#: globalPlugins/googleTtsForNvda/updateGui.py:182
 msgid "No change log is available for this update."
 msgstr "Không có nhật ký thay đổi nào cho bản cập nhật này."
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:615
+#: synthDrivers/googleTtsForNvda/voice_store.py:619
 msgid "No download link is available for voice package {package}."
 msgstr "Không có liên kết tải xuống cho gói giọng {package}."
 
-#: synthDrivers/googleTtsForNvda/__init__.py:420
+#: synthDrivers/googleTtsForNvda/__init__.py:503
 msgid ""
 "No Google TTS For NVDA voice packages are installed. Open Google TTS Voice "
 "Manager to download a voice package."
@@ -925,7 +925,7 @@ msgstr ""
 "Chưa có gói giọng Google TTS Cho NVDA nào được cài đặt. Hãy mở Trình quản lý "
 "giọng Google TTS để tải xuống một gói giọng."
 
-#: globalPlugins/googleTtsForNvda/__init__.py:467
+#: globalPlugins/googleTtsForNvda/__init__.py:459
 msgid ""
 "No Google TTS For NVDA voices are installed.\n"
 "\n"
@@ -944,7 +944,7 @@ msgstr ""
 "Sau này, bạn cũng có thể mở Trình quản lý giọng từ Trình đơn NVDA > Công cụ "
 "> Trình quản lý giọng Google TTS hoặc nhấn NVDA+Ctrl+Shift+G."
 
-#: globalPlugins/googleTtsForNvda/__init__.py:461
+#: globalPlugins/googleTtsForNvda/__init__.py:453
 msgid ""
 "No installed Google TTS For NVDA voices can be used.\n"
 "\n"
@@ -968,11 +968,11 @@ msgstr ""
 "CHROME_PATH, EDGE_PATH hoặc BRAVE_PATH trỏ tới tập tin thực thi của trình "
 "duyệt."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1037
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1042
 msgid "No voice packages are checked for download."
 msgstr "Không có gói giọng nào được chọn để tải xuống."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1178
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1197
 msgid "No voice packages are checked for removal."
 msgstr "Không có gói giọng nào được chọn để xóa bỏ."
 
@@ -980,21 +980,21 @@ msgstr "Không có gói giọng nào được chọn để xóa bỏ."
 msgid "Norwegian Bokmål"
 msgstr "Tiếng Na Uy Bokmål"
 
-#: globalPlugins/googleTtsForNvda/settings.py:685
-#: globalPlugins/googleTtsForNvda/settings.py:688
+#: globalPlugins/googleTtsForNvda/settings.py:702
+#: globalPlugins/googleTtsForNvda/settings.py:705
 msgid "not found"
 msgstr "không tìm thấy"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:449
-#: globalPlugins/googleTtsForNvda/voiceManager.py:477
+#: globalPlugins/googleTtsForNvda/voiceManager.py:442
+#: globalPlugins/googleTtsForNvda/voiceManager.py:470
 msgid "Not supported by the bundled engine"
 msgstr "Không được công cụ đi kèm hỗ trợ"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:452
+#: globalPlugins/googleTtsForNvda/voiceManager.py:445
 msgid "Not usable. Missing required package: {dependency}"
 msgstr "Không thể sử dụng. Thiếu gói bắt buộc: {dependency}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:456
+#: globalPlugins/googleTtsForNvda/voiceManager.py:449
 msgid "Not usable. Required package is not usable: {dependency}"
 msgstr "Không thể sử dụng. Gói bắt buộc không sử dụng được: {dependency}"
 
@@ -1002,7 +1002,7 @@ msgstr "Không thể sử dụng. Gói bắt buộc không sử dụng được:
 msgid "Odia"
 msgstr "Tiếng Odia"
 
-#: globalPlugins/googleTtsForNvda/settings.py:595
+#: globalPlugins/googleTtsForNvda/settings.py:601
 msgid ""
 "Off. Google TTS For NVDA will start the browser runtime only when you choose "
 "Google TTS as the current synthesizer."
@@ -1010,7 +1010,7 @@ msgstr ""
 "Tắt. Google TTS Cho NVDA sẽ chỉ khởi động runtime trình duyệt khi bạn chọn "
 "Google TTS làm bộ đọc hiện tại."
 
-#: globalPlugins/googleTtsForNvda/settings.py:602
+#: globalPlugins/googleTtsForNvda/settings.py:608
 msgid ""
 "On. After you press OK or Apply, Google TTS For NVDA can keep the browser "
 "runtime ready in the background. This may use more memory and keep runtime "
@@ -1021,7 +1021,7 @@ msgstr ""
 "giữ một số tập tin runtime đang được sử dụng cho đến khi bạn tắt tùy chọn "
 "này hoặc thoát NVDA."
 
-#: globalPlugins/googleTtsForNvda/settings.py:599
+#: globalPlugins/googleTtsForNvda/settings.py:605
 msgid ""
 "On. Google TTS For NVDA is the current synthesizer, so no separate "
 "background browser runtime will be started."
@@ -1029,27 +1029,27 @@ msgstr ""
 "Bật. Google TTS Cho NVDA đang là bộ đọc hiện tại nên sẽ không khởi động "
 "runtime trình duyệt riêng trong nền."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:700
+#: globalPlugins/googleTtsForNvda/uiUtils.py:698
 msgid "Open &PayPal link"
 msgstr "Mở liên kết &PayPal"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2612
+#: globalPlugins/googleTtsForNvda/__init__.py:2810
 msgid "Opens the Google TTS For NVDA settings."
 msgstr "Mở cấu hình Google TTS Cho NVDA."
 
-#: globalPlugins/googleTtsForNvda/__init__.py:2607
+#: globalPlugins/googleTtsForNvda/__init__.py:2805
 msgid "Opens the Google TTS Voice Manager."
 msgstr "Mở Trình quản lý giọng Google TTS."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:228
+#: globalPlugins/googleTtsForNvda/voiceManager.py:227
 msgid "Package"
 msgstr "Gói"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:719
+#: globalPlugins/googleTtsForNvda/uiUtils.py:717
 msgid "Payment methods address"
 msgstr "Địa chỉ trang phương thức thanh toán"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:711
+#: globalPlugins/googleTtsForNvda/uiUtils.py:709
 msgid "PayPal address"
 msgstr "Địa chỉ PayPal"
 
@@ -1065,19 +1065,19 @@ msgstr "Tiếng Bồ Đào Nha (Brazil)"
 msgid "Portuguese (Portugal)"
 msgstr "Tiếng Bồ Đào Nha (Bồ Đào Nha)"
 
-#: globalPlugins/googleTtsForNvda/settings.py:334
+#: globalPlugins/googleTtsForNvda/settings.py:322
 msgid "Preferred profile &language:"
 msgstr "Ngôn ngữ hồ sơ ưu t&iên:"
 
-#: globalPlugins/googleTtsForNvda/settings.py:338
+#: globalPlugins/googleTtsForNvda/settings.py:326
 msgid "Preferred profile language"
 msgstr "Ngôn ngữ hồ sơ ưu tiên"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:238
+#: globalPlugins/googleTtsForNvda/updateGui.py:236
 msgid "Preparing the update download..."
 msgstr "Đang chuẩn bị tải xuống cập nhật..."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:125
+#: globalPlugins/googleTtsForNvda/voiceManager.py:126
 msgid "Progress"
 msgstr "Tiến độ"
 
@@ -1085,15 +1085,15 @@ msgstr "Tiến độ"
 msgid "Punjabi"
 msgstr "Tiếng Punjab"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:122
+#: globalPlugins/googleTtsForNvda/voiceManager.py:123
 msgid "Ready."
 msgstr "Sẵn sàng."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1194
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1213
 msgid "Remove voice package {package}?"
 msgstr "Xóa bỏ gói giọng {package}?"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1198
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1217
 msgid ""
 "Remove {count} packages?\n"
 "Selected: {selected}\n"
@@ -1103,7 +1103,7 @@ msgstr ""
 "Đã chọn: {selected}\n"
 "Đồng thời xóa bỏ các gói phụ thuộc vào lựa chọn của bạn: {dependents}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1209
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1228
 msgid ""
 "Remove {count} packages?\n"
 "{packages}"
@@ -1111,15 +1111,15 @@ msgstr ""
 "Xóa bỏ {count} gói?\n"
 "{packages}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1288
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1319
 msgid "Removed {count} voice packages."
 msgstr "Đã xóa bỏ {count} gói giọng."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1286
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1317
 msgid "Removed {package}."
 msgstr "Đã xóa bỏ {package}."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1277
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1308
 msgid ""
 "Removed {succeeded} of {total} packages. Could not remove: {failList}. First "
 "error: {reason}"
@@ -1127,7 +1127,7 @@ msgstr ""
 "Đã xóa bỏ {succeeded} trên {total} gói. Không thể xóa bỏ: {failList}. Lỗi "
 "đầu tiên: {reason}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1297
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1331
 msgid "Removing voice packages..."
 msgstr "Đang xóa bỏ các gói giọng..."
 
@@ -1147,12 +1147,12 @@ msgstr "Tiếng Phạn"
 msgid "Santali"
 msgstr "Tiếng Santali"
 
-#: globalPlugins/googleTtsForNvda/settings.py:1069
+#: globalPlugins/googleTtsForNvda/settings.py:1083
 msgid ""
 "Select at least one language profile to use automatic language profiles."
 msgstr "Hãy chọn ít nhất một hồ sơ ngôn ngữ để sử dụng hồ sơ ngôn ngữ tự động."
 
-#: globalPlugins/googleTtsForNvda/settings.py:689
+#: globalPlugins/googleTtsForNvda/settings.py:706
 msgid ""
 "Selected Chromium browser runtime: {runtime}. Microsoft Edge: {edgeStatus}. "
 "Microsoft Edge WebView2 Runtime: {webView2Status}."
@@ -1160,7 +1160,7 @@ msgstr ""
 "Runtime trình duyệt nhân Chromium đã chọn: {runtime}. Microsoft Edge: "
 "{edgeStatus}. Microsoft Edge WebView2 Runtime: {webView2Status}."
 
-#: globalPlugins/googleTtsForNvda/settings.py:698
+#: globalPlugins/googleTtsForNvda/settings.py:715
 msgid ""
 "Selected Chromium browser runtime: {runtime}. {browser}: {browserStatus}."
 msgstr ""
@@ -1171,11 +1171,11 @@ msgstr ""
 msgid "Serbian"
 msgstr "Tiếng Serbia"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:300
+#: synthDrivers/googleTtsForNvda/__init__.py:383
 msgid "Shorten all pauses"
 msgstr "Rút ngắn tất cả khoảng lặng"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:298
+#: synthDrivers/googleTtsForNvda/__init__.py:381
 msgid "Shorten at end of text only"
 msgstr "Chỉ rút ngắn ở cuối văn bản"
 
@@ -1187,7 +1187,7 @@ msgstr "Tiếng Sindhi"
 msgid "Sinhala"
 msgstr "Tiếng Sinhala"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:230
+#: globalPlugins/googleTtsForNvda/voiceManager.py:229
 msgid "Size"
 msgstr "Kích thước"
 
@@ -1207,8 +1207,8 @@ msgstr "Tiếng Tây Ban Nha (Tây Ban Nha)"
 msgid "Spanish (US)"
 msgstr "Tiếng Tây Ban Nha (Mỹ)"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:123
-#: globalPlugins/googleTtsForNvda/voiceManager.py:233
+#: globalPlugins/googleTtsForNvda/voiceManager.py:124
+#: globalPlugins/googleTtsForNvda/voiceManager.py:232
 msgid "Status"
 msgstr "Trạng thái"
 
@@ -1216,7 +1216,7 @@ msgstr "Trạng thái"
 msgid "Sundanese"
 msgstr "Tiếng Sunda"
 
-#: globalPlugins/googleTtsForNvda/settings.py:439
+#: globalPlugins/googleTtsForNvda/settings.py:427
 msgid "Support the add-on"
 msgstr "Ủng hộ add-on"
 
@@ -1249,46 +1249,46 @@ msgstr ""
 "động lại NVDA hoặc đóng mọi tiến trình nền còn sót lại của trình duyệt nhân "
 "Chromium được hỗ trợ."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1043
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1048
 msgid ""
 "The checked voice packages are not supported by the bundled Google TTS "
 "engine."
 msgstr "Các gói giọng đã chọn không được công cụ Google TTS đi kèm hỗ trợ."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1771
-#: synthDrivers/googleTtsForNvda/bridge.py:2108
+#: synthDrivers/googleTtsForNvda/bridge.py:1746
+#: synthDrivers/googleTtsForNvda/bridge.py:2083
 msgid ""
 "The Chromium browser runtime closed before Google TTS For NVDA was ready."
 msgstr ""
 "Runtime trình duyệt nhân Chromium đã đóng trước khi Google TTS Cho NVDA sẵn "
 "sàng."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2293
-#: synthDrivers/googleTtsForNvda/bridge.py:2340
+#: synthDrivers/googleTtsForNvda/bridge.py:2276
+#: synthDrivers/googleTtsForNvda/bridge.py:2323
 msgid "The Chromium browser runtime connection closed unexpectedly."
 msgstr "Kết nối tới runtime trình duyệt nhân Chromium bị ngắt đột ngột."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2323
+#: synthDrivers/googleTtsForNvda/bridge.py:2306
 msgid "The Chromium browser runtime did not respond in time."
 msgstr "Runtime trình duyệt nhân Chromium không phản hồi kịp thời."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2137
+#: synthDrivers/googleTtsForNvda/bridge.py:2112
 msgid "The Chromium browser runtime did not start in time."
 msgstr "Runtime trình duyệt nhân Chromium không khởi động kịp thời."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:1750
+#: synthDrivers/googleTtsForNvda/bridge.py:1725
 msgid "The Chromium browser runtime is not ready yet."
 msgstr "Runtime trình duyệt nhân Chromium chưa sẵn sàng."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2351
+#: synthDrivers/googleTtsForNvda/bridge.py:2334
 msgid "The Chromium browser runtime reported an error while preparing speech."
 msgstr "Runtime trình duyệt nhân Chromium đã báo lỗi khi chuẩn bị giọng nói."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2345
+#: synthDrivers/googleTtsForNvda/bridge.py:2328
 msgid "The Chromium browser runtime reported an error while processing speech."
 msgstr "Runtime trình duyệt nhân Chromium đã báo lỗi khi xử lý giọng nói."
 
-#: globalPlugins/googleTtsForNvda/settings.py:190
+#: globalPlugins/googleTtsForNvda/settings.py:179
 msgid ""
 "The Chromium browser runtime was left unchanged because Google TTS For NVDA "
 "is still the current synthesizer."
@@ -1296,14 +1296,14 @@ msgstr ""
 "Runtime trình duyệt nhân Chromium không thay đổi vì Google TTS Cho NVDA vẫn "
 "là bộ đọc hiện tại."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:572
+#: globalPlugins/googleTtsForNvda/uiUtils.py:566
 msgid ""
 "The download page could not be opened. Please visit this address manually:"
 msgstr ""
 "Không mở được trang tải xuống. Vui lòng truy cập địa chỉ này theo cách thủ "
 "công:"
 
-#: synthDrivers/googleTtsForNvda/__init__.py:429
+#: synthDrivers/googleTtsForNvda/__init__.py:512
 msgid ""
 "The installed Google TTS For NVDA voice packages do not include any voices "
 "this engine can use. Open Google TTS Voice Manager to install another voice "
@@ -1313,7 +1313,7 @@ msgstr ""
 "này có thể sử dụng. Hãy mở Trình quản lý giọng Google TTS để cài đặt gói "
 "giọng khác."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:687
+#: globalPlugins/googleTtsForNvda/voiceManager.py:677
 msgid ""
 "The last usable voice package was kept because Google TTS For NVDA is still "
 "the current synthesizer."
@@ -1321,15 +1321,15 @@ msgstr ""
 "Đã giữ lại gói giọng sử dụng được cuối cùng vì Google TTS Cho NVDA vẫn là bộ "
 "đọc hiện tại."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:598
+#: globalPlugins/googleTtsForNvda/uiUtils.py:592
 msgid "The link could not be copied to the clipboard."
 msgstr "Không thể sao chép liên kết vào bộ nhớ tạm."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:591
+#: globalPlugins/googleTtsForNvda/uiUtils.py:585
 msgid "The link was copied to the clipboard."
 msgstr "Đã sao chép liên kết vào bộ nhớ tạm."
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:718
+#: globalPlugins/googleTtsForNvda/uiUtils.py:716
 msgid ""
 "The payment methods page could not be opened. Please visit this address "
 "manually:"
@@ -1337,31 +1337,31 @@ msgstr ""
 "Không mở được trang phương thức thanh toán. Vui lòng truy cập địa chỉ này "
 "theo cách thủ công:"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:710
+#: globalPlugins/googleTtsForNvda/uiUtils.py:708
 msgid ""
 "The PayPal link could not be opened. Please visit this address manually:"
 msgstr ""
 "Không mở được liên kết PayPal. Vui lòng truy cập địa chỉ này theo cách thủ "
 "công:"
 
-#: globalPlugins/googleTtsForNvda/uiUtils.py:463
+#: globalPlugins/googleTtsForNvda/uiUtils.py:457
 msgid "The Select Synthesizer dialog could not be opened."
 msgstr "Không thể mở hộp thoại Chọn bộ đọc."
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:631
+#: globalPlugins/googleTtsForNvda/updateGui.py:653
 msgid ""
 "The update was downloaded, but NVDA could not start the add-on installer."
 msgstr ""
 "Đã tải xuống bản cập nhật, nhưng NVDA không thể khởi động trình cài đặt add-"
 "on."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1363
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1424
 msgid ""
 "The voice package file could not be found. Refresh the list and try again."
 msgstr "Không tìm thấy tập tin gói giọng. Hãy làm mới danh sách rồi thử lại."
 
-#: synthDrivers/googleTtsForNvda/bridge.py:2454
-#: synthDrivers/googleTtsForNvda/bridge.py:2464
+#: synthDrivers/googleTtsForNvda/bridge.py:2437
+#: synthDrivers/googleTtsForNvda/bridge.py:2447
 msgid ""
 "This voice package is not installed. Open Google TTS Voice Manager to "
 "install it."
@@ -1369,8 +1369,8 @@ msgstr ""
 "Gói giọng này chưa được cài đặt. Hãy mở Trình quản lý giọng Google TTS để "
 "cài đặt."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1017
-#: synthDrivers/googleTtsForNvda/bridge.py:2459
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1022
+#: synthDrivers/googleTtsForNvda/bridge.py:2442
 msgid "This voice package is not supported by the bundled Google TTS engine."
 msgstr "Gói giọng này không được công cụ Google TTS đi kèm hỗ trợ."
 
@@ -1382,15 +1382,15 @@ msgstr "Tiếng Thổ Nhĩ Kỳ"
 msgid "Ukrainian"
 msgstr "Tiếng Ukraina"
 
-#: globalPlugins/googleTtsForNvda/settings.py:678
+#: globalPlugins/googleTtsForNvda/settings.py:695
 msgid "Unavailable"
 msgstr "Không có sẵn"
 
-#: globalPlugins/googleTtsForNvda/updateGui.py:196
+#: globalPlugins/googleTtsForNvda/updateGui.py:194
 msgid "Update information"
 msgstr "Thông tin cập nhật"
 
-#: globalPlugins/googleTtsForNvda/settings.py:424
+#: globalPlugins/googleTtsForNvda/settings.py:412
 msgid "Updates"
 msgstr "Cập nhật"
 
@@ -1402,24 +1402,24 @@ msgstr "Tiếng Urdu (Ấn Độ)"
 msgid "Urdu (Pakistan)"
 msgstr "Tiếng Urdu (Pakistan)"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:473
+#: globalPlugins/googleTtsForNvda/voiceManager.py:466
 msgid "Usable"
 msgstr "Có thể sử dụng"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:470
+#: globalPlugins/googleTtsForNvda/voiceManager.py:463
 msgid "Usable. Required by {count} installed packages"
 msgstr "Có thể sử dụng. Cần thiết cho {count} gói đã cài đặt"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:466
+#: globalPlugins/googleTtsForNvda/voiceManager.py:459
 msgid "Usable. Requires {dependency}"
 msgstr "Có thể sử dụng. Yêu cầu {dependency}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:462
+#: globalPlugins/googleTtsForNvda/voiceManager.py:455
 msgid "Usable. Requires {dependency}; required by {count} installed packages"
 msgstr ""
 "Có thể sử dụng. Yêu cầu {dependency}; cần thiết cho {count} gói đã cài đặt"
 
-#: globalPlugins/googleTtsForNvda/settings.py:323
+#: globalPlugins/googleTtsForNvda/settings.py:311
 msgid "Use automatic language profiles"
 msgstr "Sử dụng hồ sơ ngôn ngữ tự động"
 
@@ -1438,7 +1438,7 @@ msgstr ""
 "được Google LLC tài trợ hay công nhận chính thức. Google là nhãn hiệu của "
 "Google LLC."
 
-#: globalPlugins/googleTtsForNvda/settings.py:351
+#: globalPlugins/googleTtsForNvda/settings.py:339
 msgid "Use this language profile"
 msgstr "Sử dụng hồ sơ ngôn ngữ này"
 
@@ -1486,7 +1486,7 @@ msgstr ""
 msgid "Vietnamese"
 msgstr "Tiếng Việt"
 
-#: globalPlugins/googleTtsForNvda/__init__.py:1076
+#: globalPlugins/googleTtsForNvda/__init__.py:1179
 msgid ""
 "Voice dictionary preferences are unavailable while automatic language "
 "profiles are enabled.\n"
@@ -1508,15 +1508,15 @@ msgstr ""
 "Hãy mở danh mục Google TTS Cho NVDA trong Cấu hình NVDA và tắt hồ sơ ngôn "
 "ngữ tự động, sau đó mở lại Từ điển giọng đọc."
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:74
+#: synthDrivers/googleTtsForNvda/voice_store.py:78
 msgid "Voice package downloads must remain on a secure HTTPS connection."
 msgstr "Quá trình tải xuống gói giọng phải luôn sử dụng kết nối HTTPS an toàn."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1392
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1453
 msgid "Voice package operation failed: {message}"
 msgstr "Thao tác với gói giọng thất bại: {message}"
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:664
+#: synthDrivers/googleTtsForNvda/voice_store.py:668
 msgid ""
 "Voice package {package} did not pass verification after download. Please try "
 "downloading it again."
@@ -1524,7 +1524,7 @@ msgstr ""
 "Gói giọng {package} không vượt qua bước xác minh sau khi tải xuống. Vui lòng "
 "thử tải xuống lại."
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:682
+#: synthDrivers/googleTtsForNvda/voice_store.py:686
 msgid "Voice package {package} did not pass verification after import."
 msgstr "Gói giọng {package} không vượt qua bước xác minh sau khi nhập."
 
@@ -1537,7 +1537,7 @@ msgid ""
 "Voice package {package} must be downloaded over a secure HTTPS connection."
 msgstr "Gói giọng {package} phải được tải xuống qua kết nối HTTPS an toàn."
 
-#: synthDrivers/googleTtsForNvda/__init__.py:2764
+#: synthDrivers/googleTtsForNvda/__init__.py:3637
 msgid ""
 "Voice settings are managed by automatic language profiles. Open the Google "
 "TTS For NVDA category in NVDA Settings to configure them."
@@ -1545,11 +1545,11 @@ msgstr ""
 "Các thiết lập giọng đọc hiện do hồ sơ ngôn ngữ tự động quản lý. Hãy mở danh "
 "mục Google TTS Cho NVDA trong Cấu hình NVDA để thiết lập."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:229
+#: globalPlugins/googleTtsForNvda/voiceManager.py:228
 msgid "Voices"
 msgstr "Giọng"
 
-#: globalPlugins/googleTtsForNvda/settings.py:148
+#: globalPlugins/googleTtsForNvda/settings.py:137
 msgid ""
 "Waiting for you to switch away from Google TTS For NVDA before changing the "
 "Chromium browser runtime."
@@ -1557,7 +1557,7 @@ msgstr ""
 "Đang chờ bạn chuyển khỏi Google TTS Cho NVDA trước khi thay đổi runtime "
 "trình duyệt nhân Chromium."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:652
+#: globalPlugins/googleTtsForNvda/voiceManager.py:642
 msgid ""
 "Waiting for you to switch away from Google TTS For NVDA before removing the "
 "last usable voice package."
@@ -1565,7 +1565,7 @@ msgstr ""
 "Đang chờ bạn chuyển khỏi Google TTS Cho NVDA trước khi xóa bỏ gói giọng sử "
 "dụng được cuối cùng."
 
-#: globalPlugins/googleTtsForNvda/settings.py:676
+#: globalPlugins/googleTtsForNvda/settings.py:693
 msgid "WebView2 Runtime missing"
 msgstr "Thiếu WebView2 Runtime"
 
@@ -1573,7 +1573,7 @@ msgstr "Thiếu WebView2 Runtime"
 msgid "Welsh"
 msgstr "Tiếng Wales"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:622
+#: globalPlugins/googleTtsForNvda/voiceManager.py:612
 msgid ""
 "You are about to remove the last usable voice package. After it is removed, "
 "Google TTS For NVDA will not have any voices available until you download "
@@ -1590,7 +1590,7 @@ msgstr ""
 "\n"
 "Chọn Có để xóa bỏ các gói này. Chọn Không để giữ lại."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:635
+#: globalPlugins/googleTtsForNvda/voiceManager.py:625
 msgid ""
 "You are about to remove the last usable voice package. Google TTS For NVDA "
 "is currently selected as your synthesizer, so it needs at least one voice to "
@@ -1610,7 +1610,7 @@ msgstr ""
 "Chọn Có để mở hộp thoại Chọn bộ đọc và chuyển sang bộ đọc khác trước. Chọn "
 "Không để giữ lại gói này."
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:302
+#: globalPlugins/googleTtsForNvda/voiceManager.py:304
 msgid ""
 "{installed} installed voice packages, {available} available to download - "
 "Google TTS Voice Manager"
@@ -1618,36 +1618,36 @@ msgstr ""
 "{installed} gói giọng đã cài đặt, {available} gói có thể tải xuống - Trình "
 "quản lý giọng Google TTS"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:298
+#: globalPlugins/googleTtsForNvda/voiceManager.py:300
 msgid ""
 "{installed} installed voice packages, {available} available to download."
 msgstr "{installed} gói giọng đã cài đặt, {available} gói có thể tải xuống."
 
-#: globalPlugins/googleTtsForNvda/settings.py:64
+#: globalPlugins/googleTtsForNvda/settings.py:61
 msgid "{language} ({count} voices)"
 msgstr "{language} ({count} giọng)"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1158
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1175
 msgid "{message} Also downloaded required packages: {packages}"
 msgstr "{message} Đã tải thêm các gói bắt buộc: {packages}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1151
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1168
 msgid "{message} Skipped packages not supported by this engine: {packages}"
 msgstr "{message} Đã bỏ qua các gói không được công cụ này hỗ trợ: {packages}"
 
-#: globalPlugins/googleTtsForNvda/voiceManager.py:1290
+#: globalPlugins/googleTtsForNvda/voiceManager.py:1321
 msgid "{message} The current variant was reset to {voice}."
 msgstr "{message} Biến thể hiện tại đã được đặt lại thành {voice}."
 
-#: synthDrivers/googleTtsForNvda/voice_store.py:611
+#: synthDrivers/googleTtsForNvda/voice_store.py:615
 msgid "{package} is already installed."
 msgstr "{package} đã được cài đặt."
 
-#: globalPlugins/googleTtsForNvda/settings.py:679
+#: globalPlugins/googleTtsForNvda/settings.py:696
 msgid "{runtime} ({status})"
 msgstr "{runtime} ({status})"
 
-#: globalPlugins/googleTtsForNvda/settings.py:544
+#: globalPlugins/googleTtsForNvda/settings.py:550
 msgid ""
 "{runtime} was not found. Keeping the current Google TTS For NVDA Chromium "
 "browser runtime setting."
@@ -1655,24 +1655,24 @@ msgstr ""
 "Không tìm thấy {runtime}. Giữ nguyên cấu hình runtime trình duyệt nhân "
 "Chromium hiện tại của Google TTS Cho NVDA."
 
-#: globalPlugins/googleTtsForNvda/settings.py:706
+#: globalPlugins/googleTtsForNvda/settings.py:723
 msgid "{selectedStatus} Active Chromium browser runtime: {runtime}."
 msgstr ""
 "{selectedStatus} Runtime trình duyệt nhân Chromium đang hoạt động: {runtime}."
 
-#: globalPlugins/googleTtsForNvda/settings.py:710
+#: globalPlugins/googleTtsForNvda/settings.py:727
 msgid ""
 "{selectedStatus} Falling back to active Chromium browser runtime: {runtime}."
 msgstr ""
 "{selectedStatus} Đang dùng runtime trình duyệt nhân Chromium dự phòng: "
 "{runtime}."
 
-#: globalPlugins/googleTtsForNvda/settings.py:702
+#: globalPlugins/googleTtsForNvda/settings.py:719
 msgid "{selectedStatus} No supported Chromium browser runtime was found."
 msgstr ""
 "{selectedStatus} Không tìm thấy runtime trình duyệt nhân Chromium được hỗ "
 "trợ."
 
-#: globalPlugins/googleTtsForNvda/settings.py:968
+#: globalPlugins/googleTtsForNvda/settings.py:985
 msgid "{voice} ({package})"
 msgstr "{voice} ({package})"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ class SourceTree:
         self.root = root
         self.source = root / "source"
         self._trees: dict[Path, ast.Module] = {}
+        self.parse_errors: list[str] = []
 
     def module_file(self, module: str) -> Path | None:
         base = self.source.joinpath(*module.split("."))
@@ -58,7 +60,10 @@ class SourceTree:
         if path not in self._trees:
             try:
                 self._trees[path] = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-            except (OSError, SyntaxError, UnicodeError):
+            except SyntaxError as exc:
+                self.parse_errors.append(f"SyntaxError parsing {module} ({path}): {exc}")
+                return None
+            except (OSError, UnicodeError):
                 return None
         return self._trees[path]
 
@@ -78,10 +83,71 @@ class SourceTree:
             return ""
 
 
+class GitSourceTree(SourceTree):
+    """Read NVDA ``source/`` files directly from a git revision via ``git show``."""
+
+    def __init__(self, repo: Path, ref: str):
+        super().__init__(repo)
+        self.ref = ref
+        self._raw_cache: dict[str, str | None] = {}
+        self._git_trees: dict[str, ast.Module | None] = {}
+
+    def _read_git_file(self, relpath: str) -> str | None:
+        if relpath not in self._raw_cache:
+            proc = subprocess.run(
+                ["git", "-C", str(self.root), "show", f"{self.ref}:source/{relpath}"],
+                capture_output=True,
+                check=False,
+            )
+            self._raw_cache[relpath] = (
+                proc.stdout.decode("utf-8-sig", errors="replace") if proc.returncode == 0 else None
+            )
+        return self._raw_cache[relpath]
+
+    def _module_source(self, module: str) -> tuple[str, str] | None:
+        relBase = "/".join(module.split("."))
+        for relpath in (f"{relBase}.py", f"{relBase}/__init__.py"):
+            content = self._read_git_file(relpath)
+            if content is not None:
+                return relpath, content
+        return None
+
+    def tree(self, module: str) -> ast.Module | None:
+        if module not in self._git_trees:
+            loaded = self._module_source(module)
+            if loaded is None:
+                self._git_trees[module] = None
+            else:
+                relpath, content = loaded
+                try:
+                    self._git_trees[module] = ast.parse(content, filename=f"{self.ref}:source/{relpath}")
+                except SyntaxError as exc:
+                    self.parse_errors.append(f"SyntaxError parsing {module} ({self.ref}:source/{relpath}): {exc}")
+                    self._git_trees[module] = None
+        return self._git_trees[module]
+
+    def text(self, module: str) -> str:
+        loaded = self._module_source(module)
+        return loaded[1] if loaded is not None else ""
+
+
 def _assigned_names(node: ast.AST) -> set[str]:
     if isinstance(node, (ast.Assign, ast.AnnAssign)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        return {child.id for target in targets for child in ast.walk(target) if isinstance(child, ast.Name)}
+        names: set[str] = set()
+
+        def _collect(target: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                names.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    _collect(elt)
+            elif isinstance(target, ast.Starred):
+                _collect(target.value)
+
+        for target in targets:
+            _collect(target)
+        return names
     return set()
 
 
@@ -243,6 +309,8 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
             ("speech.speech", "processText"),
             ("speech.speech", "getSpellingSpeech"),
             ("speech.speech", "getSingleCharDescription"),
+            ("speech.speech", "_manager"),
+            ("speech.manager", "SpeechManager.speak"),
             ("speech.sayAll", "SayAllHandler"),
             ("speech.sayAll", "_SayAllHandler"),
             ("speech.sayAll", "initialize"),
@@ -250,9 +318,70 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
             ("speech.shortcutKeys", "shouldUseSpellingFunctionality"),
             ("speechDictHandler", "loadVoiceDict"),
             ("speech.commands", "LangChangeCommand"),
-            ("speech.commands", "SuppressUnicodeNormalizationCommand"),
+            ("speech.commands", "BaseCallbackCommand"),
+            ("speech.commands", "ConfigProfileTriggerCommand"),
+            ("speech.commands", "_CancellableSpeechCommand"),
+            ("speech.commands", "SynthParamCommand"),
+            ("speech.priorities", "SpeechPriority"),
+            ("speech.priorities", "Spri"),
+            ("extensionPoints.util", "HandlerRegistrar.register"),
+            ("extensionPoints.util", "HandlerRegistrar.unregister"),
             ("extensionPoints.util", "HandlerRegistrar.moveToEnd"),
         ],
+    )
+    cancellable_cls = tree.node("speech.commands", "_CancellableSpeechCommand")
+    result.require(
+        tree.has("speech.commands", "_CancellableSpeechCommand.isCancelled")
+        and _references_identifier(cancellable_cls, "_isCancelled"),
+        "Missing _CancellableSpeechCommand.isCancelled / _isCancelled",
+    )
+    synth_param_cls = tree.node("speech.commands", "SynthParamCommand")
+    result.require(
+        tree.has("speech.commands", "SynthParamCommand.isDefault")
+        or _references_identifier(synth_param_cls, "isDefault"),
+        "Missing speech.commands.SynthParamCommand.isDefault",
+    )
+    spri_cls = tree.node("speech.priorities", "SpeechPriority")
+    for prio_name, prio_val in (("NORMAL", 0), ("NEXT", 1), ("NOW", 2)):
+        prio_node = _direct_member(spri_cls, prio_name) if spri_cls is not None else None
+        is_expected_int = (
+            isinstance(prio_node, ast.Assign)
+            and isinstance(prio_node.value, ast.Constant)
+            and prio_node.value.value == prio_val
+        ) or (
+            isinstance(prio_node, ast.AnnAssign)
+            and isinstance(prio_node.value, ast.Constant)
+            and prio_node.value.value == prio_val
+        )
+        result.require(
+            is_expected_int,
+            f"speech.priorities.SpeechPriority.{prio_name} must equal {prio_val}",
+        )
+    has_suppress_norm = tree.has("speech.commands", "SuppressUnicodeNormalizationCommand")
+    if has_suppress_norm:
+        suppress_init = tree.node("speech.commands", "SuppressUnicodeNormalizationCommand.__init__")
+        result.require(
+            _positional_names(suppress_init)[:2] == ("self", "state"),
+            f"Unexpected speech.commands.SuppressUnicodeNormalizationCommand.__init__{_signature(suppress_init)}",
+        )
+    move_to_end_fn = tree.node("extensionPoints.util", "HandlerRegistrar.moveToEnd")
+    result.require(
+        _positional_names(move_to_end_fn)[:3] == ("self", "handler", "last"),
+        f"Unexpected extensionPoints.util.HandlerRegistrar.moveToEnd{_signature(move_to_end_fn)}",
+    )
+    result.require(
+        _references_identifier(tree.node("speech.speechWithoutPauses", "SpeechWithoutPauses"), "speak"),
+        "Missing speech.speechWithoutPauses.SpeechWithoutPauses.speak attribute",
+    )
+    swp_fn = tree.node("speech.speechWithoutPauses", "SpeechWithoutPauses.speakWithoutPauses")
+    result.require(
+        _positional_names(swp_fn)[:2] == ("self", "speechSequence"),
+        f"Unexpected speech.speechWithoutPauses.SpeechWithoutPauses.speakWithoutPauses{_signature(swp_fn)}",
+    )
+    should_spell_fn = tree.node("speech.shortcutKeys", "shouldUseSpellingFunctionality")
+    result.require(
+        _parameters(should_spell_fn) == set(),
+        f"Unexpected speech.shortcutKeys.shouldUseSpellingFunctionality{_signature(should_spell_fn)}",
     )
     result.require(
         _references_identifier(tree.node("speech.sayAll", "_SayAllHandler"), "speechWithoutPausesInstance"),
@@ -264,6 +393,28 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
             "Missing speechDictHandler.types.DictionaryType.VOICE",
         )
     has_filter_ext = tree.has("speech.extensions", "filter_speechSequence")
+    has_pre_speech_queued = tree.has("speech.extensions", "pre_speechQueued")
+    speech_speak_node = tree.node("speech.speech", "speak")
+    if has_filter_ext:
+        result.require(
+            _references_identifier(speech_speak_node, "filter_speechSequence"),
+            "speech.speech.speak does not apply filter_speechSequence",
+        )
+    manager_speak_fn = tree.node("speech.manager", "SpeechManager.speak")
+    result.require(
+        _positional_names(manager_speak_fn)[:3] == ("self", "speechSequence", "priority"),
+        f"Unexpected speech.manager.SpeechManager.speak{_signature(manager_speak_fn)}",
+    )
+    if has_pre_speech_queued:
+        result.require(
+            _references_identifier(manager_speak_fn, "pre_speechQueued")
+            or _references_identifier(speech_speak_node, "pre_speechQueued"),
+            "pre_speechQueued exists but is not notified by SpeechManager.speak or speech.speech.speak",
+        )
+    result.require(
+        _references_identifier(speech_speak_node, "_manager"),
+        "speech.speech.speak does not wire through speech.speech._manager",
+    )
     has_modern_dict_get_def = tree.has("speechDictHandler.definitions", "getDictionaryDefinition")
     has_modern_dict_defs = tree.has("speechDictHandler.definitions", "_speechDictDefinitions")
     has_legacy_dicts = tree.has("speechDictHandler", "dictionaries")
@@ -276,6 +427,27 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
             tree.has("speechDictHandler.definitions", "loadVoiceDict"),
             "Missing speechDictHandler.definitions.loadVoiceDict",
         )
+    load_voice_dict_fn = tree.node("speechDictHandler.definitions", "loadVoiceDict") or tree.node(
+        "speechDictHandler", "loadVoiceDict"
+    )
+    result.require(
+        _positional_names(load_voice_dict_fn)[:1] == ("synth",),
+        f"Unexpected speechDictHandler.loadVoiceDict{_signature(load_voice_dict_fn)}",
+    )
+    speech_dict_def = tree.node("speechDictHandler.types", "SpeechDictDefinition") or tree.node(
+        "speechDictHandler.definitions", "SpeechDictDefinition"
+    )
+    if speech_dict_def is not None:
+        for attr in ("dictionary", "path", "source"):
+            result.require(
+                _references_identifier(speech_dict_def, attr),
+                f"Missing SpeechDictDefinition.{attr}",
+            )
+    speech_dict_cls = tree.node("speechDictHandler.types", "SpeechDict") or tree.node("speechDictHandler", "SpeechDict")
+    result.require(
+        _references_identifier(speech_dict_cls, "fileName"),
+        "Missing SpeechDict.fileName",
+    )
     result.require(
         tree.has("gui.speechDict", "VoiceDictionaryDialog"),
         "Missing gui.speechDict.VoiceDictionaryDialog",
@@ -315,6 +487,12 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
                 ("synthDriverHandler", "SynthDriver.languageIsSupported"),
             ],
         )
+        for lh_fn_name in ("shouldMakeLangChangeCommand", "shouldSwitchVoice"):
+            lh_fn = tree.node("speech.languageHandling", lh_fn_name)
+            result.require(
+                _parameters(lh_fn) == set(),
+                f"Unexpected speech.languageHandling.{lh_fn_name}{_signature(lh_fn)}",
+            )
         lang_mode = "languageHandling+manager"
     else:
         lang_mode = "speech.speak config flags"
@@ -327,8 +505,11 @@ def _speech_hooks_category(tree: SourceTree) -> CategoryResult:
         dict_modes.append("dictionaries")
     dict_mode = "+".join(dict_modes)
     filter_mode = "filter_speechSequence" if has_filter_ext else "speak() fallback"
+    queued_mode = "pre_speechQueued" if has_pre_speech_queued else "SpeechManager.speak fallback"
+    suppress_mode = "present" if has_suppress_norm else "absent (2024.1-2024.2)"
     result.details.append(
-        f"langSwitching={lang_mode}; speechFilter={filter_mode}; voiceDictStorage={dict_mode}; getSpellingSpeech{_signature(spelling_fn)}"
+        f"langSwitching={lang_mode}; speechFilter={filter_mode}; speechQueued={queued_mode}; voiceDictStorage={dict_mode}; "
+        f"suppressUnicodeNormalization={suppress_mode}; getSpellingSpeech{_signature(spelling_fn)}"
     )
     return result
 
@@ -343,23 +524,60 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
                 "SettingsPanel",
                 "SettingsPanel.makeSettings",
                 "SettingsPanel.onPanelActivated",
+                "SettingsPanel.onPanelDeactivated",
                 "SettingsPanel.onSave",
                 "SettingsPanel.onDiscard",
                 "SettingsPanel._sendLayoutUpdatedEvent",
                 "MultiCategorySettingsDialog",
                 "AutoSettingsMixin",
+                "AutoSettingsMixin.getSettings",
+                "AutoSettingsMixin.updateDriverSettings",
+                "AutoSettingsMixin._getSettingControlHelpId",
                 "AutoSettingsMixin._getSettingMaker",
                 "AutoSettingsMixin._updateValueForControl",
                 "AutoSettingsMixin.onDiscard",
                 "AutoSettingsMixin.refreshGui",
+                "SpeechSettingsPanel",
                 "VoiceSettingsPanel",
                 "VoiceSettingsPanel.makeSettings",
                 "NVDASettingsDialog",
                 "NVDASettingsDialog.categoryClasses",
             )
         ]
+        + [
+            ("gui.contextHelp", "ContextHelpMixin.bindHelpEvent"),
+            ("gui.dpiScalingHelper", "DpiScalingHelperMixinWithoutInit.scaleSize"),
+        ]
         + [("gui.guiHelper", item) for item in ("BoxSizerHelper", "LabeledControlHelper", "BORDER_FOR_DIALOGS")]
         + [("gui.nvdaControls", item) for item in ("SelectOnFocusSpinCtrl", "EnhancedInputSlider")],
+    )
+    auto_settings_cls = tree.node("gui.settingsDialogs", "AutoSettingsMixin")
+    for attr in ("sizerDict", "settingsSizer", "_currentSettingsRef", "lastControl"):
+        settings_category.require(
+            _references_identifier(auto_settings_cls, attr),
+            f"AutoSettingsMixin no longer references {attr}",
+        )
+    settings_category.require(
+        _references_identifier(tree.node("gui.settingsDialogs", "VoiceSettingsPanel"), "driver"),
+        "VoiceSettingsPanel no longer references driver",
+    )
+    get_maker_fn = tree.node("gui.settingsDialogs", "AutoSettingsMixin._getSettingMaker")
+    settings_category.require(
+        _positional_names(get_maker_fn)[:2] == ("self", "setting"),
+        f"Unexpected AutoSettingsMixin._getSettingMaker{_signature(get_maker_fn)}",
+    )
+    update_val_fn = tree.node("gui.settingsDialogs", "AutoSettingsMixin._updateValueForControl")
+    settings_category.require(
+        _positional_names(update_val_fn)[:3] == ("self", "setting", "settingsStorage"),
+        f"Unexpected AutoSettingsMixin._updateValueForControl{_signature(update_val_fn)}",
+    )
+    settings_category.require(
+        _references_identifier(tree.node("gui.settingsDialogs", "MultiCategorySettingsDialog"), "catIdToInstanceMap"),
+        "MultiCategorySettingsDialog no longer references catIdToInstanceMap",
+    )
+    settings_category.require(
+        _references_identifier(tree.node("gui.settingsDialogs", "SpeechSettingsPanel"), "voicePanel"),
+        "SpeechSettingsPanel no longer references voicePanel",
     )
     vsp_make_settings = tree.node("gui.settingsDialogs", "VoiceSettingsPanel.makeSettings")
     for ctrl_attr in (
@@ -377,9 +595,11 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
         tree,
         [
             ("gui.nvdaControls", "DPIScaledDialog"),
+            ("gui.nvdaControls", "DPIScaledDialog.__init__"),
             ("languageHandler", "normalizeLanguage"),
             ("languageHandler", "getLanguageDescription"),
             ("languageHandler", "getLanguage"),
+            ("languageHandler", "installedTranslation"),
             ("synthDriverHandler", "getSynth"),
             ("ui", "message"),
         ],
@@ -406,6 +626,8 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
             ("gui", "blockAction"),
             ("gui.blockAction", "Context"),
             ("gui", "messageBox"),
+            ("gui.message", "messageBox"),
+            ("gui.message", "isModalMessageBoxActive"),
             ("gui.message", "displayDialogAsModal"),
             ("gui", "VoiceDictionaryDialog"),
         ],
@@ -414,6 +636,11 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
         _references_identifier(tree.node("gui", "MainFrame"), "sysTrayIcon")
         and _references_identifier(tree.node("gui", "SysTrayIcon"), "toolsMenu"),
         "Missing gui.MainFrame.sysTrayIcon or gui.SysTrayIcon.toolsMenu",
+    )
+    popup_dialog_fn = tree.node("gui", "MainFrame.popupSettingsDialog")
+    global_plugin_category.require(
+        _positional_names(popup_dialog_fn)[:2] == ("self", "dialog"),
+        f"Unexpected gui.MainFrame.popupSettingsDialog{_signature(popup_dialog_fn)}",
     )
     block_ctx = tree.node("gui.blockAction", "Context")
     block_ctx_base = tree.node("gui.blockAction", "_Context") or block_ctx
@@ -427,6 +654,8 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
         "Updater",
         tree,
         [
+            ("addonAPIVersion", "CURRENT"),
+            ("addonAPIVersion", "getAPIVersionTupleFromString"),
             ("gui.addonGui", "installAddon"),
             ("gui.addonGui", "promptUserForRestart"),
             ("ui", "message"),
@@ -463,8 +692,32 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
     runtime_category.require(
         _references_identifier(tree.node("config", "ConfigManager"), "profiles")
         and _references_identifier(tree.node("config", "ConfigManager"), "rootSection")
-        and _references_identifier(tree.node("config", "AggregatedSection"), "_cache"),
-        "Missing config.ConfigManager.profiles/rootSection or config.AggregatedSection._cache",
+        and _references_identifier(tree.node("config", "ConfigManager"), "spec")
+        and _references_identifier(tree.node("config", "AggregatedSection"), "_cache")
+        and _references_identifier(tree.node("config", "AggregatedSection"), "_spec")
+        and _references_identifier(tree.node("config", "AggregatedSection"), "profiles"),
+        "Missing config.ConfigManager.profiles/rootSection/spec or config.AggregatedSection._cache/_spec/profiles",
+    )
+    runtime_category.require(
+        _references_identifier(tree.node("synthSettingsRing", "SynthSettingsRing"), "settings")
+        and _references_identifier(tree.node("synthSettingsRing", "SynthSetting"), "setting"),
+        "Missing synthSettingsRing.SynthSettingsRing.settings or SynthSetting.setting",
+    )
+    app_args_text = tree.text("globalVars") + "\n" + tree.text("nvda")
+    for app_arg in ("secure", "configPath"):
+        runtime_category.require(
+            app_arg in app_args_text,
+            f"Missing globalVars.appArgs.{app_arg}",
+        )
+    config_spec_text = tree.text("config.configSpec")
+    for cfg_key in ("autoDialectSwitching", "autoLanguageSwitching", "synthDriver"):
+        runtime_category.require(
+            cfg_key in config_spec_text,
+            f"Missing config.configSpec key {cfg_key}",
+        )
+    has_unicode_norm_cfg = "unicodeNormalization" in config_spec_text
+    runtime_category.details.append(
+        "configSpec.unicodeNormalization=" + ("present" if has_unicode_norm_cfg else "absent (2024.1-2024.2)")
     )
     return [
         _category(
@@ -490,6 +743,7 @@ def _general_categories(tree: SourceTree) -> list[CategoryResult]:
                     "SynthDriver._get_availableLanguages",
                     "SynthDriver._get_initialSettingsRingSetting",
                     "SynthDriver.loadSettings",
+                    "SynthDriver.supportedCommands",
                     "VoiceInfo",
                     "LanguageInfo",
                     "synthIndexReached",
@@ -563,8 +817,8 @@ def _audio_category(tree: SourceTree) -> CategoryResult:
             result.require(tree.has("nvwave", f"{player}.{method}"), f"Missing nvwave.{player}.{method}")
         feed_node = tree.node("nvwave", f"{player}.feed")
         result.require(
-            "onDone" in _parameters(feed_node),
-            f"nvwave.{player}.feed{_signature(feed_node)} lacks onDone parameter",
+            _positional_names(feed_node)[:2] == ("self", "data") and "onDone" in _parameters(feed_node),
+            f"nvwave.{player}.feed{_signature(feed_node)} lacks (self, data, ..., onDone) signature",
         )
         init = tree.node("nvwave", f"{player}.__init__")
         if init is not None:
@@ -572,7 +826,7 @@ def _audio_category(tree: SourceTree) -> CategoryResult:
             if first_init is None:
                 first_init = init
             params = _parameters(init)
-            for param in ("channels", "samplesPerSec", "bitsPerSample", "outputDevice"):
+            for param in ("channels", "samplesPerSec", "bitsPerSample", "outputDevice", "wantDucking", "purpose"):
                 result.require(param in params, f"{player}.__init__ lacks {param}")
     result.require(checked_init, "No concrete WavePlayer defines __init__ with required parameters")
     result.require(
@@ -580,14 +834,16 @@ def _audio_category(tree: SourceTree) -> CategoryResult:
         "Missing nvwave.AudioPurpose.SPEECH",
     )
     result.require(
-        any(tree.has("nvwave", f"{player}.DEFAULT_DEVICE_KEY") for player in players),
+        all(tree.has("nvwave", f"{player}.DEFAULT_DEVICE_KEY") for player in players),
         "Missing DEFAULT_DEVICE_KEY on concrete nvwave WavePlayer class",
     )
     has_trim_api = any(tree.has("nvwave", f"{player}.startTrimmingLeadingSilence") for player in players)
+    set_volume_players = [player for player in players if tree.has("nvwave", f"{player}.setVolume")]
     result.require(tree.has("nvwave", "isInError"), "Missing nvwave.isInError")
     result.details.append(f"exports={', '.join(exports) or '<none>'}; concrete={', '.join(players) or '<none>'}")
     result.details.append(
-        f"constructor={_signature(first_init)}; startTrimmingLeadingSilence={'present' if has_trim_api else 'absent'}"
+        f"constructor={_signature(first_init)}; startTrimmingLeadingSilence={'present' if has_trim_api else 'absent'}; "
+        f"setVolume={', '.join(set_volume_players) or '<none>'}"
     )
     result.details.append(
         "error API=isInError; legacy audioDeviceError="
@@ -649,8 +905,24 @@ def _high_risk_category(tree: SourceTree) -> CategoryResult:
     result.require(_parameters(refresh) == {"self"}, f"Unexpected AutoSettingsMixin.refreshGui{_signature(refresh)}")
     has_modern_msg = tree.has("gui.message", "MessageDialog")
     if has_modern_msg:
-        for symbol in ("DialogType", "DefaultButton", "ReturnCode", "isModalMessageBoxActive", "displayDialogAsModal"):
+        for symbol in ("DialogType", "DefaultButton", "ReturnCode", "Button"):
             result.require(tree.has("gui.message", symbol), f"Missing gui.message.{symbol}")
+        result.require(
+            _references_identifier(tree.node("gui.message", "Button"), "defaultFocus"),
+            "Missing gui.message.Button.defaultFocus",
+        )
+        for member in ("WARNING", "ERROR", "STANDARD"):
+            result.require(
+                _references_identifier(tree.node("gui.message", "DialogType"), member),
+                f"Missing gui.message.DialogType.{member}",
+            )
+        for enum_name in ("DefaultButton", "ReturnCode"):
+            enum_node = tree.node("gui.message", enum_name)
+            for member in ("OK", "CANCEL", "YES", "NO"):
+                result.require(
+                    _references_identifier(enum_node, member),
+                    f"Missing gui.message.{enum_name}.{member}",
+                )
         msg_init = tree.node("gui.message", "MessageDialog.__init__")
         result.require(
             {"self", "parent", "message", "title", "dialogType", "buttons"} <= _parameters(msg_init),
@@ -676,10 +948,37 @@ def _addon_guard_category() -> CategoryResult:
     plugin_path = ADDON_ROOT / "globalPlugins" / "googleTtsForNvda" / "__init__.py"
     settings_path = ADDON_ROOT / "globalPlugins" / "googleTtsForNvda" / "settings.py"
     ui_utils_path = ADDON_ROOT / "globalPlugins" / "googleTtsForNvda" / "uiUtils.py"
+    voice_manager_path = ADDON_ROOT / "globalPlugins" / "googleTtsForNvda" / "voiceManager.py"
     modules = {
         path: ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        for path in (driver_path, language_utils_path, plugin_path, settings_path, ui_utils_path)
+        for path in (driver_path, language_utils_path, plugin_path, settings_path, ui_utils_path, voice_manager_path)
     }
+    wave_player_resolver = _qualified_member(modules[driver_path], "_wave_player_class")
+    result.require(
+        wave_player_resolver is not None
+        and _references_identifier(wave_player_resolver, "nvwave")
+        and _references_identifier(wave_player_resolver, "WavePlayer"),
+        "synthDrivers.__init__._wave_player_class must dynamically resolve nvwave.WavePlayer for NVDA 2024.1-2024.4",
+    )
+    result.require(
+        not _references_identifier(modules[voice_manager_path], "list_usable_installed_packages")
+        and _references_identifier(modules[voice_manager_path], "physically_installed_packages")
+        and _references_identifier(modules[voice_manager_path], "usable_installed_packages"),
+        "voiceManager.py must refresh installed packages via voice_store.physically_installed_packages/usable_installed_packages",
+    )
+    unicode_norm_fn = _qualified_member(modules[plugin_path], "_nvda_unicode_normalization_enabled")
+    result.require(
+        unicode_norm_fn is not None and _references_identifier(unicode_norm_fn, "unicodeNormalization"),
+        "globalPlugins._nvda_unicode_normalization_enabled must safely probe unicodeNormalization for NVDA 2024.1-2024.2",
+    )
+    has_guarded_suppress_import = any(
+        isinstance(node, ast.Try) and _references_identifier(node, "SuppressUnicodeNormalizationCommand")
+        for node in modules[plugin_path].body
+    )
+    result.require(
+        has_guarded_suppress_import,
+        "globalPlugins.__init__ must guard SuppressUnicodeNormalizationCommand import for NVDA 2024.1-2024.2",
+    )
     current_output_device = _qualified_member(modules[driver_path], "SynthDriver._current_output_device")
     result.require(
         _has_literal_string_sequence(current_output_device, ("audio", "speech")),
@@ -717,6 +1016,11 @@ def _addon_guard_category() -> CategoryResult:
         _calls_name(shared_msg_box, "_main_frame_popup_guard")
         and _references_identifier(popup_guard, "prePopup")
         and _references_identifier(popup_guard, "postPopup")
+    )
+    show_legacy_fn = _find_nested_def(shared_msg_box, "_show_legacy")
+    result.require(
+        show_legacy_fn is not None and _calls_name(show_legacy_fn, "_main_frame_popup_guard"),
+        "language_utils.show_message_box._show_legacy must wrap legacy gui.messageBox with _main_frame_popup_guard",
     )
     result.require(
         _references_identifier(shared_msg_box, "IsMainThread")
@@ -756,6 +1060,16 @@ def _addon_guard_category() -> CategoryResult:
     result.require(
         _calls_name(terminate_fn, "super") and _references_identifier(terminate_fn, "terminate"),
         "SynthDriver.terminate must invoke super().terminate() for NVDA 2027.1+ and pre_configSave cleanup",
+    )
+    reg_queued_fn = _qualified_member(modules[driver_path], "SynthDriver._register_speech_queued_hook")
+    unreg_queued_fn = _qualified_member(modules[driver_path], "SynthDriver._unregister_speech_queued_hook")
+    result.require(
+        reg_queued_fn is not None
+        and unreg_queued_fn is not None
+        and _references_identifier(reg_queued_fn, "pre_speechQueued")
+        and _references_identifier(reg_queued_fn, "_manager")
+        and _calls_name(terminate_fn, "_unregister_speech_queued_hook"),
+        "SynthDriver must guard pre_speechQueued with SpeechManager._manager.speak fallback (NVDA 2024.1-2024.4) and unregister in terminate()",
     )
     speech_filter_ext_fn = _qualified_member(modules[plugin_path], "_speech_filter_extension")
     reg_speech_filter_fn = _qualified_member(modules[plugin_path], "_register_auto_language_speech_filter")
@@ -856,6 +1170,7 @@ def _addon_guard_category() -> CategoryResult:
             "SynthDriver.pause",
             "SynthDriver.loadSettings",
             "SynthDriver.languageIsSupported",
+            "SynthDriver._on_speech_queued",
         ),
         plugin_path: (
             "_set_synth_with_google_tts_voice_prompt",
@@ -889,6 +1204,7 @@ def _addon_guard_category() -> CategoryResult:
             "GoogleTtsSettingsPanel.makeSettings",
             "GoogleTtsSettingsPanel.postInit",
             "GoogleTtsSettingsPanel.onPanelActivated",
+            "GoogleTtsSettingsPanel.onDiscard",
             "GoogleTtsSettingsPanel.onSave",
             "GoogleTtsSettingsPanel._refresh_update_controls",
             "GoogleTtsSettingsPanel.on_runtime_choice_changed",
@@ -927,6 +1243,16 @@ def _addon_guard_category() -> CategoryResult:
             driver_path,
             "SynthDriver._schedule_ui_callback",
             "_on_post_startup",
+        ),
+        (
+            driver_path,
+            "SynthDriver._register_speech_queued_hook",
+            "wrapped_manager_speak",
+        ),
+        (
+            plugin_path,
+            "_patch_read_only_text_setting",
+            "_make_control",
         ),
         (
             plugin_path,
@@ -974,14 +1300,33 @@ def discover_trees(paths: list[Path]) -> list[Path]:
     return sorted(found, key=lambda item: item.name.casefold())
 
 
-def check_tree(root: Path, *, addon_guards: CategoryResult | None = None) -> tuple[list[CategoryResult], int]:
-    tree = SourceTree(root)
+def check_source_tree(
+    tree: SourceTree,
+    *,
+    addon_guards: CategoryResult | None = None,
+) -> tuple[list[CategoryResult], int]:
     results = _general_categories(tree)
     results.insert(1, _audio_category(tree))
     results.append(_high_risk_category(tree))
     results.append(addon_guards if addon_guards is not None else _addon_guard_category())
+    if tree.parse_errors:
+        results.append(CategoryResult("Source syntax", errors=list(tree.parse_errors)))
     errors = sum(len(result.errors) for result in results)
     return results, errors
+
+
+def check_tree(root: Path, *, addon_guards: CategoryResult | None = None) -> tuple[list[CategoryResult], int]:
+    return check_source_tree(SourceTree(root), addon_guards=addon_guards)
+
+
+def _print_check_results(label: str, location: str, results: list[CategoryResult]) -> None:
+    print(f"\n{label}: {location}")
+    for result in results:
+        print(f"  [{'PASS' if not result.errors else 'FAIL'}] {result.name}")
+        for detail in result.details:
+            print(f"         {detail}")
+        for error in result.errors:
+            print(f"         ERROR: {error}")
 
 
 def main() -> int:
@@ -993,24 +1338,44 @@ def main() -> int:
         default=DEFAULT_NVDA_ROOTS,
         help="NVDA checkout or directory containing checkouts",
     )
+    parser.add_argument(
+        "--git-repo",
+        type=Path,
+        default=None,
+        help="Optional NVDA git repository to check revisions from via --git-refs",
+    )
+    parser.add_argument(
+        "--git-refs",
+        nargs="+",
+        default=(),
+        help="Git revisions (tags, branches, commits) inside --git-repo to validate",
+    )
     args = parser.parse_args()
-    trees = discover_trees(args.paths)
-    if not trees:
-        print("No NVDA source trees found.", file=sys.stderr)
-        return 2
     addon_guards = _addon_guard_category()
     total_errors = 0
-    for root in trees:
-        print(f"\n{root.name}: {root}")
-        results, errors = check_tree(root, addon_guards=addon_guards)
-        total_errors += errors
-        for result in results:
-            print(f"  [{'PASS' if not result.errors else 'FAIL'}] {result.name}")
-            for detail in result.details:
-                print(f"         {detail}")
-            for error in result.errors:
-                print(f"         ERROR: {error}")
-    print(f"\nChecked {len(trees)} NVDA tree(s); {total_errors} error(s).")
+    checked_count = 0
+    if args.git_refs:
+        git_repo = (args.git_repo or (REPO_ROOT.parent / "nvda")).resolve()
+        if not (git_repo / ".git").exists():
+            print(f"NVDA git repository not found: {git_repo}", file=sys.stderr)
+            return 2
+        for ref in args.git_refs:
+            tree = GitSourceTree(git_repo, ref)
+            results, errors = check_source_tree(tree, addon_guards=addon_guards)
+            total_errors += errors
+            checked_count += 1
+            _print_check_results(f"{git_repo.name}@{ref}", str(git_repo), results)
+    else:
+        trees = discover_trees(args.paths)
+        if not trees:
+            print("No NVDA source trees found.", file=sys.stderr)
+            return 2
+        for root in trees:
+            results, errors = check_tree(root, addon_guards=addon_guards)
+            total_errors += errors
+            checked_count += 1
+            _print_check_results(root.name, str(root), results)
+    print(f"\nChecked {checked_count} NVDA tree(s); {total_errors} error(s).")
     return 1 if total_errors else 0
 
 

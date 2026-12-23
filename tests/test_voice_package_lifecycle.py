@@ -601,7 +601,7 @@ class CatalogValidationTests(unittest.TestCase):
     def test_from_json_rejects_empty_and_dot_package_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             catalog_path = Path(tmpdir) / "voices.json"
-            for badId in ("", "   ", ".", ".."):
+            for badId in ("", "   ", ".", "..", ".hidden", "trailing.", "en:bad", "bad*id", "CON", "nul.pkg"):
                 with self.subTest(badId=badId):
                     catalog_path.write_text(
                         json.dumps([{"id": badId, "speakers": [{"speaker": "s1"}]}]),

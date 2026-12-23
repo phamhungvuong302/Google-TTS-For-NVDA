@@ -428,7 +428,7 @@ class UpdateSizeLimitTests(unittest.TestCase):
             ):
                 _updater.download_update(update)
             self.assertFalse(target_path.exists())
-            self.assertEqual([], list(dest_dir.glob("*.partial")))
+            self.assertEqual([], list(dest_dir.iterdir()))
 
             # _remove_reparse_or_symlink falls back to os.rmdir when os.unlink raises PermissionError on a broken junction.
             junction_path = dest_dir / "broken-junction"
@@ -666,6 +666,78 @@ class UpdateFileNameTests(unittest.TestCase):
         data = {"fileName": "evil.exe"}
         with self.assertRaises(_updater.UpdateError):
             _updater._update_file_name(data, "1.0")
+
+
+class UpdaterHardeningRegressionTests(unittest.TestCase):
+    """Verify NVDA compatibility checks, redirect cleanup, abort_response safety, and ENOTEMPTY handling."""
+
+    def test_nvda_minimum_version_compatibility_check(self) -> None:
+        import sys
+        from types import ModuleType
+
+        fakeApi = ModuleType("addonAPIVersion")
+        fakeApi.CURRENT = (2025, 3, 0)  # type: ignore[attr-defined]
+        fakeApi.getAPIVersionTupleFromString = lambda s: tuple(int(p) for p in (s.split(".") + ["0", "0"])[:3])  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"addonAPIVersion": fakeApi}):
+            self.assertTrue(_updater._is_update_compatible_with_nvda(_make_update_info(minimumNVDAVersion="2024.1")))
+            self.assertTrue(_updater._is_update_compatible_with_nvda(_make_update_info(minimumNVDAVersion="2025.3")))
+            self.assertFalse(_updater._is_update_compatible_with_nvda(_make_update_info(minimumNVDAVersion="2026.1")))
+            self.assertFalse(_updater._is_update_compatible_with_nvda(_make_update_info(minimumNVDAVersion="invalid")))
+
+    def test_blocked_redirect_closes_fp_and_rejects_empty_host(self) -> None:
+        self.assertFalse(_updater._is_https_url("https:///no-host"))
+        self.assertTrue(_updater._is_https_url("https://example.com/stable.json"))
+        handler = _updater._HttpsOnlyRedirectHandler()
+        req = _updater.urllib.request.Request("https://example.com/stable.json")
+        for badUrl in ("http://example.com/stable.json", "file:///C:/evil.nvda-addon"):
+            closed: list[bool] = []
+            fp = mock.MagicMock()
+            fp.close.side_effect = lambda c=closed: c.append(True)
+            with self.assertRaises(_updater.UpdateError):
+                handler.redirect_request(req, fp, 302, "Found", {}, badUrl)
+            self.assertEqual([True], closed)
+
+    def test_abort_response_uses_base_socket_shutdown_without_closing_fd(self) -> None:
+        import socket
+
+        class _FakeSslSock(socket.socket):
+            def __init__(self) -> None:
+                self.ssl_shutdown_called = False
+                self.close_called = False
+                self.real_close_called = False
+
+            def shutdown(self, how: int) -> None:
+                self.ssl_shutdown_called = True
+
+            def close(self) -> None:
+                self.close_called = True
+
+            def _real_close(self) -> None:
+                self.real_close_called = True
+
+        sock = _FakeSslSock()
+        response = mock.MagicMock()
+        response._sock = sock
+        baseCalls: list[tuple[object, int]] = []
+        with mock.patch.object(socket.socket, "shutdown", side_effect=lambda s, how: baseCalls.append((s, how))):
+            _updater.abort_response(response)
+        self.assertEqual([(sock, socket.SHUT_RDWR)], baseCalls)
+        self.assertFalse(sock.ssl_shutdown_called)
+        self.assertFalse(sock.close_called)
+        self.assertFalse(sock.real_close_called)
+
+    def test_remove_update_dir_if_empty_ignores_non_empty_silently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            updateDir = Path(tmpdir) / "updates"
+            updateDir.mkdir()
+            (updateDir / "addon.nvda-addon").write_bytes(b"zip")
+            with (
+                mock.patch.object(_updater, "_update_download_dir", return_value=updateDir),
+                mock.patch.object(_updater.log, "debugWarning") as warnMock,
+            ):
+                _updater._remove_update_dir_if_empty()
+            warnMock.assert_not_called()
+            self.assertTrue(updateDir.is_dir())
 
 
 if __name__ == "__main__":

@@ -125,21 +125,21 @@ class LanguageWordRegexTests(unittest.TestCase):
     """Verify the language word regex matches expected patterns."""
 
     def test_matches_simple_word(self) -> None:
-        self.assertIsNotNone(_LANGUAGE_WORD_RE.match("hello"))
+        self.assertIsNotNone(_LANGUAGE_WORD_RE.fullmatch("hello"))
 
     def test_matches_word_with_apostrophe(self) -> None:
-        self.assertIsNotNone(_LANGUAGE_WORD_RE.match("don't"))
+        self.assertIsNotNone(_LANGUAGE_WORD_RE.fullmatch("don't"))
 
     def test_matches_word_with_hyphen(self) -> None:
-        self.assertIsNotNone(_LANGUAGE_WORD_RE.match("self-aware"))
+        self.assertIsNotNone(_LANGUAGE_WORD_RE.fullmatch("self-aware"))
 
     def test_matches_non_ascii_word(self) -> None:
         for word in ("café", "Straße", "Привет", "Ελλάδα", "مرحبا", "日本語", "नमस्ते", "Tiếng"):
             with self.subTest(word=word):
-                self.assertIsNotNone(_LANGUAGE_WORD_RE.match(word))
+                self.assertIsNotNone(_LANGUAGE_WORD_RE.fullmatch(word))
 
     def test_no_match_for_digits_only(self) -> None:
-        self.assertIsNone(_LANGUAGE_WORD_RE.match("123"))
+        self.assertIsNone(_LANGUAGE_WORD_RE.fullmatch("123"))
 
 
 if __name__ == "__main__":

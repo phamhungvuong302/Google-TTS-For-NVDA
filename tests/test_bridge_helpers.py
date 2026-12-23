@@ -760,6 +760,7 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            capLive: Any = None
             try:
                 capLive = bridge._StartupStderrCapture(proc.stderr)
                 deadline = time.monotonic() + 2.0
@@ -771,6 +772,8 @@ class BrowserProcessManagerSpawnTests(unittest.TestCase):
                 assert proc.stderr is not None
                 self.assertTrue(proc.stderr.closed)
             finally:
+                if capLive is not None:
+                    capLive.close()
                 proc.kill()
                 proc.wait(timeout=2)
 

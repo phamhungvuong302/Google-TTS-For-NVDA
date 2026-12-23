@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import inspect
-import json
 import math
 import queue
 import sys
 import threading
+import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
@@ -40,15 +41,6 @@ from synthDriverHandler import VoiceInfo, synthDoneSpeaking, synthIndexReached
 
 from . import audio_math, language_detector, language_utils, standby, voice_store
 from .bridge import (
-    CONFIG_AUTO_LANGUAGE_CANDIDATES,
-    CONFIG_AUTO_LANGUAGE_DETECTION,
-    CONFIG_AUTO_LANGUAGE_PREFERRED,
-    CONFIG_AUTO_LANGUAGE_PROFILES,
-    CONFIG_SECTION,
-    DEFAULT_AUTO_LANGUAGE_CANDIDATES,
-    DEFAULT_AUTO_LANGUAGE_DETECTION,
-    DEFAULT_AUTO_LANGUAGE_PREFERRED,
-    DEFAULT_AUTO_LANGUAGE_PROFILES,
     SAMPLE_RATE,
     CdpCancelled,
     CdpError,
@@ -123,6 +115,54 @@ _VOICE_WARMUP_TEXT = standby._VOICE_WARMUP_TEXT
 _AUTO_LANGUAGE_NOTICE_ID = "notice"
 _AUTO_DETECT_MIN_SCORE = 2
 _AUTO_DETECT_MIN_MARGIN = 1
+_PREFETCH_MAX_CHARS = 200
+_PREFETCH_MAX_QUEUED = 4
+_PREFETCH_STALE_SECONDS = 15.0
+_PREFETCH_CANCEL_WAIT_SECONDS = 0.5
+_SPEECH_COMMANDS_MODULE: Any = sys.modules.get("speech.commands")
+
+
+def _speech_command_types() -> tuple[Any, Any, Any, Any, Any]:
+    commandsMod = sys.modules.get("speech.commands") or _SPEECH_COMMANDS_MODULE
+    if commandsMod is None:
+        with suppress(Exception):
+            from speech import commands as commandsMod
+    return (
+        getattr(commandsMod, "EndUtteranceCommand", None),
+        getattr(commandsMod, "ConfigProfileTriggerCommand", None),
+        getattr(commandsMod, "BaseCallbackCommand", None),
+        getattr(commandsMod, "_CancellableSpeechCommand", None),
+        getattr(commandsMod, "SuppressUnicodeNormalizationCommand", None),
+    )
+
+
+def _is_cancellable_command_cancelled(cmd: Any) -> bool:
+    """Read cancellation status without invoking NVDA's main-thread COM property getter."""
+    if isinstance(getattr(type(cmd), "isCancelled", None), property):
+        return bool(getattr(cmd, "_isCancelled", False))
+    return bool(getattr(cmd, "isCancelled", False))
+
+
+def _is_default_synth_param(cmd: Any) -> bool:
+    if isinstance(cmd, language_detector.GoogleTtsProfileLangCommand):
+        return not getattr(cmd, "lang", None)
+    if isinstance(cmd, LangChangeCommand):
+        return getattr(cmd, "lang", None) is None
+    if isinstance(cmd, CharacterModeCommand):
+        return not getattr(cmd, "state", False)
+    if isinstance(cmd, (RateCommand, PitchCommand, VolumeCommand)):
+        return SynthDriver._is_prosody_reset_command(cmd)
+    isDefault = getattr(cmd, "isDefault", None)
+    return bool(isDefault) if isDefault is not None else False
+
+
+def _speech_manager_should_switch_voice() -> Callable[[], bool] | None:
+    managerMod = sys.modules.get("speech.manager")
+    if managerMod is None:
+        with suppress(Exception):
+            from speech import manager as managerMod
+    fn = getattr(managerMod, "shouldSwitchVoice", None)
+    return fn if callable(fn) else None
 
 
 class ReadOnlyTextDriverSetting(DriverSetting):
@@ -136,6 +176,13 @@ _break_rate_factor = audio_math.break_rate_factor
 
 _PENDING_POST_STARTUP_HANDLERS: set[Callable[..., Any]] = set()
 _call_compat = language_utils.call_compat
+_IMPORTED_WAVE_PLAYER = WavePlayer
+
+
+def _wave_player_class() -> Any:
+    if WavePlayer is not _IMPORTED_WAVE_PLAYER:
+        return WavePlayer
+    return getattr(nvwave, "WavePlayer", WavePlayer)
 
 
 def _user_friendly_runtime_error_message(error: BaseException) -> str:
@@ -169,6 +216,42 @@ def _is_debug_for_synth_driver() -> bool:
     )
 
 
+class _CheckpointTracker:
+    """Track charOffset -> post-shortening byteOffset checkpoints across raw PCM chunks."""
+
+    __slots__ = ("enabled", "pending", "checkpoints")
+
+    def __init__(self, *, enabled: bool, initial: list[tuple[int, int]] | None = None) -> None:
+        self.enabled = enabled
+        self.pending: list[tuple[int, int]] = []
+        self.checkpoints: list[tuple[int, int]] = list(initial) if (enabled and initial) else []
+
+    def record(self, cpChar: int, cpByte: int) -> None:
+        if not self.enabled or cpChar < 0:
+            return
+        if self.checkpoints and self.checkpoints[-1][0] == cpChar:
+            return
+        self.checkpoints.append((cpChar, cpByte))
+
+    def next_due_sample(self, sampleLimit: int) -> int | None:
+        if self.pending and self.pending[0][0] <= sampleLimit:
+            return self.pending[0][0]
+        return None
+
+    def advance_up_to(self, sampleLimit: int, currentBytes: int) -> None:
+        while self.pending and self.pending[0][0] <= sampleLimit:
+            _cpSample, cpChar = self.pending.pop(0)
+            self.record(cpChar, currentBytes)
+
+    def note_mark(self, charOffset: int, sampleOffset: int, rawSamplesReceived: int, currentBytes: int) -> None:
+        if not self.enabled:
+            return
+        if sampleOffset <= rawSamplesReceived:
+            self.record(charOffset, currentBytes)
+        else:
+            bisect.insort(self.pending, (sampleOffset, charOffset))
+
+
 class _SyncedIndexDispatcher:
     """Dispatch PCM chunks and NVDA synthIndexReached callbacks in playback order."""
 
@@ -196,8 +279,8 @@ class _SyncedIndexDispatcher:
             if deferIfEmpty and self._driver._player_feed_supports_on_done(player):
                 self._deferredUntilAudio.extend(indexes)
                 return
-            if self._driver._isPaused:
-                self._driver._sync_player()
+            if not self._driver._wait_if_paused(self._cancelEvent):
+                return
             self._fire_now(indexes)
             return
         state = self._lastFeedState
@@ -208,8 +291,8 @@ class _SyncedIndexDispatcher:
             else:
                 state["indexes"].extend(indexes)
         if notifyImmediately:
-            if self._driver._isPaused:
-                self._driver._sync_player()
+            if not self._driver._wait_if_paused(self._cancelEvent):
+                return
             self._fire_now(indexes)
 
     def feed(self, pcm: bytes, dueIndexes: list[Any] | tuple[Any, ...] = ()) -> None:
@@ -227,8 +310,8 @@ class _SyncedIndexDispatcher:
         if not self._driver._player_feed_supports_on_done(player):
             self._driver._feed_audio(pcm)
             if pending:
-                if self._driver._isPaused:
-                    self._driver._sync_player()
+                if not self._driver._wait_if_paused(self._cancelEvent):
+                    return
                 self._fire_now(pending)
             return
 
@@ -474,6 +557,19 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         self._shortAudioCacheHits = 0
         self._shortAudioCacheMisses = 0
         self._shortAudioCacheEvictions = 0
+        self._shortAudioCacheEpoch = 0
+        self._prefetchCondition = threading.Condition()
+        self._prefetchQueue: deque[dict[str, Any]] = deque()
+        self._prefetchGeneration = 0
+        self._liveBridgeSpeaking = False
+        self._liveSpeakingCacheKey: tuple[Any, ...] | None = None
+        self._activePrefetchKey: tuple[Any, ...] | None = None
+        self._activePrefetchCancel: threading.Event | None = None
+        self._activePrefetchDone: threading.Event | None = None
+        self._prefetchThread: threading.Thread | None = None
+        self._speechQueuedHandler: Callable[..., Any] | None = None
+        self._speechQueuedExtension: Any = None
+        self._speechManagerFallbackPatch: tuple[Any, Any, Any, list[bool], bool, list[SynthDriver | None]] | None = None
         self._audioChunksSinceDeviceCheck = 0
         self._worker = threading.Thread(
             name="googleTtsForNvda.speech",
@@ -494,6 +590,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         self._warmupThread: threading.Thread | None = None
         self._warmupThreads: set[threading.Thread] = set()
         self._warmupCancelEvent = threading.Event()
+        self._register_speech_queued_hook()
         self._warm_current_voice_async(delay=_PRELOAD_RESUME_DELAY_SECONDS)
         log.info(
             "Loaded Google TTS synth driver (engine %s, %d installed voice packages, %d languages).",
@@ -699,10 +796,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 show_dialog()
 
     def terminate(self, *args: Any, **kwargs: Any) -> None:
+        with suppress(Exception):
+            self._unregister_speech_queued_hook()
         with self._warmup_lock():
             self._shutdownEvent.set()
             with suppress(Exception):
                 self._warmupCancelEvent.set()
+        self._cancel_prefetch(clearQueue=True, notify=True)
         self.cancel()
         with self._speechCondition:
             self._speechCondition.notify_all()
@@ -710,6 +810,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         workerThread = getattr(self, "_worker", None)
         if isinstance(workerThread, threading.Thread):
             threadsToJoin.append(workerThread)
+        prefetchThread = getattr(self, "_prefetchThread", None)
+        if isinstance(prefetchThread, threading.Thread):
+            threadsToJoin.append(prefetchThread)
         with self._warmup_lock():
             warmupThreads = list(getattr(self, "_warmupThreads", ()))
             latestWarmup = getattr(self, "_warmupThread", None)
@@ -761,6 +864,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         workerThread = getattr(self, "_worker", None)
         if workerThread is not None and workerThread.is_alive():
             return False
+        prefetchThread = getattr(self, "_prefetchThread", None)
+        if prefetchThread is not None and prefetchThread.is_alive():
+            return False
         with self._warmup_lock():
             warmupThread = getattr(self, "_warmupThread", None)
             if warmupThread is not None and warmupThread.is_alive():
@@ -801,6 +907,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         with self._player_lock():
             self._isPaused = False
             self._pause_resume_event().set()
+        self._cancel_prefetch(clearQueue=True, notify=True)
         with self._speechCondition:
             if self._activeCancelEvent is not None:
                 self._activeCancelEvent.set()
@@ -829,6 +936,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             if player is not None:
                 with suppress(Exception):
                     player.pause(paused)
+        if paused:
+            self._cancel_prefetch(clearQueue=False, notify=False)
+        else:
+            cond = getattr(self, "_prefetchCondition", None)
+            if cond is not None:
+                with cond:
+                    cond.notify_all()
 
     def _current_output_device(self) -> str:
         for section in ("audio", "speech"):
@@ -846,7 +960,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         try:
             return str(config.conf.getConfigValidation(("speech", "outputDevice")).default)
         except Exception:
-            return getattr(WavePlayer, "DEFAULT_DEVICE_KEY", "default")
+            return getattr(_wave_player_class(), "DEFAULT_DEVICE_KEY", "default")
 
     def _audio_device_error(self) -> bool:
         for apiName in ("isInError", "audioDeviceError"):
@@ -875,18 +989,19 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         if speechPurpose is not None:
             playerKwargs["purpose"] = speechPurpose
         playerKwargs.update(kwargs)
+        wavePlayerCls = _wave_player_class()
         try:
-            return _call_compat(WavePlayer, *args, **playerKwargs)
+            return _call_compat(wavePlayerCls, *args, **playerKwargs)
         except TypeError:
             coreKwargs = {key: value for key, value in playerKwargs.items() if key not in ("wantDucking", "purpose")}
             try:
-                return _call_compat(WavePlayer, *args, **coreKwargs)
+                return _call_compat(wavePlayerCls, *args, **coreKwargs)
             except TypeError:
                 fallbackKwargs = {key: value for key, value in coreKwargs.items() if key != "outputDevice"}
                 try:
-                    return _call_compat(WavePlayer, *args, **fallbackKwargs)
+                    return _call_compat(wavePlayerCls, *args, **fallbackKwargs)
                 except TypeError:
-                    return _call_compat(WavePlayer, 1, SAMPLE_RATE, 16)
+                    return _call_compat(wavePlayerCls, 1, SAMPLE_RATE, 16)
 
     def _open_wave_player(self, outputDevice: str) -> WavePlayer | None:
         try:
@@ -1178,8 +1293,6 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         except Exception:
             log.debugWarning("Could not migrate Google TTS voice/variant settings.", exc_info=True)
 
-    _ensure_variant_config_compat = _ensure_config_compat
-
     def loadSettings(self, onlyChanged: bool = False, *args: Any, **kwargs: Any) -> None:
         self._ensure_config_compat()
         prevAutoLanguageMode = getattr(self, "_lastAutoLanguageMode", None)
@@ -1228,6 +1341,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 exc_info=True,
             )
         self._reload_voice_dict()
+        self._cancel_prefetch(clearQueue=True, notify=False)
 
     def _iter_speech_chunks(
         self,
@@ -1508,7 +1622,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 log.debugWarning("Could not apply Google TTS prosody command.", exc_info=True)
         return max(0, min(100, value))
 
-    def _is_prosody_reset_command(self, command: Any) -> bool:
+    @staticmethod
+    def _is_prosody_reset_command(command: Any) -> bool:
         try:
             rawOffset = getattr(command, "_offset", None)
             rawMultiplier = getattr(command, "_multiplier", None)
@@ -1531,17 +1646,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     ) -> Iterator[tuple[str, list[_IndexMarker]]]:
         yield from _TEXT_SEGMENTER.iter_indexed_text_segments(text, indexes, fastFirstSegment)
 
-    def _split_text_for_latency(self, text: str) -> list[str]:
-        return _TEXT_SEGMENTER.split_text_for_latency(text)
-
     def _sanitize_speech_text(self, text: str) -> str:
         return _TEXT_SEGMENTER.sanitize_speech_text(text)
 
     def _spoken_bridge_segments(self, segments: list[str]) -> list[str]:
         return _TEXT_SEGMENTER.spoken_bridge_segments(segments)
-
-    def _iter_text_segments_for_latency(self, text: str, fastFirstSegment: bool) -> Iterator[str]:
-        yield from _TEXT_SEGMENTER.iter_text_segments_for_latency(text, fastFirstSegment)
 
     def _looks_like_url_token(self, text: str) -> bool:
         return _TEXT_SEGMENTER.looks_like_url_token(text)
@@ -1587,8 +1696,10 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         try:
             self._ensure_current_output_device()
             if self._current_player() is None:
+                if not self._wait_if_paused(cancelEvent):
+                    return
                 for item in speechSequence:
-                    if cancelEvent.is_set():
+                    if cancelEvent.is_set() or not self._wait_if_paused(cancelEvent):
                         return
                     if isinstance(item, IndexCommand):
                         synthIndexReached.notify(synth=self, index=item.index)
@@ -1612,8 +1723,9 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 if kind == "text":
                     text, options, indexes, hiddenSegments, pauseShorteningMode = payload
                     speakKwargs: dict[str, Any] = {}
-                    if pauseMode == _PAUSE_MODE_DO_NOT_SHORTEN and pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY:
-                        speakKwargs["shortenLeadingSilence"] = False
+                    shortenLeadingSilence = self._shorten_leading_silence_override(pauseMode, pauseShorteningMode)
+                    if shortenLeadingSilence is not None:
+                        speakKwargs["shortenLeadingSilence"] = shortenLeadingSilence
                     if hasEmittedAudio:
                         speakKwargs["syncLeadingIndexes"] = True
                     self._speak_text(
@@ -1631,15 +1743,17 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     hasEmittedAudio = True
                 elif kind == "index":
                     self._sync_player()
-                    if not cancelEvent.is_set():
+                    if self._wait_if_paused(cancelEvent) and not cancelEvent.is_set():
                         synthIndexReached.notify(synth=self, index=payload)
             if not cancelEvent.is_set():
                 self._finish_request_audio()
-            if not cancelEvent.is_set():
+            if self._wait_if_paused(cancelEvent) and not cancelEvent.is_set():
                 synthDoneSpeaking.notify(synth=self)
                 self._consecutiveRuntimeErrors = 0
         except CdpCancelled:
             log.debug("Google TTS speech cancelled.")
+            if not cancelEvent.is_set() and not self._is_shutting_down():
+                synthDoneSpeaking.notify(synth=self)
         except Exception as exc:
             technicalDetail = str(getattr(exc, "technicalDetail", "") or "")
             if technicalDetail:
@@ -1666,8 +1780,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         for index in indexes:
             if cancelEvent.is_set():
                 return
-            if self._isPaused:
-                self._sync_player()
+            if not self._wait_if_paused(cancelEvent):
+                return
             if not cancelEvent.is_set():
                 synthIndexReached.notify(synth=self, index=index)
 
@@ -1767,6 +1881,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 pauseShorteningMode,
             )
         if cacheKey is not None:
+            self._drop_queued_prefetch_key(cacheKey)
+            if not self._has_cached_audio(cacheKey):
+                self._wait_for_matching_prefetch(cacheKey, cancelEvent)
+                if cancelEvent.is_set():
+                    return
             cached = self._get_cached_audio(cacheKey)
             if cached is not None:
                 if debugSynth:
@@ -1876,51 +1995,24 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         segmentAudioParts: list[bytes] = []
         completedSegmentAudio: list[bytes] = []
         collectSegmentAudio = any(key is not None for key in segmentCacheKeys)
-        chromeRate = effective_chrome_rate(options)
-        hasUnpunctuatedHiddenBoundary = len(synthesisSegments) > 1 and any(
-            not self._ends_with_pause_punctuation(seg) for seg in synthesisSegments[:-1]
-        )
+        startCacheEpoch = self._cache_epoch()
         trimInitialLeadingSilence = cachedSegmentCount > 0 and (
             pauseShorteningMode == _PAUSE_MODE_SHORTEN_ALL
             or not self._ends_with_pause_punctuation(originalHiddenSegments[cachedSegmentCount - 1])
         )
-        effectiveShortenerMode = (
-            _PAUSE_MODE_SHORTEN_END_ONLY
-            if pauseShorteningMode == _PAUSE_MODE_DO_NOT_SHORTEN
-            and (hasUnpunctuatedHiddenBoundary or trimInitialLeadingSilence)
-            else pauseShorteningMode
-        )
-        packageId = ""
-        voiceId = str(options.get("voiceId") or "")
-        if voiceId:
-            with self._catalog_lock(), suppress(KeyError, AttributeError):
-                packageId = self.catalog.package_for_voice(voiceId).id
-        keepSilenceMs = keep_silence_ms_for_rate(effectiveShortenerMode, chromeRate)
-        noiseFloor = pause_silence_noise_floor(packageId, options)
-        minPauseTriggerMs = (
-            min_pause_trigger_ms_for_rate(chromeRate) if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL else 0
-        )
-        segmentHasInternalPunct = (
-            [text_has_internal_pause_punctuation(seg) for seg in synthesisSegments]
-            if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL
-            else [False] * len(synthesisSegments)
-        )
-        needPunctuationMarks = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL and any(segmentHasInternalPunct)
-        shortenInitialLeadingSilence = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL or (
-            pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY
-            and cachedSegmentCount == 0
-            and shortenLeadingSilence is not False
-        )
-        silenceShortener = create_pcm_silence_shortener(
+        (
             effectiveShortenerMode,
-            SAMPLE_RATE,
-            keepSilenceMs,
-            noiseFloor=noiseFloor,
-            minPauseTriggerMs=minPauseTriggerMs,
-            trimLeadingSilence=trimInitialLeadingSilence,
-            shortenLeadingSilence=shortenInitialLeadingSilence,
-            punctuationGuided=effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL,
-            shortenInternalPauses=segmentHasInternalPunct[0] if segmentHasInternalPunct else False,
+            noiseFloor,
+            segmentHasInternalPunct,
+            needPunctuationMarks,
+            silenceShortener,
+        ) = self._build_shortener_context(
+            options,
+            pauseShorteningMode,
+            synthesisSegments,
+            cachedSegmentCount=cachedSegmentCount,
+            trimInitialLeadingSilence=trimInitialLeadingSilence,
+            shortenLeadingSilence=shortenLeadingSilence,
         )
         leadBuffer = (
             PcmLeadBuffer(sampleRate=SAMPLE_RATE, leadMs=LIVE_MULTI_SEGMENT_LEAD_MS)
@@ -1944,26 +2036,26 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         postShortenBytesFed = len(cachedPrefixAudio)
         scheduledSampleIndexes: list[tuple[int, int, Any]] = []
         markTieSeq = 0
-        pendingCheckpoints: list[tuple[int, int]] = []
-        timepointCheckpoints: list[tuple[int, int]] = (
-            [(cachedPrefixCharacters, len(cachedPrefixAudio))]
-            if cacheKey is not None and cachedPrefixAudio and cachedPrefixCharacters > 0
-            else []
+        checkpointTracker = _CheckpointTracker(
+            enabled=cacheKey is not None,
+            initial=(
+                [(cachedPrefixCharacters, len(cachedPrefixAudio))]
+                if cachedPrefixAudio and cachedPrefixCharacters > 0
+                else None
+            ),
         )
         eventQueue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         consumerErrors: list[BaseException] = []
 
-        def record_checkpoint(cpChar: int, cpByte: int) -> None:
-            if cacheKey is None or cpChar < 0:
+        def flush_scheduled_indexes() -> None:
+            if not scheduledSampleIndexes or cancelEvent.is_set():
                 return
-            if timepointCheckpoints and timepointCheckpoints[-1][0] == cpChar:
-                return
-            timepointCheckpoints.append((cpChar, cpByte))
-
-        def advance_checkpoints_up_to(sampleLimit: int) -> None:
-            while pendingCheckpoints and pendingCheckpoints[0][0] <= sampleLimit:
-                _cpSample, cpChar = pendingCheckpoints.pop(0)
-                record_checkpoint(cpChar, postShortenBytesFed)
+            dueScheduled = [index for _s, _seq, index in scheduledSampleIndexes]
+            scheduledSampleIndexes.clear()
+            dispatcher.notify_after_previous_audio(
+                dueScheduled,
+                deferIfEmpty=not dispatcher._hasFedAudio,
+            )
 
         def notify_indexes_through(charOffset: int, *, sync: bool = False) -> None:
             nonlocal pendingIndexes
@@ -1974,8 +2066,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             if not due or cancelEvent.is_set():
                 return
             if sync:
-                if self._isPaused:
-                    self._sync_player()
+                if not self._wait_if_paused(cancelEvent):
+                    return
                 dispatcher._fire_now(due)
             else:
                 dispatcher.notify_after_previous_audio(
@@ -1991,6 +2083,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             if self._isPaused:
                 deferredMarkOffset = max(deferredMarkOffset, clampedOffset)
                 return
+            flush_scheduled_indexes()
             notify_indexes_through(clampedOffset)
 
         def feed_processed_audio(pcm: bytes, dueIndexes: Sequence[Any] = ()) -> None:
@@ -2003,17 +2096,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 postShortenBytesFed += len(pcm)
             if cancelEvent.is_set():
                 return
-            if leadBuffer is not None:
-                livePcm = leadBuffer.feed(pcm) if pcm else b""
-                if livePcm:
-                    dispatcher.feed(livePcm, dueIndexes)
-                elif dueIndexes:
-                    dispatcher.notify_after_previous_audio(
-                        list(dueIndexes),
-                        deferIfEmpty=not dispatcher._hasFedAudio,
-                    )
-            elif pcm:
-                dispatcher.feed(pcm, dueIndexes)
+            outPcm = (
+                leadBuffer.feed(pcm) if (leadBuffer is not None and pcm) else (b"" if leadBuffer is not None else pcm)
+            )
+            if outPcm:
+                dispatcher.feed(outPcm, dueIndexes)
             elif dueIndexes:
                 dispatcher.notify_after_previous_audio(
                     list(dueIndexes),
@@ -2040,7 +2127,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             rawSamplesReceived = chunkEnd
 
             hasDueIndex = bool(scheduledSampleIndexes and scheduledSampleIndexes[0][0] <= chunkEnd)
-            hasDueCheckpoint = bool(pendingCheckpoints and pendingCheckpoints[0][0] <= chunkEnd)
+            hasDueCheckpoint = checkpointTracker.next_due_sample(chunkEnd) is not None
             if not hasDueIndex and not hasDueCheckpoint:
                 push_raw_pcm(payload[:payloadLen])
                 return
@@ -2052,9 +2139,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     if scheduledSampleIndexes and scheduledSampleIndexes[0][0] <= chunkEnd
                     else None
                 )
-                nextCpSample = (
-                    pendingCheckpoints[0][0] if pendingCheckpoints and pendingCheckpoints[0][0] <= chunkEnd else None
-                )
+                nextCpSample = checkpointTracker.next_due_sample(chunkEnd)
                 if nextIdxSample is None and nextCpSample is None:
                     break
                 if nextIdxSample is not None and nextCpSample is not None:
@@ -2073,7 +2158,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     _target, _seq, index = scheduledSampleIndexes.pop(0)
                     dueIndexes.append(index)
                 feed_processed_audio(processed, dueIndexes)
-                advance_checkpoints_up_to(boundarySample)
+                checkpointTracker.advance_up_to(boundarySample, postShortenBytesFed)
             if offsetInChunkBytes < payloadLen:
                 push_raw_pcm(payload[offsetInChunkBytes:payloadLen])
 
@@ -2087,43 +2172,31 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             clampedOffset = max(0, min(len(text), charOffset))
             clampedSample = max(0, int(sampleOffset))
             if silenceShortener is not None and effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL:
-                isPausePunct, _spanEnd = mark_starts_pause_punctuation(text, clampedOffset)
-                if isPausePunct:
-                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=True)
-                elif not mark_is_non_word_continuation(text, clampedOffset):
-                    hadOpenPunct = silenceShortener.has_open_punctuation_window
-                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False)
-                    if (
-                        not hadOpenPunct
-                        and prevMarkCharOffset is not None
-                        and prevMarkSampleOffset is not None
-                        and clampedOffset > prevMarkCharOffset
-                        and any(is_pause_punctuation_at(text, pos) for pos in range(prevMarkCharOffset, clampedOffset))
-                    ):
-                        silenceShortener.note_punctuation_window(
-                            prevMarkSampleOffset,
-                            clampedSample,
-                            requireMinTrigger=True,
-                        )
-                else:
-                    silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False, isContinuation=True)
-                if prevMarkCharOffset is None or clampedOffset >= prevMarkCharOffset:
-                    prevMarkCharOffset = clampedOffset
-                    prevMarkSampleOffset = clampedSample
-            if cacheKey is not None:
-                fullCharOffset = cachedPrefixCharacters + clampedOffset
-                if clampedSample <= rawSamplesReceived:
-                    record_checkpoint(fullCharOffset, postShortenBytesFed)
-                else:
-                    bisect.insort(pendingCheckpoints, (clampedSample, fullCharOffset))
+                prevMarkCharOffset, prevMarkSampleOffset = self._record_shortener_timepoint(
+                    silenceShortener,
+                    text,
+                    clampedOffset,
+                    clampedSample,
+                    prevMarkCharOffset,
+                    prevMarkSampleOffset,
+                )
+            checkpointTracker.note_mark(
+                cachedPrefixCharacters + clampedOffset,
+                clampedSample,
+                rawSamplesReceived,
+                postShortenBytesFed,
+            )
             readyNow: list[Any] = []
             while pendingIndexes and pendingIndexes[0][1] <= clampedOffset:
                 index, _indexOffset = pendingIndexes.pop(0)
-                if clampedSample <= rawSamplesReceived:
+                if not scheduledSampleIndexes and clampedSample <= rawSamplesReceived:
                     readyNow.append(index)
                 else:
+                    targetSample = (
+                        max(clampedSample, scheduledSampleIndexes[-1][0]) if scheduledSampleIndexes else clampedSample
+                    )
                     markTieSeq += 1
-                    bisect.insort(scheduledSampleIndexes, (clampedSample, markTieSeq, index))
+                    bisect.insort(scheduledSampleIndexes, (targetSample, markTieSeq, index))
             if readyNow:
                 dispatcher.notify_after_previous_audio(
                     readyNow,
@@ -2157,8 +2230,11 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                         else False
                     )
                     silenceShortener.set_shorten_internal_pauses(nextHasInternalPunct)
-            if pendingIndexes and not cancelEvent.is_set():
-                on_mark_impl(completedSegmentChars)
+            if not cancelEvent.is_set():
+                if not self._isPaused:
+                    flush_scheduled_indexes()
+                if pendingIndexes:
+                    on_mark_impl(completedSegmentChars)
             if collectSegmentAudio:
                 completedSegmentAudio.append(b"".join(segmentAudioParts))
                 segmentAudioParts.clear()
@@ -2182,17 +2258,14 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                             on_segment_end_impl()
                     elif kind == "flush":
                         if silenceShortener is not None and not cancelEvent.is_set():
-                            if pauseShorteningMode == _PAUSE_MODE_DO_NOT_SHORTEN:
-                                feed_processed_audio(silenceShortener.flush_boundary(shortenPause=False))
-                            else:
-                                feed_processed_audio(silenceShortener.finish())
+                            feed_processed_audio(self._flush_shortener_end(silenceShortener, pauseShorteningMode))
                         if collectSegmentAudio and not cancelEvent.is_set():
                             completedSegmentAudio.append(b"".join(segmentAudioParts))
                             segmentAudioParts.clear()
                         if leadBuffer is not None and not cancelEvent.is_set():
                             dispatcher.feed(leadBuffer.finish())
                         if not cancelEvent.is_set():
-                            advance_checkpoints_up_to(rawSamplesReceived + 10**9)
+                            checkpointTracker.advance_up_to(rawSamplesReceived + 10**9, postShortenBytesFed)
                             remainingScheduled = [index for _s, _seq, index in scheduledSampleIndexes]
                             scheduledSampleIndexes.clear()
                             dispatcher.flush_remaining(remainingScheduled)
@@ -2216,112 +2289,145 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             if not cancelEvent.is_set() and not self._is_shutting_down():
                 eventQueue.put(("segmentEnd", None))
 
-        consumerThread = threading.Thread(
-            name="googleTtsForNvda.audioConsumer",
-            target=consume_events,
-            daemon=True,
-        )
-        consumerThread.start()
+        if not self._acquire_bridge_for_live_speech(cancelEvent, cacheKey=cacheKey):
+            return
+        liveBridgeAcquired = True
+        liveCacheKeyTracked = cacheKey is not None
         try:
-            needIndexMarks = any(0 < offset < len(text) for _index, offset in pendingIndexes)
-            speechResult = self._bridge.speak(
-                text,
-                options,
-                on_audio,
-                cancelEvent,
-                onMark=on_mark if (needIndexMarks or needPunctuationMarks) else None,
-                onSegmentEnd=on_segment_end if len(synthesisSegments) > 1 else None,
-                segments=bridgeSegments,
-                hasPreviousSegment=cachedSegmentCount > 0,
-            )
-            if not cancelEvent.is_set():
-                eventQueue.put(("flush", None))
-        finally:
-            eventQueue.put(("done", None))
-            # While speech remains active, drain audioConsumer completely even for long
-            # utterances (>2s) so the previous sentence never bleeds into the next or
-            # races WavePlayer.feed across sequential requests.
-            while consumerThread.is_alive() and not cancelEvent.is_set() and not self._is_shutting_down():
-                consumerThread.join(timeout=0.05)
-            if consumerThread.is_alive():
-                player = self._current_player()
-                if player is not None:
-                    with suppress(Exception):
-                        player.stop()
-                consumerThread.join(timeout=2.0)
-        if consumerErrors and not cancelEvent.is_set():
-            raise consumerErrors[0]
-
-        audio = b"".join(audioParts) if (audioParts and not consumerThread.is_alive()) else b""
-        if deferredMarkOffset >= 0 and not cancelEvent.is_set():
-            notify_indexes_through(deferredMarkOffset, sync=self._isPaused)
-            deferredMarkOffset = -1
-        if scheduledSampleIndexes and not cancelEvent.is_set():
-            dispatcher.flush_remaining([index for _s, _seq, index in scheduledSampleIndexes])
-            scheduledSampleIndexes.clear()
-        if pendingIndexes and not cancelEvent.is_set():
-            dispatcher.flush_remaining([index for index, _charOffset in pendingIndexes])
-            pendingIndexes.clear()
-        expectedSegmentEnds = max(0, len(synthesisSegments) - 1)
-        speechComplete = not cancelEvent.is_set() and is_complete_speech_result(
-            speechResult,
-            expectedSegmentEnds=expectedSegmentEnds,
-        )
-        if (
-            isinstance(speechResult, dict)
-            and speechResult.get("success") is True
-            and speechResult.get("done") is True
-            and not cancelEvent.is_set()
-            and not speechComplete
-        ):
-            log.debugWarning(
-                "Google TTS speech completion rejected: expectedSegmentEnds=%d, actualSegmentEnds=%r.",
-                expectedSegmentEnds,
-                speechResult.get("segmentEnds"),
-            )
-        if speechComplete and segmentCacheKeys:
-            expectedSegmentCount = len(synthesisSegments)
-            if len(completedSegmentAudio) != expectedSegmentCount:
-                log.debugWarning(
-                    "Google TTS segment cache skipped after boundary mismatch: expected=%d, actual=%d.",
-                    expectedSegmentCount,
-                    len(completedSegmentAudio),
+            try:
+                consumerThread = threading.Thread(
+                    name="googleTtsForNvda.audioConsumer",
+                    target=consume_events,
+                    daemon=True,
                 )
-            else:
-                for relativeIndex, segmentAudio in enumerate(completedSegmentAudio):
-                    segmentIndex = cachedSegmentCount + relativeIndex
-                    segmentKey = segmentCacheKeys[segmentIndex]
-                    if (
-                        segmentKey is not None
-                        and len(segmentAudio) >= 64
-                        and _pcm_has_audible_sample(segmentAudio, noiseFloor=noiseFloor)
-                    ):
-                        self._put_cached_audio(segmentKey, segmentAudio)
-                        if debugSynth:
-                            log.debug(
-                                "Google TTS short audio cache stored: kind=segment, index=%d, chars=%d, bytes=%d.",
-                                segmentIndex,
-                                len(originalHiddenSegments[segmentIndex]),
-                                len(segmentAudio),
-                            )
-        if (
-            cacheKey is not None
-            and speechComplete
-            and not cancelEvent.is_set()
-            and len(audio) >= 64
-            and _pcm_has_audible_sample(audio, noiseFloor=noiseFloor)
-        ):
-            self._put_cached_audio(
+                consumerThread.start()
+                try:
+                    needIndexMarks = any(0 < offset < len(text) for _index, offset in pendingIndexes)
+                    try:
+                        speechResult = self._bridge.speak(
+                            text,
+                            options,
+                            on_audio,
+                            cancelEvent,
+                            onMark=on_mark if (needIndexMarks or needPunctuationMarks) else None,
+                            onSegmentEnd=on_segment_end if len(synthesisSegments) > 1 else None,
+                            segments=bridgeSegments,
+                            hasPreviousSegment=cachedSegmentCount > 0,
+                        )
+                    finally:
+                        liveBridgeAcquired = False
+                        self._release_bridge_from_live_speech()
+                    if not cancelEvent.is_set():
+                        eventQueue.put(("flush", None))
+                finally:
+                    eventQueue.put(("done", None))
+                    # While speech remains active, drain audioConsumer completely even for long
+                    # utterances (>2s) so the previous sentence never bleeds into the next or
+                    # races WavePlayer.feed across sequential requests.
+                    while consumerThread.is_alive() and not cancelEvent.is_set() and not self._is_shutting_down():
+                        consumerThread.join(timeout=0.05)
+                    if consumerThread.is_alive():
+                        player = self._current_player()
+                        if player is not None:
+                            with suppress(Exception):
+                                player.stop()
+                        consumerThread.join(timeout=2.0)
+            finally:
+                if liveBridgeAcquired:
+                    liveBridgeAcquired = False
+                    self._release_bridge_from_live_speech()
+            if consumerErrors and not cancelEvent.is_set():
+                raise consumerErrors[0]
+
+            audio = b"".join(audioParts) if (audioParts and not consumerThread.is_alive()) else b""
+            if scheduledSampleIndexes and not cancelEvent.is_set():
+                dispatcher.flush_remaining([index for _s, _seq, index in scheduledSampleIndexes])
+                scheduledSampleIndexes.clear()
+            if deferredMarkOffset >= 0 and not cancelEvent.is_set():
+                notify_indexes_through(deferredMarkOffset, sync=self._isPaused)
+                deferredMarkOffset = -1
+            if pendingIndexes and not cancelEvent.is_set():
+                dispatcher.flush_remaining([index for index, _charOffset in pendingIndexes])
+                pendingIndexes.clear()
+            expectedSegmentEnds = max(0, len(synthesisSegments) - 1)
+            speechComplete = not cancelEvent.is_set() and is_complete_speech_result(
+                speechResult,
+                expectedSegmentEnds=expectedSegmentEnds,
+            )
+            if (
+                isinstance(speechResult, dict)
+                and speechResult.get("success") is True
+                and speechResult.get("done") is True
+                and not cancelEvent.is_set()
+                and not speechComplete
+            ):
+                log.debugWarning(
+                    "Google TTS speech completion rejected: expectedSegmentEnds=%d, actualSegmentEnds=%r.",
+                    expectedSegmentEnds,
+                    speechResult.get("segmentEnds"),
+                )
+            if speechComplete and segmentCacheKeys:
+                expectedSegmentCount = len(synthesisSegments)
+                if len(completedSegmentAudio) != expectedSegmentCount:
+                    log.debugWarning(
+                        "Google TTS segment cache skipped after boundary mismatch: expected=%d, actual=%d.",
+                        expectedSegmentCount,
+                        len(completedSegmentAudio),
+                    )
+                else:
+                    for relativeIndex, segmentAudio in enumerate(completedSegmentAudio):
+                        segmentIndex = cachedSegmentCount + relativeIndex
+                        segmentKey = segmentCacheKeys[segmentIndex]
+                        if (
+                            segmentKey is not None
+                            and len(segmentAudio) >= 64
+                            and _pcm_has_audible_sample(segmentAudio, noiseFloor=noiseFloor)
+                        ):
+                            if (
+                                self._put_cached_audio(
+                                    segmentKey,
+                                    segmentAudio,
+                                    expectedEpoch=startCacheEpoch,
+                                )
+                                and debugSynth
+                            ):
+                                log.debug(
+                                    "Google TTS short audio cache stored: kind=segment, index=%d, chars=%d, bytes=%d.",
+                                    segmentIndex,
+                                    len(originalHiddenSegments[segmentIndex]),
+                                    len(segmentAudio),
+                                )
+            self._store_group_cache_if_complete(
                 cacheKey,
                 audio,
-                checkpoints=tuple(timepointCheckpoints) if timepointCheckpoints else None,
+                speechComplete=speechComplete and not cancelEvent.is_set(),
+                noiseFloor=noiseFloor,
+                checkpoints=checkpointTracker.checkpoints,
+                expectedEpoch=startCacheEpoch,
+                chars=len(originalText),
+                logAction="cache stored",
+                debugEnabled=debugSynth,
             )
-            if debugSynth:
-                log.debug(
-                    "Google TTS short audio cache stored: kind=group, chars=%d, bytes=%d.",
-                    len(originalText),
-                    len(audio),
-                )
+        finally:
+            if liveCacheKeyTracked:
+                self._clear_live_speaking_cache_key(cacheKey)
+
+    def _wait_if_paused(self, cancelEvent: threading.Event | None = None) -> bool:
+        if not getattr(self, "_isPaused", False):
+            return True
+        self._sync_player()
+        pauseEvent = self._pause_resume_event()
+        while getattr(self, "_isPaused", False) and not pauseEvent.is_set():
+            if (
+                (cancelEvent is not None and cancelEvent.is_set())
+                or self._is_shutting_down()
+                or self._active_cancel_set()
+            ):
+                return False
+            pauseEvent.wait(timeout=0.05)
+        return not (
+            (cancelEvent is not None and cancelEvent.is_set()) or self._is_shutting_down() or self._active_cancel_set()
+        )
 
     def _active_cancel_set(self) -> bool:
         cancelEvent = getattr(self, "_activeCancelEvent", None)
@@ -2556,6 +2662,20 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             shortenLeadingSilence=shortenLeadingSilence,
         )
 
+    def _cache_epoch(self) -> int:
+        cacheLock = getattr(self, "_cacheLock", None)
+        if cacheLock is None:
+            return int(getattr(self, "_shortAudioCacheEpoch", 0))
+        with cacheLock:
+            return int(getattr(self, "_shortAudioCacheEpoch", 0))
+
+    def _has_cached_audio(self, key: tuple[Any, ...]) -> bool:
+        cacheLock = getattr(self, "_cacheLock", None)
+        if cacheLock is None:
+            return False
+        with cacheLock:
+            return key in self._shortAudioCache
+
     def _get_cached_audio(self, key: tuple[Any, ...]) -> bytes | None:
         with self._cacheLock:
             audio = self._shortAudioCache.get(key)
@@ -2582,13 +2702,16 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         audio: bytes,
         *,
         checkpoints: tuple[tuple[int, int], ...] | None = None,
-    ) -> None:
+        expectedEpoch: int | None = None,
+    ) -> bool:
         if not audio:
-            return
+            return False
         if len(audio) > _SHORT_CACHE_MAX_BYTES:
-            return
+            return False
         tpCache = getattr(self, "_shortAudioTimepointsCache", None)
         with self._cacheLock:
+            if expectedEpoch is not None and int(getattr(self, "_shortAudioCacheEpoch", 0)) != expectedEpoch:
+                return False
             oldAudio = self._shortAudioCache.pop(key, None)
             if oldAudio is not None:
                 self._shortAudioCacheBytes -= len(oldAudio)
@@ -2623,6 +2746,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                     self._shortAudioCacheMisses,
                     self._shortAudioCacheEvictions,
                 )
+            return True
 
     def _clear_short_audio_cache(self) -> None:
         cacheLock = getattr(self, "_cacheLock", None)
@@ -2630,6 +2754,7 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             return
         tpCache = getattr(self, "_shortAudioTimepointsCache", None)
         with cacheLock:
+            self._shortAudioCacheEpoch = int(getattr(self, "_shortAudioCacheEpoch", 0)) + 1
             if self._shortAudioCache:
                 if _is_debug_for_synth_driver():
                     log.debug(
@@ -2647,6 +2772,752 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             self._shortAudioCacheHits = 0
             self._shortAudioCacheMisses = 0
             self._shortAudioCacheEvictions = 0
+        self._cancel_prefetch(clearQueue=True, notify=False)
+
+    def _build_shortener_context(
+        self,
+        options: dict[str, Any],
+        pauseShorteningMode: str,
+        synthesisSegments: list[str],
+        *,
+        cachedSegmentCount: int = 0,
+        trimInitialLeadingSilence: bool = False,
+        shortenLeadingSilence: bool | None = None,
+    ) -> tuple[str, int, list[bool], bool, Any]:
+        chromeRate = effective_chrome_rate(options)
+        hasUnpunctuatedHiddenBoundary = len(synthesisSegments) > 1 and any(
+            not self._ends_with_pause_punctuation(seg) for seg in synthesisSegments[:-1]
+        )
+        effectiveShortenerMode = (
+            _PAUSE_MODE_SHORTEN_END_ONLY
+            if pauseShorteningMode == _PAUSE_MODE_DO_NOT_SHORTEN
+            and (hasUnpunctuatedHiddenBoundary or trimInitialLeadingSilence)
+            else pauseShorteningMode
+        )
+        packageId = ""
+        voiceId = str(options.get("voiceId") or "")
+        if voiceId:
+            with self._catalog_lock(), suppress(KeyError, AttributeError):
+                packageId = self.catalog.package_for_voice(voiceId).id
+        keepSilenceMs = keep_silence_ms_for_rate(effectiveShortenerMode, chromeRate)
+        noiseFloor = pause_silence_noise_floor(packageId, options)
+        minPauseTriggerMs = (
+            min_pause_trigger_ms_for_rate(chromeRate) if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL else 0
+        )
+        segmentHasInternalPunct = (
+            [text_has_internal_pause_punctuation(seg) for seg in synthesisSegments]
+            if effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL
+            else [False] * len(synthesisSegments)
+        )
+        needPunctuationMarks = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL and any(segmentHasInternalPunct)
+        shortenInitialLeadingSilence = effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL or (
+            pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY
+            and cachedSegmentCount == 0
+            and shortenLeadingSilence is not False
+        )
+        silenceShortener = create_pcm_silence_shortener(
+            effectiveShortenerMode,
+            SAMPLE_RATE,
+            keepSilenceMs,
+            noiseFloor=noiseFloor,
+            minPauseTriggerMs=minPauseTriggerMs,
+            trimLeadingSilence=trimInitialLeadingSilence,
+            shortenLeadingSilence=shortenInitialLeadingSilence,
+            punctuationGuided=effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL,
+            shortenInternalPauses=segmentHasInternalPunct[0] if segmentHasInternalPunct else False,
+        )
+        return (
+            effectiveShortenerMode,
+            noiseFloor,
+            segmentHasInternalPunct,
+            needPunctuationMarks,
+            silenceShortener,
+        )
+
+    @staticmethod
+    def _record_shortener_timepoint(
+        silenceShortener: Any,
+        text: str,
+        clampedOffset: int,
+        clampedSample: int,
+        prevMarkCharOffset: int | None,
+        prevMarkSampleOffset: int | None,
+    ) -> tuple[int | None, int | None]:
+        isPausePunct, _spanEnd = mark_starts_pause_punctuation(text, clampedOffset)
+        if isPausePunct:
+            silenceShortener.note_timepoint(clampedSample, isPausePunctuation=True)
+        elif not mark_is_non_word_continuation(text, clampedOffset):
+            hadOpenPunct = silenceShortener.has_open_punctuation_window
+            silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False)
+            if (
+                not hadOpenPunct
+                and prevMarkCharOffset is not None
+                and prevMarkSampleOffset is not None
+                and clampedOffset > prevMarkCharOffset
+                and any(is_pause_punctuation_at(text, pos) for pos in range(prevMarkCharOffset, clampedOffset))
+            ):
+                silenceShortener.note_punctuation_window(
+                    prevMarkSampleOffset,
+                    clampedSample,
+                    requireMinTrigger=True,
+                )
+        else:
+            silenceShortener.note_timepoint(clampedSample, isPausePunctuation=False, isContinuation=True)
+        if prevMarkCharOffset is None or clampedOffset >= prevMarkCharOffset:
+            return clampedOffset, clampedSample
+        return prevMarkCharOffset, prevMarkSampleOffset
+
+    def _prefetch_state(self) -> tuple[threading.Condition, deque[dict[str, Any]]]:
+        cond = getattr(self, "_prefetchCondition", None)
+        pending = getattr(self, "_prefetchQueue", None)
+        if cond is None or pending is None:
+            cond = threading.Condition()
+            pending = deque()
+            self._prefetchCondition = cond
+            self._prefetchQueue = pending
+            self._prefetchGeneration = 0
+            self._liveBridgeSpeaking = False
+            self._activePrefetchKey = None
+            self._activePrefetchCancel = None
+            self._activePrefetchDone = None
+            self._prefetchThread = None
+        return cond, pending
+
+    def _is_speech_active(self) -> bool:
+        speechCond = getattr(self, "_speechCondition", None)
+        if speechCond is None:
+            return False
+        with speechCond:
+            return getattr(self, "_activeCancelEvent", None) is not None or bool(getattr(self, "_speechQueue", ()))
+
+    def _cancel_prefetch(self, *, clearQueue: bool = True, notify: bool = False) -> None:
+        cond = getattr(self, "_prefetchCondition", None)
+        if cond is None:
+            return
+        with cond:
+            if clearQueue:
+                self._prefetchGeneration = int(getattr(self, "_prefetchGeneration", 0)) + 1
+                pending = getattr(self, "_prefetchQueue", None)
+                if pending is not None:
+                    pending.clear()
+            activeCancel = getattr(self, "_activePrefetchCancel", None)
+            if activeCancel is not None:
+                activeCancel.set()
+            if notify:
+                cond.notify_all()
+
+    def _drop_queued_prefetch_key(self, cacheKey: tuple[Any, ...]) -> None:
+        cond = getattr(self, "_prefetchCondition", None)
+        if cond is None:
+            return
+        with cond:
+            pending = getattr(self, "_prefetchQueue", None)
+            if not pending:
+                return
+            remaining = [item for item in pending if item.get("cacheKey") != cacheKey]
+            if len(remaining) != len(pending):
+                pending.clear()
+                pending.extend(remaining)
+
+    def _wait_for_matching_prefetch(
+        self,
+        cacheKey: tuple[Any, ...],
+        cancelEvent: threading.Event,
+    ) -> bool:
+        cond = getattr(self, "_prefetchCondition", None)
+        if cond is None:
+            return False
+        with cond:
+            if getattr(self, "_activePrefetchKey", None) != cacheKey:
+                return False
+            activeDone = getattr(self, "_activePrefetchDone", None)
+            activeCancel = getattr(self, "_activePrefetchCancel", None)
+        if activeDone is None:
+            return False
+        while not activeDone.wait(timeout=0.02):
+            if cancelEvent.is_set() or self._is_shutting_down():
+                if activeCancel is not None:
+                    activeCancel.set()
+                return False
+        return not cancelEvent.is_set() and not self._is_shutting_down()
+
+    @staticmethod
+    def _shorten_leading_silence_override(pauseMode: str, pauseShorteningMode: str) -> bool | None:
+        if pauseMode == _PAUSE_MODE_DO_NOT_SHORTEN and pauseShorteningMode == _PAUSE_MODE_SHORTEN_END_ONLY:
+            return False
+        return None
+
+    @staticmethod
+    def _flush_shortener_end(silenceShortener: Any, pauseShorteningMode: str) -> bytes:
+        if pauseShorteningMode == _PAUSE_MODE_DO_NOT_SHORTEN:
+            return bytes(silenceShortener.flush_boundary(shortenPause=False))
+        return bytes(silenceShortener.finish())
+
+    def _store_group_cache_if_complete(
+        self,
+        cacheKey: tuple[Any, ...] | None,
+        audio: bytes,
+        *,
+        speechComplete: bool,
+        noiseFloor: int,
+        checkpoints: Sequence[tuple[int, int]],
+        expectedEpoch: int,
+        chars: int,
+        logAction: str,
+        debugEnabled: bool | None = None,
+    ) -> bool:
+        if (
+            cacheKey is None
+            or not speechComplete
+            or len(audio) < 64
+            or not _pcm_has_audible_sample(audio, noiseFloor=noiseFloor)
+        ):
+            return False
+        stored = self._put_cached_audio(
+            cacheKey,
+            audio,
+            checkpoints=tuple(checkpoints) if checkpoints else None,
+            expectedEpoch=expectedEpoch,
+        )
+        if stored and (_is_debug_for_synth_driver() if debugEnabled is None else debugEnabled):
+            log.debug(
+                "Google TTS short audio %s: kind=group, chars=%d, bytes=%d.",
+                logAction,
+                chars,
+                len(audio),
+            )
+        return stored
+
+    def _acquire_bridge_for_live_speech(
+        self,
+        cancelEvent: threading.Event,
+        cacheKey: tuple[Any, ...] | None = None,
+    ) -> bool:
+        if cancelEvent.is_set() or self._is_shutting_down():
+            return False
+        cond, pending = self._prefetch_state()
+        with cond:
+            self._liveBridgeSpeaking = True
+            self._liveSpeakingCacheKey = cacheKey
+            if cacheKey is not None and pending:
+                remaining = [item for item in pending if item.get("cacheKey") != cacheKey]
+                if len(remaining) != len(pending):
+                    pending.clear()
+                    pending.extend(remaining)
+            activeCancel = getattr(self, "_activePrefetchCancel", None)
+            activeDone = getattr(self, "_activePrefetchDone", None)
+            if activeCancel is not None:
+                activeCancel.set()
+        if activeDone is not None:
+            deadline = time.monotonic() + _PREFETCH_CANCEL_WAIT_SECONDS
+            while not activeDone.wait(timeout=0.01):
+                if cancelEvent.is_set() or self._is_shutting_down():
+                    self._release_bridge_from_live_speech(clearLiveCacheKey=True)
+                    return False
+                if time.monotonic() >= deadline:
+                    break
+        if cancelEvent.is_set() or self._is_shutting_down():
+            self._release_bridge_from_live_speech(clearLiveCacheKey=True)
+            return False
+        return True
+
+    def _release_bridge_from_live_speech(self, *, clearLiveCacheKey: bool = False) -> None:
+        cond = getattr(self, "_prefetchCondition", None)
+        if cond is None:
+            return
+        with cond:
+            self._liveBridgeSpeaking = False
+            if clearLiveCacheKey:
+                self._liveSpeakingCacheKey = None
+            cond.notify_all()
+
+    def _clear_live_speaking_cache_key(self, cacheKey: tuple[Any, ...] | None) -> None:
+        cond = getattr(self, "_prefetchCondition", None)
+        if cond is None:
+            return
+        with cond:
+            if getattr(self, "_liveSpeakingCacheKey", None) == cacheKey:
+                self._liveSpeakingCacheKey = None
+
+    def _register_speech_queued_hook(self) -> None:
+        self._unregister_speech_queued_hook()
+        if self._is_shutting_down():
+            return
+        extensionsMod = sys.modules.get("speech.extensions")
+        if extensionsMod is None:
+            with suppress(Exception):
+                from speech import extensions as extensionsMod
+        preSpeechQueued = getattr(extensionsMod, "pre_speechQueued", None) if extensionsMod is not None else None
+        registerFn = getattr(preSpeechQueued, "register", None)
+        if preSpeechQueued is not None and callable(registerFn):
+            handler = self._on_speech_queued
+            try:
+                registerFn(handler)
+            except Exception:
+                log.debugWarning("Could not register Google TTS pre_speechQueued hook.", exc_info=True)
+            else:
+                self._speechQueuedHandler = handler
+                self._speechQueuedExtension = preSpeechQueued
+                return
+        # Fallback for NVDA 2024.1-2024.4 where speech.extensions.pre_speechQueued is absent.
+        speechMod = sys.modules.get("speech.speech")
+        if speechMod is None:
+            with suppress(Exception):
+                from speech import speech as speechMod
+        speechPkg = sys.modules.get("speech")
+        speechManager = (getattr(speechMod, "_manager", None) if speechMod is not None else None) or (
+            getattr(speechPkg, "_manager", None) if speechPkg is not None else None
+        )
+        originalSpeak = getattr(speechManager, "speak", None) if speechManager is not None else None
+        if speechManager is None or not callable(originalSpeak):
+            return
+        hadInstanceAttr = "speak" in getattr(speechManager, "__dict__", {})
+        patchActive = [True]
+        driverRef: list[SynthDriver | None] = [self]
+
+        @functools.wraps(originalSpeak)
+        def wrapped_manager_speak(*args: Any, **kwargs: Any) -> Any:
+            driver = driverRef[0]
+            if patchActive[0] and driver is not None:
+                speechSequence = kwargs.get("speechSequence", args[0] if args else None)
+                priority = kwargs.get("priority", args[1] if len(args) > 1 else 0)
+                try:
+                    driver._on_speech_queued(speechSequence=speechSequence, priority=priority)
+                except Exception:
+                    log.debug("Google TTS queued-speech prefetch hook ignored error.", exc_info=True)
+            return originalSpeak(*args, **kwargs)
+
+        try:
+            speechManager.speak = wrapped_manager_speak
+        except Exception:
+            log.debugWarning("Could not attach Google TTS SpeechManager.speak fallback hook.", exc_info=True)
+            return
+        self._speechManagerFallbackPatch = (
+            speechManager,
+            originalSpeak,
+            wrapped_manager_speak,
+            patchActive,
+            hadInstanceAttr,
+            driverRef,
+        )
+
+    def _unregister_speech_queued_hook(self) -> None:
+        ext = getattr(self, "_speechQueuedExtension", None)
+        handler = getattr(self, "_speechQueuedHandler", None)
+        self._speechQueuedExtension = None
+        self._speechQueuedHandler = None
+        if ext is not None and handler is not None:
+            unregisterFn = getattr(ext, "unregister", None)
+            if callable(unregisterFn):
+                with suppress(Exception):
+                    unregisterFn(handler)
+        patch = getattr(self, "_speechManagerFallbackPatch", None)
+        self._speechManagerFallbackPatch = None
+        if patch is not None:
+            speechManager, originalSpeak, wrapper, patchActive, hadInstanceAttr, driverRef = patch
+            patchActive[0] = False
+            driverRef[0] = None
+            with suppress(Exception):
+                if getattr(speechManager, "speak", None) is wrapper:
+                    if hadInstanceAttr:
+                        speechManager.speak = originalSpeak
+                    else:
+                        delattr(speechManager, "speak")
+
+    def _on_speech_queued(
+        self,
+        speechSequence: Sequence[Any] | None = None,
+        priority: Any = 0,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> None:
+        if self._is_shutting_down() or getattr(self, "_isPaused", False) or not speechSequence:
+            return
+        try:
+            priorityVal = int(priority)
+        except (TypeError, ValueError):
+            priorityVal = 0
+        # Spri.NOW (2) interrupts current speech immediately; do not prefetch it.
+        if priorityVal >= 2:
+            return
+        try:
+            items = list(speechSequence)
+        except TypeError:
+            return
+        if not items:
+            return
+        (
+            endUtteranceCls,
+            profileTriggerCls,
+            baseCallbackCls,
+            cancellableCls,
+            suppressNormCls,
+        ) = _speech_command_types()
+        speechActive = self._is_speech_active()
+        # When idle, utterance 0 is about to be pushed synchronously to speak(),
+        # so only prefetch utterance 1 after a real EndUtteranceCommand boundary.
+        if not speechActive and endUtteranceCls is None:
+            return
+        targetUtteranceIndex = 0 if speechActive else 1
+        shouldSwitchVoiceFn = _speech_manager_should_switch_voice()
+        allowLangChange = True if shouldSwitchVoiceFn is None else bool(shouldSwitchVoiceFn())
+        currentUtteranceIndex = 0
+        hasCurrentUtteranceContent = False
+        activeParams: dict[type[Any], Any] = {}
+        replayedParams: list[Any] = []
+        cleanedSeq: list[Any] = []
+        cancellables: list[Any] = []
+        rawTextChars = 0
+        paramCommandTypes = (
+            CharacterModeCommand,
+            LangChangeCommand,
+            language_detector.GoogleTtsProfileLangCommand,
+            RateCommand,
+            PitchCommand,
+            VolumeCommand,
+        )
+        for item in items:
+            if profileTriggerCls is not None and isinstance(item, profileTriggerCls):
+                return
+            if endUtteranceCls is not None and isinstance(item, endUtteranceCls):
+                if not hasCurrentUtteranceContent:
+                    continue
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    break
+                currentUtteranceIndex += 1
+                hasCurrentUtteranceContent = False
+                replayedParams = list(activeParams.values())
+                continue
+            if suppressNormCls is not None and isinstance(item, suppressNormCls):
+                continue
+            if cancellableCls is not None and isinstance(item, cancellableCls):
+                hasCurrentUtteranceContent = True
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    if _is_cancellable_command_cancelled(item):
+                        return
+                    cancellables.append(item)
+                continue
+            if baseCallbackCls is not None and isinstance(item, baseCallbackCls):
+                hasCurrentUtteranceContent = True
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    cleanedSeq.append(IndexCommand(0))
+                continue
+            if isinstance(item, paramCommandTypes):
+                if isinstance(item, LangChangeCommand) and not allowLangChange:
+                    continue
+                hasCurrentUtteranceContent = True
+                if _is_default_synth_param(item):
+                    activeParams.pop(type(item), None)
+                else:
+                    activeParams[type(item)] = item
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    cleanedSeq.append(item)
+                continue
+            if isinstance(item, str):
+                hasCurrentUtteranceContent = True
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    rawTextChars += len(item)
+                    if rawTextChars > _PREFETCH_MAX_CHARS * 2:
+                        return
+                    cleanedSeq.append(item)
+                continue
+            if isinstance(item, PhonemeCommand):
+                hasCurrentUtteranceContent = True
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    if item.text:
+                        rawTextChars += len(item.text)
+                        if rawTextChars > _PREFETCH_MAX_CHARS * 2:
+                            return
+                    cleanedSeq.append(item)
+                continue
+            if isinstance(item, (BreakCommand, IndexCommand)):
+                hasCurrentUtteranceContent = True
+                if currentUtteranceIndex == targetUtteranceIndex:
+                    cleanedSeq.append(item)
+                continue
+            hasCurrentUtteranceContent = True
+        if currentUtteranceIndex < targetUtteranceIndex or rawTextChars <= 0:
+            return
+        if replayedParams:
+            cleanedSeq = [*replayedParams, *cleanedSeq]
+        candidate: dict[str, Any] = {
+            "sequence": cleanedSeq,
+            "cancellables": cancellables,
+            "voice": self._current_speaker_id(),
+            "rate": self._rate,
+            "rateBoost": self._rateBoost,
+            "pitch": self._pitch,
+            "volume": self._volume,
+            "pauseMode": self._pauseMode,
+            "cacheEpoch": self._cache_epoch(),
+            "enqueuedAt": time.monotonic(),
+            "cacheKey": None,
+        }
+        cond, pending = self._prefetch_state()
+        with cond:
+            if self._is_shutting_down():
+                return
+            if priorityVal == 1:
+                pending.appendleft(candidate)
+                while len(pending) > _PREFETCH_MAX_QUEUED:
+                    pending.pop()
+            elif len(pending) < _PREFETCH_MAX_QUEUED:
+                pending.append(candidate)
+            else:
+                return
+            prefetchThread = getattr(self, "_prefetchThread", None)
+            if prefetchThread is None or not prefetchThread.is_alive():
+                prefetchThread = threading.Thread(
+                    name="googleTtsForNvda.prefetch",
+                    target=self._prefetch_loop,
+                    daemon=True,
+                )
+                self._prefetchThread = prefetchThread
+                try:
+                    prefetchThread.start()
+                except Exception:
+                    self._prefetchThread = None
+                    log.debug("Could not start Google TTS prefetch thread.", exc_info=True)
+                    return
+            cond.notify_all()
+
+    def _resolve_prefetch_chunk(
+        self,
+        candidate: dict[str, Any],
+    ) -> tuple[str, dict[str, Any], str, bool | None, bool, tuple[Any, ...]] | None:
+        if any(_is_cancellable_command_cancelled(cmd) for cmd in candidate.get("cancellables") or ()):
+            return None
+        if time.monotonic() - float(candidate.get("enqueuedAt", 0.0)) > _PREFETCH_STALE_SECONDS:
+            return None
+        if self._cache_epoch() != candidate.get("cacheEpoch"):
+            return None
+        pauseMode = str(candidate["pauseMode"])
+        dummyCancel = threading.Event()
+        for kind, payload in self._iter_speech_chunks(
+            candidate["sequence"],
+            candidate["voice"],
+            candidate["rate"],
+            candidate["rateBoost"],
+            candidate["pitch"],
+            candidate["volume"],
+            pauseMode,
+            dummyCancel,
+        ):
+            if kind != "text":
+                continue
+            text, options, indexes, hiddenSegments, pauseShorteningMode = payload
+            text = _normalize_mathematical_alphanumeric(text)
+            if not text or len(text) > _PREFETCH_MAX_CHARS or hiddenSegments:
+                return None
+            shortenLeadingSilence = self._shorten_leading_silence_override(pauseMode, pauseShorteningMode)
+            cacheKey = self._short_cache_key(
+                text,
+                options,
+                None,
+                pauseShorteningMode,
+                shortenLeadingSilence=shortenLeadingSilence,
+            )
+            if cacheKey is None or self._has_cached_audio(cacheKey):
+                return None
+            hasInternalIndexes = any(0 < charOffset < len(text) for _index, charOffset in (indexes or ()))
+            return (text, options, pauseShorteningMode, shortenLeadingSilence, hasInternalIndexes, cacheKey)
+        return None
+
+    def _prefetch_single_group(
+        self,
+        text: str,
+        options: dict[str, Any],
+        pauseShorteningMode: str,
+        shortenLeadingSilence: bool | None,
+        hasInternalIndexes: bool,
+        cacheKey: tuple[Any, ...],
+        startCacheEpoch: int,
+        prefetchCancel: threading.Event,
+    ) -> None:
+        isConnected = getattr(self._bridge, "is_connected", None)
+        if callable(isConnected) and not isConnected():
+            return
+        (
+            effectiveShortenerMode,
+            noiseFloor,
+            _segmentHasInternalPunct,
+            needPunctuationMarks,
+            silenceShortener,
+        ) = self._build_shortener_context(
+            options,
+            pauseShorteningMode,
+            [text],
+            cachedSegmentCount=0,
+            trimInitialLeadingSilence=False,
+            shortenLeadingSilence=shortenLeadingSilence,
+        )
+        audioParts: list[bytes] = []
+        rawSamplesReceived = 0
+        postShortenBytesFed = 0
+        prevMarkCharOffset: int | None = None
+        prevMarkSampleOffset: int | None = None
+        checkpointTracker = _CheckpointTracker(enabled=True)
+
+        def push_processed(pcm: bytes) -> None:
+            nonlocal postShortenBytesFed
+            if pcm:
+                audioParts.append(pcm)
+                postShortenBytesFed += len(pcm)
+
+        def on_audio(payload: bytes) -> None:
+            nonlocal rawSamplesReceived
+            if prefetchCancel.is_set() or self._is_shutting_down():
+                return
+            payloadLen = len(payload) - (len(payload) % 2)
+            if payloadLen <= 0:
+                return
+            chunkStart = rawSamplesReceived
+            chunkSamples = payloadLen // 2
+            chunkEnd = chunkStart + chunkSamples
+            rawSamplesReceived = chunkEnd
+            if checkpointTracker.next_due_sample(chunkEnd) is None:
+                processed = (
+                    silenceShortener.feed(payload[:payloadLen])
+                    if silenceShortener is not None
+                    else payload[:payloadLen]
+                )
+                push_processed(processed)
+                return
+            offsetInChunkBytes = 0
+            while (boundarySample := checkpointTracker.next_due_sample(chunkEnd)) is not None:
+                splitSample = max(chunkStart, min(chunkEnd, boundarySample))
+                splitByte = (splitSample - chunkStart) * 2
+                subPayload = payload[offsetInChunkBytes:splitByte]
+                offsetInChunkBytes = splitByte
+                processed = (
+                    silenceShortener.feed(subPayload) if (silenceShortener is not None and subPayload) else subPayload
+                )
+                push_processed(processed)
+                checkpointTracker.advance_up_to(boundarySample, postShortenBytesFed)
+            if offsetInChunkBytes < payloadLen:
+                tailPayload = payload[offsetInChunkBytes:payloadLen]
+                processed = silenceShortener.feed(tailPayload) if silenceShortener is not None else tailPayload
+                push_processed(processed)
+
+        def on_mark(charOffset: int, sampleOffset: int | None = None) -> None:
+            nonlocal prevMarkCharOffset, prevMarkSampleOffset
+            if prefetchCancel.is_set() or self._is_shutting_down() or sampleOffset is None:
+                return
+            clampedOffset = max(0, min(len(text), charOffset))
+            clampedSample = max(0, int(sampleOffset))
+            if silenceShortener is not None and effectiveShortenerMode == _PAUSE_MODE_SHORTEN_ALL:
+                prevMarkCharOffset, prevMarkSampleOffset = self._record_shortener_timepoint(
+                    silenceShortener,
+                    text,
+                    clampedOffset,
+                    clampedSample,
+                    prevMarkCharOffset,
+                    prevMarkSampleOffset,
+                )
+            checkpointTracker.note_mark(clampedOffset, clampedSample, rawSamplesReceived, postShortenBytesFed)
+
+        needMarks = needPunctuationMarks or hasInternalIndexes
+        speechResult = _call_compat(
+            self._bridge.speak,
+            text,
+            options,
+            on_audio,
+            prefetchCancel,
+            onMark=on_mark if needMarks else None,
+            allowReconnect=False,
+        )
+        if prefetchCancel.is_set() or self._is_shutting_down():
+            return
+        if silenceShortener is not None:
+            push_processed(self._flush_shortener_end(silenceShortener, pauseShorteningMode))
+        checkpointTracker.advance_up_to(rawSamplesReceived + 10**9, postShortenBytesFed)
+        audio = b"".join(audioParts)
+        self._store_group_cache_if_complete(
+            cacheKey,
+            audio,
+            speechComplete=is_complete_speech_result(speechResult, expectedSegmentEnds=0),
+            noiseFloor=noiseFloor,
+            checkpoints=checkpointTracker.checkpoints,
+            expectedEpoch=startCacheEpoch,
+            chars=len(text),
+            logAction="prefetched",
+        )
+
+    def _prefetch_loop(self) -> None:
+        cond, pending = self._prefetch_state()
+        while not self._is_shutting_down():
+            with cond:
+                while (
+                    not pending or getattr(self, "_liveBridgeSpeaking", False) or getattr(self, "_isPaused", False)
+                ) and not self._is_shutting_down():
+                    cond.wait(timeout=0.5)
+                if self._is_shutting_down():
+                    return
+                candidate = pending.popleft()
+                popGeneration = int(getattr(self, "_prefetchGeneration", 0))
+            if self._has_queued_speech():
+                with cond:
+                    if (
+                        not self._is_shutting_down()
+                        and int(getattr(self, "_prefetchGeneration", 0)) == popGeneration
+                        and len(pending) < _PREFETCH_MAX_QUEUED
+                    ):
+                        pending.appendleft(candidate)
+                    cond.wait(timeout=0.05)
+                continue
+            try:
+                resolved = self._resolve_prefetch_chunk(candidate)
+            except Exception:
+                log.debug("Google TTS prefetch candidate resolution failed.", exc_info=True)
+                continue
+            if resolved is None:
+                continue
+            text, options, pauseShorteningMode, shortenLeadingSilence, hasInternalIndexes, cacheKey = resolved
+            startCacheEpoch = int(candidate.get("cacheEpoch", self._cache_epoch()))
+            prefetchCancel = threading.Event()
+            prefetchDone = threading.Event()
+            with cond:
+                if self._is_shutting_down() or int(getattr(self, "_prefetchGeneration", 0)) != popGeneration:
+                    continue
+                if getattr(self, "_liveSpeakingCacheKey", None) == cacheKey:
+                    continue
+                if getattr(self, "_liveBridgeSpeaking", False) or getattr(self, "_isPaused", False):
+                    if len(pending) < _PREFETCH_MAX_QUEUED:
+                        candidate["cacheKey"] = cacheKey
+                        pending.appendleft(candidate)
+                    continue
+                self._activePrefetchKey = cacheKey
+                self._activePrefetchCancel = prefetchCancel
+                self._activePrefetchDone = prefetchDone
+            try:
+                if (
+                    self._cache_epoch() == startCacheEpoch
+                    and not self._has_cached_audio(cacheKey)
+                    and not any(_is_cancellable_command_cancelled(cmd) for cmd in candidate.get("cancellables") or ())
+                ):
+                    self._prefetch_single_group(
+                        text,
+                        options,
+                        pauseShorteningMode,
+                        shortenLeadingSilence,
+                        hasInternalIndexes,
+                        cacheKey,
+                        startCacheEpoch,
+                        prefetchCancel,
+                    )
+            except CdpCancelled:
+                if _is_debug_for_synth_driver():
+                    log.debug("Google TTS short audio prefetch cancelled: chars=%d.", len(text))
+            except Exception:
+                log.debug("Google TTS short audio prefetch skipped after error.", exc_info=True)
+            finally:
+                with cond:
+                    if getattr(self, "_activePrefetchDone", None) is prefetchDone:
+                        self._activePrefetchKey = None
+                        self._activePrefetchCancel = None
+                        self._activePrefetchDone = None
+                    prefetchDone.set()
+                    cond.notify_all()
 
     def _feed_silence(self, milliseconds: int) -> None:
         if milliseconds <= 0 or self._is_shutting_down() or self._active_cancel_set():
@@ -2744,17 +3615,19 @@ class SynthDriver(synthDriverHandler.SynthDriver):
         fallbackPitch: int,
         fallbackVolume: int,
     ) -> dict[str, Any]:
-        profile = self._auto_language_profile_for_language(language)
-        voice = str(profile.get("voice") or "")
-        if not self._voice_matches_language(voice, language):
-            voice = self._voice_for_language(language, fallbackVoice)
-        return self._speech_profile(
-            voice,
-            self._profile_int(profile.get("rate"), fallbackRate),
-            self._profile_bool(profile.get("rateBoost"), fallbackRateBoost),
-            self._profile_int(profile.get("pitch"), fallbackPitch),
-            self._profile_int(profile.get("volume"), fallbackVolume),
-        )
+        with self._catalog_lock():
+            return standby._auto_language_profile(
+                self.catalog,
+                language,
+                fallbackVoice,
+                fallbackRate,
+                fallbackRateBoost,
+                fallbackPitch,
+                fallbackVolume,
+                speakersByLanguage=self._speakersByLanguage,
+                availableLanguages=self.availableLanguages,
+                defaultVoice=self._current_speaker_id(),
+            )
 
     def _voice_matches_language(self, voice: str, language: str | None) -> bool:
         with self._catalog_lock():
@@ -2775,17 +3648,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
     def _auto_language_detection_enabled(self) -> bool:
         return standby._auto_language_detection_enabled()
 
-    def _auto_language_profiles(self) -> dict[str, dict[str, Any]]:
-        return standby._auto_language_profiles()
-
     def _auto_language_profile_for_language(self, language: str | None) -> dict[str, Any]:
         return standby._auto_language_profile_for_language(language)
-
-    def _profile_int(self, value: Any, default: int, minimum: int = 0, maximum: int = 100) -> int:
-        return audio_math.clamp_int(value, default, minimum, maximum)
-
-    def _profile_bool(self, value: Any, default: bool = False) -> bool:
-        return audio_math.coerce_bool(value, default)
 
     def _auto_language_candidates(self) -> list[str]:
         return standby._select_auto_language_candidates(self.availableLanguages)
@@ -2865,9 +3729,6 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 rateBoostVal,
             )
 
-    def _uses_protected_engine_rate(self, packageId: str) -> bool:
-        return audio_math.uses_protected_engine_rate(packageId)
-
     def _voice_for_language(self, lang: str | None, fallbackVoice: str) -> str:
         with self._catalog_lock():
             return standby._voice_for_language(
@@ -2879,29 +3740,8 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 defaultVoice=self._current_speaker_id(),
             )
 
-    def _speaker_for_voice_or_language(self, value: str | None) -> str:
-        with self._catalog_lock():
-            return standby._speaker_for_voice_or_language(
-                self.catalog,
-                value,
-                speakersByLanguage=self._speakersByLanguage,
-                defaultVoice=self._current_speaker_id(),
-            )
-
-    def _normalize_language(self, lang: str | None) -> str:
-        return language_utils.normalize_language(lang)
-
     def _language_match_keys(self, language: str | None) -> set[str]:
         return language_detector.language_match_keys(language)
-
-    def _language_matches(self, left: str | None, right: str | None) -> bool:
-        return language_detector.language_matches(left, right)
-
-    def _rate_to_chrome(self, value: int, rateBoost: bool | None = None) -> float:
-        return audio_math.rate_to_chrome(value, bool(self._rateBoost if rateBoost is None else rateBoost))
-
-    def _pitch_to_chrome(self, pitch: int) -> float:
-        return audio_math.pitch_to_chrome(pitch)
 
     def _get_voice(self) -> str:
         return self.__voice
@@ -3004,10 +3844,6 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 logLabel="preload",
             )
 
-    def _voice_id_for_package(self, packageId: str, preferredSpeaker: str | None = None) -> str:
-        with self._catalog_lock():
-            return standby._voice_id_for_package(self.catalog, self._speakersByPackage, packageId, preferredSpeaker)
-
     def _warmup_options_for_voice_ids(self, voiceIds: list[str]) -> list[dict[str, Any]]:
         return standby._warmup_options_for_voice_ids(
             voiceIds,
@@ -3089,7 +3925,13 @@ class SynthDriver(synthDriverHandler.SynthDriver):
             thread = threading.Thread(name="googleTtsForNvda.preload", target=warm, daemon=True)
             warmupThreads.add(thread)
             self._warmupThread = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                warmupThreads.discard(thread)
+                if getattr(self, "_warmupThread", None) is thread:
+                    self._warmupThread = None
+                raise
 
     def _get_language(self) -> str:
         with self._catalog_lock():
@@ -3103,9 +3945,6 @@ class SynthDriver(synthDriverHandler.SynthDriver):
                 if preferredLanguage:
                     return language_utils.resolve_nvda_locale(preferredLanguage)
         return language_utils.resolve_nvda_locale(currentVoice)
-
-    def _nvda_locale_exists(self, locale: str) -> bool:
-        return language_utils.nvda_locale_exists(locale)
 
     def _get_rate(self) -> int:
         return self._rate

@@ -40,6 +40,23 @@ REQUIRED_ENGINE_FILES = (
 # The bundled engine either omits required runtime classes (locomel) or ships EdgeTPU-only
 # primary models (darwinnrio) whose redundant packages would fall back to smaller CPU variants.
 UNSUPPORTED_ENGINE_PACKAGE_ID_PARTS = ("locomel", "darwinnrio")
+_INVALID_PACKAGE_ID_CHARS_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_WINDOWS_RESERVED_PACKAGE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+
+
+def _is_valid_package_id(packageId: str) -> bool:
+    if (
+        not packageId
+        or packageId in (".", "..")
+        or packageId.startswith(".")
+        or packageId.endswith(".")
+        or ".." in packageId
+        or _INVALID_PACKAGE_ID_CHARS_RE.search(packageId)
+    ):
+        return False
+    return packageId.split(".", 1)[0].upper() not in _WINDOWS_RESERVED_PACKAGE_NAMES
 
 
 class EngineLibraryError(RuntimeError):
@@ -78,10 +95,6 @@ class VoicePackage:
     @property
     def language(self) -> str:
         return package_id_to_language(self.id)
-
-    @property
-    def displayName(self) -> str:
-        return f"{self.language} ({len(self.speakers)} voices)"
 
 
 @dataclass(frozen=True)
@@ -217,14 +230,7 @@ class VoiceCatalog:
             if not isinstance(item, dict):
                 continue
             packageId = _safe_str(item.get("id")).strip()
-            if (
-                not packageId
-                or packageId == "."
-                or "/" in packageId
-                or "\\" in packageId
-                or "\x00" in packageId
-                or ".." in packageId
-            ):
+            if not _is_valid_package_id(packageId):
                 _raise_invalid_catalog(
                     path,
                     f"WASM TTS Engine voice catalog contains an invalid package id: {packageId!r}",

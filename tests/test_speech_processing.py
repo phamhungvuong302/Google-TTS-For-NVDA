@@ -1363,6 +1363,35 @@ class InterpolateByteOffsetTests(unittest.TestCase):
             _samples(s_cont.feed(pcm_cont) + s_cont.finish()),
         )
 
+        # +-5ms jitter tolerance boundary: +4ms past window end still shortens, +6ms is preserved.
+        pcm_tol = _pcm(*([1200] * 124), *([0] * 80), *([1400] * 10))
+        s_inside = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        s_inside.note_punctuation_window(100, 120, requireMinTrigger=False)
+        self.assertEqual(
+            (*([1200] * 124), *([0] * 10), *([1400] * 10)),
+            _samples(s_inside.feed(pcm_tol) + s_inside.finish()),
+        )
+
+        pcm_outside = _pcm(*([1200] * 126), *([0] * 80), *([1400] * 10))
+        s_outside = self.processing.create_pcm_silence_shortener(
+            self.processing.PAUSE_MODE_SHORTEN_ALL,
+            1000,
+            keepSilenceMs=10,
+            minPauseTriggerMs=45,
+            punctuationGuided=True,
+        )
+        s_outside.note_punctuation_window(100, 120, requireMinTrigger=False)
+        self.assertEqual(
+            (*([1200] * 126), *([0] * 80), *([1400] * 10)),
+            _samples(s_outside.feed(pcm_outside) + s_outside.finish()),
+        )
+
     def test_quoted_paren_ending_and_leading_paren_internal_punctuation(self) -> None:
         seg = self.processing.DEFAULT_TEXT_SEGMENTER
         self.assertTrue(seg.ends_with_pause_punctuation('He said "Downloads (5)"'))

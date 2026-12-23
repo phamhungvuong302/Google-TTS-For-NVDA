@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import ssl
+import sys
 import threading
 import urllib.error
 from collections import Counter
@@ -153,7 +154,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         onItemCheckChanged: Callable[[wx.ListEvent], None],
         actionLabel: str,
         onAction: Callable[[wx.CommandEvent], None],
-    ) -> tuple[wx.StaticText, wx.Choice, wx.CheckBox, wx.ListCtrl, wx.Button]:
+    ) -> tuple[wx.Choice, wx.CheckBox, wx.ListCtrl, wx.Button]:
         sizer = wx.BoxSizer(wx.VERTICAL)
         panel.SetSizer(sizer)
 
@@ -181,11 +182,10 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         actionButton.Bind(wx.EVT_BUTTON, onAction)
         buttonRow.Add(actionButton)
         sizer.Add(buttonRow, 0, wx.EXPAND | wx.ALL, 8)
-        return filterLabel, languageCombo, selectAllCheck, listCtrl, actionButton
+        return languageCombo, selectAllCheck, listCtrl, actionButton
 
     def _build_installed_tab(self) -> None:
         (
-            self.installedFilterLabel,
             self.installedLanguageCombo,
             self.installedSelectAllCheck,
             self.installedList,
@@ -203,7 +203,6 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
 
     def _build_download_tab(self) -> None:
         (
-            self.downloadFilterLabel,
             self.downloadLanguageCombo,
             self.downloadSelectAllCheck,
             self.downloadList,
@@ -286,12 +285,15 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         stop_call_later(getattr(self, "_pendingRemoveTimer", None))
         self._pendingRemoveTimer = None
 
-    def refresh_lists(self, announce: bool = False) -> None:
-        self._clear_pending_remove()
+    def _reload_installed_package_caches(self) -> None:
         self._allInstalledPackages = voice_store.physically_installed_packages(self.catalog)
         self._allInstalledPackageIds = {pkg.id for pkg in self._allInstalledPackages}
         self._allUsableInstalledPackages = voice_store.usable_installed_packages(self._allInstalledPackages)
         self._allUsableInstalledPackageIds = {pkg.id for pkg in self._allUsableInstalledPackages}
+
+    def refresh_lists(self, announce: bool = False) -> None:
+        self._clear_pending_remove()
+        self._reload_installed_package_caches()
         self._allDownloadPackages = [pkg for pkg in self.catalog.packages if pkg.id not in self._allInstalledPackageIds]
         supportedDownloadCount = sum(1 for pkg in self._allDownloadPackages if is_package_supported_by_engine(pkg))
 
@@ -327,18 +329,9 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
 
     def show_download_tab(self) -> None:
         self.notebook.SetSelection(1)
-        self._focus_download_tab()
+        self._focus_active_page()
 
     def _focus_active_page(self) -> None:
-        if self.notebook.GetSelection() == 1:
-            self._focus_download_tab()
-        else:
-            self._focus_installed_tab()
-
-    def _focus_installed_tab(self) -> None:
-        self.notebook.SetFocus()
-
-    def _focus_download_tab(self) -> None:
         self.notebook.SetFocus()
 
     def _cycle_notebook_page(self, direction: int) -> bool:
@@ -426,7 +419,7 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         listCtrl.InsertItem(index, language_utils.get_language_display_name(package.language))
         listCtrl.SetItem(index, 1, package.id)
         listCtrl.SetItem(index, 2, self._speaker_names(package))
-        listCtrl.SetItem(index, 3, self._format_size(package.compressedSize))
+        listCtrl.SetItem(index, 3, format_size_mb(package.compressedSize))
         if status:
             statusText = status(package) if callable(status) else status
             listCtrl.SetItem(index, 4, statusText)
@@ -493,9 +486,6 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
     def _speaker_names(self, package: VoicePackage) -> str:
         names = [str(speaker.get("name") or speaker.get("speaker") or "") for speaker in package.speakers]
         return ", ".join(name for name in names if name)
-
-    def _format_size(self, size: int) -> str:
-        return format_size_mb(size)
 
     def _checked_packages(self, listCtrl: wx.ListCtrl, packages: list[VoicePackage]) -> list[VoicePackage]:
         if hasattr(listCtrl, "IsItemChecked"):
@@ -810,14 +800,29 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         except Exception:
             rawCandidates = ""
         parsedCandidates = language_utils.parse_language_codes(rawCandidates)
-        filteredCandidates = [
-            candidate
-            for candidate in parsedCandidates
-            if (
-                speakersByLanguage.get(candidate)
-                or speakersByNormalizedLanguage.get(language_utils.normalize_language(candidate))
-            )
-        ]
+        availableByKey = {
+            language_utils.normalize_language(lang): lang for lang in speakersByLanguage if speakersByLanguage[lang]
+        }
+        if profiles:
+            seenKeys: set[str] = set()
+            filteredCandidates = []
+            for rawLanguage, rawProfile in profiles.items():
+                if not isinstance(rawProfile, dict) or not audio_math.coerce_bool(rawProfile.get("enabled"), False):
+                    continue
+                langKey = language_utils.normalize_language(str(rawLanguage or ""))
+                matchedLang = availableByKey.get(langKey)
+                if matchedLang and langKey not in seenKeys:
+                    seenKeys.add(langKey)
+                    filteredCandidates.append(matchedLang)
+        else:
+            filteredCandidates = [
+                candidate
+                for candidate in parsedCandidates
+                if (
+                    speakersByLanguage.get(candidate)
+                    or speakersByNormalizedLanguage.get(language_utils.normalize_language(candidate))
+                )
+            ]
         try:
             preferred = language_utils.normalize_language_code(
                 str(section.get(browserBridge.CONFIG_AUTO_LANGUAGE_PREFERRED, "") or "")
@@ -1129,6 +1134,18 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                     failed.append((package.id, self._user_friendly_error_message(exc)))
             return {"succeeded": succeeded, "succeededIds": succeededIds, "failed": failed}
 
+        downloadSynced = False
+
+        def sync_after_download(result: dict[str, Any]) -> None:
+            nonlocal downloadSynced
+            if downloadSynced:
+                return
+            downloadSynced = True
+            if set(result.get("succeededIds", [])):
+                self._refresh_current_google_synth_catalog()
+                self._warm_current_google_synth_voice()
+                self._refresh_standby_google_synth_runtime()
+
         def done(result: Any | BaseException) -> None:
             if not self._begin_worker_done(result):
                 return
@@ -1159,14 +1176,16 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                     message=message,
                     packages=", ".join(package.id for package in requiredSucceededPackages),
                 )
-            if succeededIds:
-                self._refresh_current_google_synth_catalog()
-                self._warm_current_google_synth_voice()
-                self._refresh_standby_google_synth_runtime()
+            sync_after_download(result)
             self.set_status(message, 100, announce=True)
             self._focus_active_page()
 
-        self._run_worker(work, done, _("Downloading voice packages..."))
+        self._run_worker(
+            work,
+            done,
+            _("Downloading voice packages..."),
+            onClosingResult=sync_after_download,
+        )
 
     def on_remove_selected(self, evt: wx.CommandEvent) -> None:
         if getattr(self, "isBusy", False) or getattr(self, "_closing", False):
@@ -1257,22 +1276,34 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                     failed.append((package.id, self._user_friendly_error_message(exc)))
             return {"succeeded": succeeded, "failed": failed, "removedIds": removedIds}
 
+        removeSynced = False
+
+        def sync_after_remove(result: dict[str, Any], *, reloadInstalledCache: bool = False) -> str | None:
+            nonlocal removeSynced
+            if removeSynced:
+                return None
+            removeSynced = True
+            removedIds = set(result.get("removedIds", []))
+            if not removedIds:
+                return None
+            if reloadInstalledCache:
+                with contextlib.suppress(Exception):
+                    self._reload_installed_package_caches()
+            resetVoice = self._reset_configured_voice_if_removed(removedIds)
+            resetAutoProfiles = self._reset_auto_language_profile_variants_if_removed(removedIds)
+            self._refresh_current_google_synth_catalog(reloadSettingsAndRing=resetAutoProfiles)
+            if resetVoice:
+                self._apply_reset_voice_to_current_synth(resetVoice)
+            self._warm_current_google_synth_voice()
+            self._refresh_standby_google_synth_runtime()
+            return resetVoice
+
         def done(result: Any | BaseException) -> None:
             if not self._begin_worker_done(result):
                 return
             succeeded = result["succeeded"]
             failed = result["failed"]
-            removedIds = set(result.get("removedIds", []))
-            resetVoice = self._reset_configured_voice_if_removed(removedIds)
-            resetAutoProfiles = self._reset_auto_language_profile_variants_if_removed(removedIds)
-            if removedIds:
-                self._refresh_current_google_synth_catalog(reloadSettingsAndRing=resetAutoProfiles)
-            if resetVoice:
-                self._apply_reset_voice_to_current_synth(resetVoice)
-            if removedIds or resetAutoProfiles or resetVoice:
-                self._warm_current_google_synth_voice()
-            if removedIds:
-                self._refresh_standby_google_synth_runtime()
+            resetVoice = sync_after_remove(result)
             if failed:
                 message = _(
                     "Removed {succeeded} of {total} packages. Could not remove: {failList}. First error: {reason}"
@@ -1294,7 +1325,12 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
             self.set_status(message, 100, announce=True)
             self._focus_active_page()
 
-        self._run_worker(work, done, _("Removing voice packages..."))
+        self._run_worker(
+            work,
+            done,
+            _("Removing voice packages..."),
+            onClosingResult=lambda result: sync_after_remove(result, reloadInstalledCache=True),
+        )
 
     def on_open_folder(self, evt: wx.CommandEvent) -> None:
         try:
@@ -1308,6 +1344,8 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         work: Callable[[], Any],
         done: Callable[[Any | BaseException], None],
         busyMessage: str,
+        *,
+        onClosingResult: Callable[[Any], None] | None = None,
     ) -> None:
         if self.isBusy or self._closing:
             return
@@ -1321,11 +1359,17 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
         def safe_done(result: object) -> None:
             if self._closing or not window_is_alive(self):
                 self.isBusy = False
+                if onClosingResult is not None and not isinstance(result, BaseException):
+                    with contextlib.suppress(Exception):
+                        onClosingResult(result)
                 return
             try:
                 done(result)
             except RuntimeError:
                 self.isBusy = False
+                if onClosingResult is not None and not isinstance(result, BaseException):
+                    with contextlib.suppress(Exception):
+                        onClosingResult(result)
                 log.debug("Ignoring VoiceManagerDialog callback after dialog destruction.", exc_info=True)
 
         def run() -> None:
@@ -1333,10 +1377,27 @@ class VoiceManagerDialog(nvdaControls.DPIScaledDialog):
                 result = work()
             except Exception as exc:
                 result = exc
-            with contextlib.suppress(RuntimeError, AttributeError, AssertionError):
+            try:
                 wx.CallAfter(safe_done, result)
+            except (RuntimeError, AttributeError, AssertionError):
+                self.isBusy = False
+                if self._closing and onClosingResult is not None and not isinstance(result, BaseException):
+                    coreMod = sys.modules.get("core")
+                    if (
+                        not getattr(coreMod, "_hasShutdownBeenTriggered", False)
+                        and threading.current_thread() is threading.main_thread()
+                    ):
+                        with contextlib.suppress(Exception):
+                            onClosingResult(result)
 
-        threading.Thread(target=run, name="googleTtsForNvda.voiceManager", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="googleTtsForNvda.voiceManager", daemon=True).start()
+        except Exception:
+            self.isBusy = False
+            if not self._closing and window_is_alive(self):
+                with contextlib.suppress(RuntimeError):
+                    self._refresh_buttons()
+            raise
 
     def set_status(self, message: str, percent: int | None = None, announce: bool = False) -> None:
         if self._closing or not window_is_alive(self):

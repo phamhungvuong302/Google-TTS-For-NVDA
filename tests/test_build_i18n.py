@@ -68,7 +68,7 @@ class TranslationTemplateUpdateTests(unittest.TestCase):
                 result = build_i18n.main()
 
             self.assertEqual(0, result)
-            language_dirs_mock.assert_called_once_with(expected_selection, allow_create=True)
+            language_dirs_mock.assert_called_once_with(expected_selection, allow_create=True, create_dirs=False)
             self.assertEqual(2, update_mock.call_count)
 
     def test_update_menu_can_select_one_or_all_locales(self) -> None:
@@ -105,6 +105,7 @@ class TranslationTemplateUpdateTests(unittest.TestCase):
             original = """msgid ""
 msgstr ""
 "Language: uk\\n"
+"Content-Type: text/plain; charset=UTF-8\\n"
 "Last-Translator: Translator\\n"
 
 msgid "Keep"
@@ -161,7 +162,7 @@ msgstr ""
             messages_dir.mkdir(parents=True)
             po_path = messages_dir / "nvda.po"
             pot_path = root / "nvda.pot"
-            original = 'msgid ""\nmsgstr "Language: uk\\n"\n'
+            original = 'msgid ""\nmsgstr "Language: uk\\nContent-Type: text/plain; charset=UTF-8\\n"\n'
             po_path.write_text(original, encoding="utf-8")
             pot_path.write_text("template", encoding="utf-8")
             merged = """msgid ""
@@ -555,7 +556,7 @@ msgstr "Guessed translation"
         with temporary_doc_tree(
             build_i18n,
             lang="vi",
-            po_text='msgid ""\nmsgstr "Language: vi\\n"\n',
+            po_text='msgid ""\nmsgstr "Language: vi\\nContent-Type: text/plain; charset=UTF-8\\n"\n',
             patch_en_path=False,
             patch_addon_dir=False,
             patch_doc_pot=True,
@@ -646,6 +647,7 @@ msgstr "Obsolète"
                     None,
                     {"Hello": ["file.py:1"]},
                 )
+                self.assertEqual((0, 1, 0), (preserved, added, removed))
                 po_path = lang_dir / "LC_MESSAGES" / "nvda.po"
                 self.assertTrue(po_path.is_file())
                 self.assertIn("Language: ja", po_path.read_text(encoding="utf-8"))

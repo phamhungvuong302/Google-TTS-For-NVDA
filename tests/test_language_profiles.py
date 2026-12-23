@@ -1274,9 +1274,11 @@ class LanguageProfilesTests(unittest.TestCase):
 
         self.assertFalse(self.language_detector.language_matches("cmn-tw", "yue-hk"))
         self.assertTrue(self.language_detector.language_matches("cmn-tw", "zh-tw"))
-        redirected = self.language_detector.redirect_language("en-AU", {"en-GB", "en-US"})
-        self.assertIn(redirected, {"en-GB", "en-US"})
-        self.assertEqual(redirected, self.language_detector.redirect_language("en-AU", {"en-US", "en-GB"}))
+        # Explicit locale redirect (en-AU -> en-US) and deterministic root fallback (nl-SR -> nl-BE) across reversed order.
+        self.assertEqual("en-US", self.language_detector.redirect_language("en-AU", ["en-GB", "en-US"]))
+        self.assertEqual("en-US", self.language_detector.redirect_language("en-AU", ["en-US", "en-GB"]))
+        self.assertEqual("nl-BE", self.language_detector.redirect_language("nl-SR", ["nl-NL", "nl-BE"]))
+        self.assertEqual("nl-BE", self.language_detector.redirect_language("nl-SR", ["nl-BE", "nl-NL"]))
 
         detected_non_latin = self.language_detector.detect_language(
             "β",

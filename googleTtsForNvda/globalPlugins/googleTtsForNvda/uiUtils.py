@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import importlib
 import math
 import sys
 import webbrowser
@@ -180,16 +181,6 @@ def resize_read_only_text_for_content(
         return
 
 
-def bind_read_only_text_focus_announcement(
-    control: wx.TextCtrl,
-    minLines: int = 2,
-    maxLines: int = 6,
-    width: int | None = None,
-) -> None:
-    # Kept for existing call sites; focus now uses the normal read-only edit behavior.
-    resize_read_only_text_for_content(control, minLines=minLines, maxLines=maxLines, width=width)
-
-
 def format_size_mb(size: int) -> str:
     """Format bytes as megabytes with 1 decimal place."""
     if size <= 0:
@@ -266,7 +257,7 @@ def add_read_only_text_control(
     minLines: int = 2,
     maxLines: int = 5,
 ) -> wx.TextCtrl:
-    """Create a labeled multiline read-only wx.TextCtrl with focus announcement."""
+    """Create a labeled multiline read-only wx.TextCtrl sized to its content."""
     control = helper.addLabeledControl(
         label + ":",
         wx.TextCtrl,
@@ -274,7 +265,7 @@ def add_read_only_text_control(
         style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_WORDWRAP,
     )
     control.SetName(label)
-    bind_read_only_text_focus_announcement(control, minLines=minLines, maxLines=maxLines)
+    resize_read_only_text_for_content(control, minLines=minLines, maxLines=maxLines)
     return control
 
 
@@ -301,9 +292,6 @@ def popup_parent_context(preferredParent: wx.Window | None = None) -> Iterator[w
     finally:
         if wrapPopup:
             post_popup()
-
-
-_popup_parent_context = popup_parent_context
 
 
 def is_windows_store_nvda() -> bool:
@@ -363,17 +351,34 @@ def step_after_synth_switch(
     retry(attempts + 1)
 
 
+def _gui_submodule(guiMod: Any, name: str, *, preferSysModules: bool = False) -> Any:
+    fullName = f"gui.{name}"
+    if preferSysModules:
+        submod = _nvda_module(fullName)
+        if submod is not None:
+            return submod
+        submod = getattr(guiMod, name, None)
+        if submod is not None:
+            return submod
+    else:
+        submod = getattr(guiMod, name, None)
+        if submod is not None:
+            return submod
+        submod = _nvda_module(fullName)
+        if submod is not None:
+            return submod
+    with contextlib.suppress(Exception):
+        return importlib.import_module(fullName)
+    return None
+
+
 def is_modal_dialog_open() -> bool:
     """Return True when NVDA reports a blocking modal dialog or message box is open."""
     guiMod = _nvda_module("gui", _gui)
     if guiMod is None:
         return False
     try:
-        blockAction = getattr(guiMod, "blockAction", None)
-        if blockAction is None:
-            blockAction = _nvda_module("gui.blockAction")
-        if blockAction is None:
-            from gui import blockAction  # type: ignore[no-redef]
+        blockAction = _gui_submodule(guiMod, "blockAction")
         context = getattr(getattr(blockAction, "Context", None), "MODAL_DIALOG_OPEN", None)
         blockFn = getattr(context, "blockActionIf", None)
         if callable(blockFn):
@@ -381,11 +386,7 @@ def is_modal_dialog_open() -> bool:
     except Exception:
         pass
     try:
-        messageMod = getattr(guiMod, "message", None)
-        if messageMod is None:
-            messageMod = _nvda_module("gui.message")
-        if messageMod is None:
-            from gui import message as messageMod  # type: ignore[no-redef]
+        messageMod = _gui_submodule(guiMod, "message")
         isModalActive = getattr(messageMod, "isModalMessageBoxActive", None)
         if callable(isModalActive):
             return bool(isModalActive())
@@ -401,11 +402,7 @@ def notify_modal_dialog_blocked() -> None:
         uiMod = _nvda_module("ui", _ui)
         if guiMod is None or uiMod is None:
             return
-        blockAction = getattr(guiMod, "blockAction", None)
-        if blockAction is None:
-            blockAction = _nvda_module("gui.blockAction")
-        if blockAction is None:
-            from gui import blockAction  # type: ignore[no-redef]
+        blockAction = _gui_submodule(guiMod, "blockAction")
         context = getattr(getattr(blockAction, "Context", None), "MODAL_DIALOG_OPEN", None)
         message = getattr(context, "translatedMessage", None)
         if isinstance(message, str) and message:
@@ -416,19 +413,16 @@ def notify_modal_dialog_blocked() -> None:
 
 def display_dialog_as_modal(dialog: Any) -> int:
     """Show *dialog* modally via NVDA's gui.message.displayDialogAsModal when available."""
+    displayModal: Callable[[Any], Any] | None = None
     guiMod = _nvda_module("gui", _gui)
     if guiMod is not None:
-        try:
-            messageMod = _nvda_module("gui.message")
-            if messageMod is None:
-                messageMod = getattr(guiMod, "message", None)
-            if messageMod is None:
-                from gui import message as messageMod  # type: ignore[no-redef]
-            displayModal = getattr(messageMod, "displayDialogAsModal", None)
-            if callable(displayModal):
-                return int(displayModal(dialog))
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            messageMod = _gui_submodule(guiMod, "message", preferSysModules=True)
+            candidate = getattr(messageMod, "displayDialogAsModal", None)
+            if callable(candidate):
+                displayModal = candidate
+    if displayModal is not None:
+        return int(displayModal(dialog))
     return int(dialog.ShowModal())
 
 
@@ -557,7 +551,7 @@ def show_manual_web_url_dialog(
     """Display a modal dialog allowing the user to copy a URL that could not be opened automatically."""
     if is_secure_mode():
         return
-    with _popup_parent_context(parent) as parentWindow:
+    with popup_parent_context(parent) as parentWindow:
         guiHelperMod = _nvda_module("gui.guiHelper", _guiHelper)
         border = getattr(guiHelperMod, "BORDER_FOR_DIALOGS", 10)
         boxSizerHelperCls = getattr(guiHelperMod, "BoxSizerHelper", None)
@@ -605,7 +599,9 @@ def show_manual_web_url_dialog(
             closeButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_OK))
             display_dialog_as_modal(dialog)
         finally:
-            dialog.Destroy()
+            if window_is_alive(dialog):
+                with contextlib.suppress(RuntimeError):
+                    dialog.Destroy()
 
 
 def open_web_url(
@@ -675,7 +671,9 @@ def show_three_button_dialog(
             cancelButton.Bind(wx.EVT_BUTTON, lambda evt: dialog.EndModal(wx.ID_CANCEL))
             result = display_dialog_as_modal(dialog)
         finally:
-            dialog.Destroy()
+            if window_is_alive(dialog):
+                with contextlib.suppress(RuntimeError):
+                    dialog.Destroy()
     return result, parentWindow
 
 

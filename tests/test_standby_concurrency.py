@@ -18,6 +18,7 @@ from unittest import mock
 
 from tests.test_support import (
     DRIVER_DIR,
+    FailingThread,
     ensure_test_driver_package,
     is_lock_free_from_other_thread,
     load_driver_module,
@@ -283,6 +284,7 @@ class ClaimBridgeTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIsNone(mgr._bridge)
         self.assertEqual(1, fakeBridge.terminate_calls)
+        mgr.terminate()
 
     def test_claim_returns_none_when_shutdown(self) -> None:
         """claim_bridge returns None when shutdown is active."""
@@ -309,6 +311,7 @@ class ClaimBridgeTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIsNone(mgr._bridge)
         self.assertEqual(1, fakeBridge.terminate_calls)
+        mgr.terminate()
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +367,8 @@ class ReleaseSynthBridgeTests(unittest.TestCase):
         ):
             ok = mgr.release_synth_bridge(newBridge, emptyCatalog)
 
+        for cleanupThread in list(mgr._cleanupThreads):
+            cleanupThread.join(timeout=2.0)
         self.assertTrue(ok)
         self.assertEqual(1, oldBridge.terminate_calls)
         self.assertIs(newBridge, mgr._bridge)
@@ -582,16 +587,6 @@ class StandbyRefreshLockSafetyTests(unittest.TestCase):
                 if callable(self._cb):
                     self._cb("watched directory changed: voices")
 
-        class _DummyWorkerThread:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                self.started = False
-
-            def start(self) -> None:
-                self.started = True
-
-            def is_alive(self) -> bool:
-                return False
-
         mgr._worker = threading.current_thread()
         try:
             with (
@@ -659,6 +654,82 @@ class StandbyRefreshLockSafetyTests(unittest.TestCase):
         with mock.patch.object(standby, "_auto_language_profiles", return_value=profiles):
             self.assertEqual("yue-hk:s1", standby._auto_language_profile_for_language("zh-HK").get("voice"))
             self.assertEqual("cmn-tw:s1", standby._auto_language_profile_for_language("zh-TW").get("voice"))
+
+    def test_available_languages_uses_visible_sort_key_and_profile_accepts_explicit_maps(self) -> None:
+        """_available_languages sorts by visible display name and _auto_language_profile accepts explicit catalog args."""
+        standby, _ = _new_manager()
+        fakePkgA = SimpleNamespace(language="zz-ZZ", speakers=[SimpleNamespace(id="zz:1")])
+        fakePkgB = SimpleNamespace(language="aa-AA", speakers=[SimpleNamespace(id="aa:1")])
+        fakeCatalog = SimpleNamespace(
+            voices_by_language=lambda: {"zz-ZZ": fakePkgA.speakers, "aa-AA": fakePkgB.speakers}
+        )
+        with (
+            mock.patch.object(
+                standby.language_utils,
+                "get_language_display_name",
+                side_effect=lambda lang: "Alpha" if lang == "zz-ZZ" else "Zeta",
+            ),
+            mock.patch.object(
+                standby.language_utils, "visible_language_sort_key", side_effect=lambda name: (name.lower(),)
+            ),
+        ):
+            self.assertEqual(["zz-ZZ", "aa-AA"], standby._available_languages(fakeCatalog))
+
+        speakers_map = {"en-US": [SimpleNamespace(id="en:1")]}
+        fakeCatalog.speakers = [SimpleNamespace(id="en:1", language="en-US")]
+        fakeCatalog.speaker_by_id = lambda sid: SimpleNamespace(id="en:1", language="en-US") if sid == "en:1" else None
+        with mock.patch.object(
+            standby, "_auto_language_profiles", return_value={"en-us": {"rate": 72, "voice": "en:1"}}
+        ):
+            profile = standby._auto_language_profile(
+                fakeCatalog,
+                "en-US",
+                "en:1",
+                50,
+                False,
+                50,
+                100,
+                speakersByLanguage=speakers_map,
+                availableLanguages=["en-US"],
+                defaultVoice="en:1",
+            )
+        self.assertEqual("en:1", profile["voice"])
+        self.assertEqual(72, profile["rate"])
+
+    def test_thread_start_failures_and_keep_ready_toggle_off_do_not_leak(self) -> None:
+        """Failed thread starts clean up references and toggling keep-ready off disposes lingering bridges."""
+        standby, mgr = _new_manager()
+        fakeBridge = _FakeBridge()
+        fakeWatcher = mock.MagicMock()
+
+        # 1. _dispose_detached_async falls back inline if cleanupThread.start() fails.
+        with mock.patch.object(standby.threading, "Thread", FailingThread):
+            mgr._dispose_detached_async(fakeWatcher, fakeBridge)
+        fakeWatcher.stop.assert_called_once()
+        self.assertEqual(1, fakeBridge.terminate_calls)
+        self.assertEqual(set(), mgr._cleanupThreads)
+
+        # 2. refresh_async clears _worker if worker.start() raises.
+        with (
+            mock.patch.object(standby, "keep_browser_runtime_ready_enabled", return_value=True),
+            mock.patch.object(standby.threading, "Thread", FailingThread),
+            self.assertRaises(RuntimeError),
+        ):
+            mgr.refresh_async("test")
+        self.assertIsNone(mgr._worker)
+
+        # 3. If keep-ready toggles off between initial check and post-join recheck, lingering bridge is disposed.
+        lingering = _FakeBridge()
+        mgr._bridge = lingering
+        mgr._ready = True
+        toggleCalls = iter([True, False])
+        with mock.patch.object(
+            standby, "keep_browser_runtime_ready_enabled", side_effect=lambda: next(toggleCalls, False)
+        ):
+            mgr.refresh_async("toggle-off")
+        self.assertIsNone(mgr._bridge)
+        self.assertEqual(1, lingering.terminate_calls)
+        mgr.terminate()
 
 
 if __name__ == "__main__":

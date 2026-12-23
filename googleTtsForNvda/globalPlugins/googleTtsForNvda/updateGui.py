@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
 import weakref
 from collections.abc import Callable
@@ -34,6 +35,7 @@ from .uiUtils import (
     nvda_translate,
     popup_parent_context,
     show_message_box,
+    window_is_alive,
 )
 from .uiUtils import (
     resize_read_only_text_for_content as _resize_read_only_text_for_content,
@@ -55,13 +57,9 @@ def _focus_text_at_start(control: wx.TextCtrl) -> None:
         pass
 
 
-def _close_response_quietly(response: object | None) -> None:
-    if response is None:
-        return
-    closeFn = getattr(response, "close", None)
-    if callable(closeFn):
-        with contextlib.suppress(Exception):
-            closeFn()
+def _is_nvda_shutting_down() -> bool:
+    coreMod = sys.modules.get("core")
+    return bool(getattr(coreMod, "_hasShutdownBeenTriggered", False))
 
 
 def _message_box(message: str, style: int, parent: wx.Window | None = None) -> int:
@@ -298,7 +296,7 @@ class _UpdateDownloadDialog(wx.Dialog):
             self._activeResponse = response
             shouldClose = response is not None and self.cancelEvent.is_set()
         if shouldClose:
-            _close_response_quietly(response)
+            updater.abort_response(response)
 
     def _cancel_download(self, *, quiet: bool = False) -> None:
         if self._finished or self.cancelEvent.is_set():
@@ -306,19 +304,18 @@ class _UpdateDownloadDialog(wx.Dialog):
         self.cancelEvent.set()
         with self._responseLock:
             response = self._activeResponse
-        _close_response_quietly(response)
-        if quiet:
-            return
-        with contextlib.suppress(RuntimeError):
-            hasFocus = getattr(self.cancelButton, "HasFocus", None)
-            if callable(hasFocus) and hasFocus():
-                setFocus = getattr(self.statusText, "SetFocus", None)
-                if callable(setFocus):
-                    setFocus()
-            self.cancelButton.Enable(False)
-        message = _("Cancelling Google TTS For NVDA update download...")
-        self._set_status(message)
-        ui.message(message)
+        if not quiet:
+            with contextlib.suppress(RuntimeError):
+                hasFocus = getattr(self.cancelButton, "HasFocus", None)
+                if callable(hasFocus) and hasFocus():
+                    setFocus = getattr(self.statusText, "SetFocus", None)
+                    if callable(setFocus):
+                        setFocus()
+                self.cancelButton.Enable(False)
+            message = _("Cancelling Google TTS For NVDA update download...")
+            self._set_status(message)
+            ui.message(message)
+        updater.abort_response(response)
 
     def _on_cancel(self, evt: wx.CommandEvent) -> None:
         self._cancel_download()
@@ -414,6 +411,9 @@ class _UpdateCheckController:
     def _finish_check(self, result: object) -> None:
         handedOff = False
         try:
+            if _is_nvda_shutting_down():
+                updater.cleanup_update_files()
+                return
             if isinstance(result, BaseException):
                 if self.manual:
                     log.warning(
@@ -490,11 +490,16 @@ class _UpdateCheckController:
             try:
                 return display_dialog_as_modal(dialog)
             finally:
-                dialog.Destroy()
+                if window_is_alive(dialog):
+                    with contextlib.suppress(RuntimeError):
+                        dialog.Destroy()
 
     def _start_download(self, updateCheckResult: updater.UpdateCheckResult) -> None:
         handedOff = False
         try:
+            if _is_nvda_shutting_down():
+                updater.cleanup_update_files()
+                return
             parent = self._parent()
             if parent is None:
                 updater.cleanup_update_files()
@@ -548,18 +553,29 @@ class _UpdateCheckController:
                         dialog._finished = True
 
                 worker = threading.Thread(target=run, name="googleTtsForNvda.updateDownload", daemon=True)
+
+                def _start_worker() -> None:
+                    if dialog._finished or dialog.cancelEvent.is_set() or not window_is_alive(dialog):
+                        return
+                    try:
+                        worker.start()
+                    except Exception as exc:
+                        dialog.finish(exc)
+
                 callAfter = getattr(wx, "CallAfter", None)
                 if callable(callAfter):
-                    callAfter(worker.start)
+                    callAfter(_start_worker)
                 else:
-                    worker.start()
+                    _start_worker()
                 if not dialog._finished:
                     display_dialog_as_modal(dialog)
                 downloadResult = dialog.result
             finally:
                 if dialog.result is None:
                     dialog._cancel_download(quiet=True)
-                dialog.Destroy()
+                if window_is_alive(dialog):
+                    with contextlib.suppress(RuntimeError):
+                        dialog.Destroy()
         if downloadResult is None and dialog.cancelEvent.is_set():
             return updater.UpdateCancelled("The update download was cancelled.")
         return downloadResult
@@ -570,6 +586,12 @@ class _UpdateCheckController:
         updateCheckResult: updater.UpdateCheckResult,
         parent: wx.Window,
     ) -> None:
+        if _is_nvda_shutting_down():
+            if isinstance(result, updater.DownloadedUpdate):
+                updater.remove_downloaded_update(result)
+            updater.cleanup_update_files()
+            _finish_update_check()
+            return
         if isinstance(result, updater.UpdateCancelled):
             updater.cleanup_update_files()
             _finish_update_check()

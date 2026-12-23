@@ -854,7 +854,7 @@ def segment_audio_cache_key(
     # boundaries. Their PCM cannot be reused as an independent prefix.
     artificialRate = _coerce_finite_float(options.get("artificialRate", 1))
     postPitch = _coerce_finite_float(options.get("postPitch", 1))
-    if artificialRate is None or postPitch is None or abs(artificialRate - 1) >= 0.001 or abs(postPitch - 1) >= 0.001:
+    if abs(artificialRate - 1) >= 0.001 or abs(postPitch - 1) >= 0.001:
         return None
     key: tuple[Any, ...] = (
         "segment-v2",

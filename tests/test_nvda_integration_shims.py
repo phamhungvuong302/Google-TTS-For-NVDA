@@ -23,14 +23,88 @@ import unittest
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Iterator
+from enum import Enum, IntEnum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from tests.test_support import ROOT, FakeConf, is_lock_free_from_other_thread
+from tests.test_support import ROOT, FailingThread, FakeConf, SyncThread, is_lock_free_from_other_thread
 
 ADDON_ROOT = ROOT / "googleTtsForNvda"
+
+
+class _NvdaStrictLogger:
+    """Logger test double enforcing NVDA's Logger.exception(msg, exc_info=...) signature."""
+
+    def __init__(self) -> None:
+        self.exceptions: list[str] = []
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.debugWarnings: list[str] = []
+        self.infos: list[str] = []
+
+    def debug(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def debugWarning(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
+        self.debugWarnings.append(msg % args if args else msg)
+
+    def info(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
+        self.infos.append(msg % args if args else msg)
+
+    def warning(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
+        self.warnings.append(msg % args if args else msg)
+
+    def error(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
+        self.errors.append(msg % args if args else msg)
+
+    def exception(self, msg: str = "", exc_info: Any = True, **kwargs: Any) -> None:
+        if not isinstance(exc_info, (bool, tuple, BaseException)):
+            raise TypeError(f"Invalid NVDA Logger.exception exc_info: {exc_info!r}")
+        self.exceptions.append(msg)
+
+
+class _FakeDialogType(Enum):
+    STANDARD = 1
+    WARNING = 2
+    ERROR = 3
+
+
+class _FakeReturnCode(IntEnum):
+    OK = 5100
+    CANCEL = 5101
+    YES = 5103
+    NO = 5104
+    HELP = 5009
+
+
+class _FakeMessageButton:
+    def __init__(self, label: str, defaultFocus: bool = False) -> None:
+        self.label = label
+        self.name = label
+        self.defaultFocus = defaultFocus
+
+    def _replace(self, *, defaultFocus: bool = False) -> _FakeMessageButton:
+        return _FakeMessageButton(self.label, defaultFocus=defaultFocus)
+
+
+def _make_default_message_buttons(*, yesDefault: bool = False, okDefault: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        OK=_FakeMessageButton("OK", defaultFocus=okDefault),
+        YES=_FakeMessageButton("YES", defaultFocus=yesDefault),
+        NO=_FakeMessageButton("NO", defaultFocus=False),
+        CANCEL=_FakeMessageButton("CANCEL", defaultFocus=False),
+        HELP=_FakeMessageButton("HELP", defaultFocus=False),
+    )
+
+
+class _StubConfigProfileTriggerCommand:
+    pass
+
+
+class _StubBaseCallbackCommand:
+    pass
 
 
 class _FakeHandlerRegistrar:
@@ -306,7 +380,12 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
             pass
 
         def onDiscard(self, *args: Any, **kwargs: Any) -> None:
-            pass
+            getSettings = getattr(self, "getSettings", None)
+            if callable(getSettings):
+                settingsInst = getSettings()
+                loadSettings = getattr(settingsInst, "loadSettings", None)
+                if callable(loadSettings):
+                    loadSettings()
 
         def refreshGui(self, *args: Any, **kwargs: Any) -> None:
             pass
@@ -467,7 +546,7 @@ def _make_stub_nvda_modules() -> dict[str, ModuleType]:
     speechExtensionsMod = ModuleType("speech.extensions")
     speechExtensionsMod.filter_speechSequence = _FakeExtensionPoint()  # type: ignore[attr-defined]
     speechShortcutKeysMod = ModuleType("speech.shortcutKeys")
-    speechShortcutKeysMod.shouldUseSpellingFunctionality = lambda text: False  # type: ignore[attr-defined]
+    speechShortcutKeysMod.shouldUseSpellingFunctionality = lambda: False  # type: ignore[attr-defined]
     speechInnerMod = ModuleType("speech.speech")
     speechInnerMod.speak = lambda *a, **k: None  # type: ignore[attr-defined]
     speechInnerMod.processText = lambda *a, **k: ""  # type: ignore[attr-defined]
@@ -727,9 +806,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
     @contextlib.contextmanager
     def _patched_conf(self, **sections: Any) -> Iterator[Any]:
         config = self.stubs["config"]
-        sentinel = object()
-        snapshot = dict(config.conf) if not sections else None
-        saved = {key: config.conf.get(key, sentinel) for key in sections}
+        snapshot = dict(config.conf)
         try:
             for key, value in sections.items():
                 if value is None:
@@ -738,15 +815,19 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                     config.conf[key] = value
             yield config.conf
         finally:
-            if snapshot is not None:
-                config.conf.clear()
-                config.conf.update(snapshot)
-            else:
-                for key, old_value in saved.items():
-                    if old_value is sentinel:
-                        config.conf.pop(key, None)
-                    else:
-                        config.conf[key] = old_value
+            config.conf.clear()
+            config.conf.update(snapshot)
+
+    def _make_stub_voice_manager(self) -> Any:
+        vmMod = self.pluginMod.voiceManager
+        vm = vmMod.VoiceManagerDialog.__new__(vmMod.VoiceManagerDialog)
+        vm.isBusy = False
+        vm._closing = False
+        vm._lastProgressAnnouncement = 0
+        vm.closeButton = SimpleNamespace(SetFocus=lambda: None)
+        vm._refresh_buttons = lambda: None
+        vm.set_status = lambda *a, **k: None
+        return vm
 
     def _make_voice_package(
         self,
@@ -1205,6 +1286,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
 
             voiceDict = _FakeVoiceDict()
             voiceDef = SimpleNamespace(name="voice", source="VOICE", dictionary=voiceDict, path="")
+            hadDefsList = hasattr(speechDictHandler.definitions, "_speechDictDefinitions")
             origDefsList = getattr(speechDictHandler.definitions, "_speechDictDefinitions", None)
             origDicts = getattr(speechDictHandler, "dictionaries", None)
             origLoadVoiceDict = getattr(speechDictHandler, "loadVoiceDict", None)
@@ -1302,7 +1384,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                     speechDictHandler.definitions._speechDictDefinitions = savedDefs
             finally:
                 plugin._unpatch_google_tts_voice_dictionary_loading()
-                speechDictHandler.definitions._speechDictDefinitions = origDefsList
+                if hadDefsList:
+                    speechDictHandler.definitions._speechDictDefinitions = origDefsList
+                elif hasattr(speechDictHandler.definitions, "_speechDictDefinitions"):
+                    delattr(speechDictHandler.definitions, "_speechDictDefinitions")
                 speechDictHandler.dictionaries = origDicts
                 speechDictHandler.loadVoiceDict = origLoadVoiceDict
                 speechDictHandler.definitions.loadVoiceDict = origDefLoadVoiceDict
@@ -1868,7 +1953,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             processTextFn=nvda_process_text,
             getSpellingSpeechFn=nvda_spelling,
             speakWithoutPausesFn=nvda_speak_without_pauses,
-            shouldUseSpellingFunctionalityFn=lambda text: True,
+            shouldUseSpellingFunctionalityFn=lambda: True,
         ):
             self.assertIs(nvda_2024_speak, getattr(speechModule.speak, "__wrapped__", None))
             self.assertEqual("nvda_2024_speak", speechModule.speak.__name__)
@@ -1880,9 +1965,9 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             self.assertEqual([(["hi"], 10)], speakCalls)
 
             # CharacterModeCommand absent in synth.supportedCommands (NVDA 2027.1-dev rule).
-            self.assertFalse(shortcutKeys.shouldUseSpellingFunctionality("A"))
+            self.assertFalse(shortcutKeys.shouldUseSpellingFunctionality())
             fakeSynth.supportedCommands = {charModeCls}
-            self.assertTrue(shortcutKeys.shouldUseSpellingFunctionality("A"))
+            self.assertTrue(shortcutKeys.shouldUseSpellingFunctionality())
 
             # Omitted optional locale arg in getSpellingSpeech works without TypeError.
             self.assertEqual(["en:A:False"], list(speechModule.getSpellingSpeech("A")))
@@ -2220,11 +2305,14 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             mock.patch.object(settingsMod.nvdaControls, "SelectOnFocusSpinCtrl", _FakeControl, create=True),
             mock.patch.object(settingsMod, "show_donate_dialog", side_effect=lambda p: donateCalls.append(p)),
         ):
-            panel.makeSettings(_FakeSizer())
-            self.assertEqual("&Donate...", panel.donateButton.label)
-            self.assertIn(wxMod.EVT_BUTTON, panel.donateButton.bindings)
-            panel.donateButton.bindings[wxMod.EVT_BUTTON](None)
-            panel.on_donate("extraArg", futureFlag=True)
+            try:
+                panel.makeSettings(_FakeSizer())
+                self.assertEqual("&Donate...", panel.donateButton.label)
+                self.assertIn(wxMod.EVT_BUTTON, panel.donateButton.bindings)
+                panel.donateButton.bindings[wxMod.EVT_BUTTON](None)
+                panel.on_donate("extraArg", futureFlag=True)
+            finally:
+                panel._on_destroy(SimpleNamespace(GetEventObject=lambda: panel, Skip=lambda: None))
         self.assertEqual([panel, panel], donateCalls)
 
         # 2. Test show_donate_dialog UI structure, clipboard copy, open link, re-entrancy, and secure mode.
@@ -2460,39 +2548,11 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             guiMod.messageBox = originalMsgBox
 
     def test_show_message_box_nvda_2024_through_main_and_thread_marshalling(self) -> None:
-        from enum import Enum, IntEnum
-
         uiUtils = self.pluginMod.uiUtils
         wxMod = self.stubs["wx"]
         guiMod = self.stubs["gui"]
 
-        class _FakeDialogType(Enum):
-            STANDARD = 1
-            WARNING = 2
-            ERROR = 3
-
-        class _FakeReturnCode(IntEnum):
-            OK = 5100
-            CANCEL = 5101
-            YES = 5103
-            NO = 5104
-            HELP = 5009
-
-        class _ButtonSpec:
-            def __init__(self, label: str, defaultFocus: bool = False) -> None:
-                self.label = label
-                self.defaultFocus = defaultFocus
-
-            def _replace(self, *, defaultFocus: bool = False) -> _ButtonSpec:
-                return _ButtonSpec(self.label, defaultFocus=defaultFocus)
-
-        class _FakeDefaultButton:
-            OK = _ButtonSpec("OK")
-            YES = _ButtonSpec("YES")
-            NO = _ButtonSpec("NO")
-            CANCEL = _ButtonSpec("CANCEL")
-            HELP = _ButtonSpec("HELP")
-
+        _FakeDefaultButton = _make_default_message_buttons()
         dialogCalls: list[dict[str, Any]] = []
         legacyMsgBoxCalls: list[tuple[Any, ...]] = []
 
@@ -2810,32 +2870,6 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         synthDriverHandler = self.stubs["synthDriverHandler"]
         uiUtils = self.pluginMod.uiUtils
 
-        class _NvdaStrictLogger:
-            def __init__(self) -> None:
-                self.exceptions: list[str] = []
-                self.errors: list[str] = []
-                self.warnings: list[str] = []
-                self.debugWarnings: list[str] = []
-                self.infos: list[str] = []
-
-            def debug(self, *args: Any, **kwargs: Any) -> None:
-                pass
-
-            def debugWarning(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
-                self.debugWarnings.append(msg % args if args else msg)
-
-            def info(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
-                self.infos.append(msg % args if args else msg)
-
-            def warning(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
-                self.warnings.append(msg % args if args else msg)
-
-            def error(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
-                self.errors.append(msg % args if args else msg)
-
-            def exception(self, msg: str = "", exc_info: bool = True, **kwargs: Any) -> None:
-                self.exceptions.append(msg)
-
         # 1. Real _trigger_fatal_fallback debounces duplicate calls, clears queue, cancels, switches synth, shows dialog once.
         driver = self._make_real_driver()
         driver._speechQueue.append((["hi"], "en1", 50, False, 50, 100, "0", threading.Event()))
@@ -2915,7 +2949,11 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         with mock.patch.object(self.synthMod, "log", loopLogger):
             t = threading.Thread(target=loopDriver._speech_loop)
             t.start()
-            t.join(timeout=2.0)
+            try:
+                t.join(timeout=2.0)
+            finally:
+                loopDriver._shutdownEvent.set()
+                t.join(timeout=2.0)
         self.assertFalse(t.is_alive())
         self.assertEqual([defaultMsg], loopFallbacks)
         self.assertEqual(["Unexpected exception in speech loop worker."], loopLogger.exceptions)
@@ -4200,7 +4238,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             if pkg.id == depPkg.id:
                 raise OSError("locked")
 
-        vmDeps._run_worker = lambda work, done, _msg: donePayload.append(work())
+        vmDeps._run_worker = lambda work, done, _msg, **_kw: donePayload.append(work())
         with (
             mock.patch.object(plugin.voiceManager.log, "error") as mockRemoveLogError,
             mock.patch.object(plugin.voiceManager.voice_store, "remove_package", side_effect=fake_remove_pkg),
@@ -4788,18 +4826,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         self.assertIn("fallback warning", dwLogs.output[0])
 
         # 3. uiUtils.open_web_url works under NVDA's Logger.exception signature (no *args).
-        class _StrictOpenUrlLogger:
-            def __init__(self) -> None:
-                self.warnings: list[str] = []
-
-            def warning(self, msg: str = "", *args: Any, **kwargs: Any) -> None:
-                self.warnings.append(msg % args if args else msg)
-
-            def exception(self, msg: str = "", exc_info: Any = True, **kwargs: Any) -> None:
-                if not isinstance(exc_info, (bool, tuple, BaseException)):
-                    raise TypeError(f"Invalid NVDA Logger.exception exc_info: {exc_info!r}")
-
-        strictOpenLogger = _StrictOpenUrlLogger()
+        strictOpenLogger = _NvdaStrictLogger()
         manualDialogs: list[str] = []
         with (
             mock.patch.dict(sys.modules, {"logHandler": SimpleNamespace(log=strictOpenLogger)}),
@@ -5287,33 +5314,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             uiUtils.webbrowser.open = origWebOpen
 
         # 7. show_message_box keeps YES default focus when YES_NO | CANCEL_DEFAULT is passed without wx.CANCEL.
-        from enum import Enum, IntEnum
-
-        class _FakeBtn:
-            def __init__(self, name: str, defaultFocus: bool = True) -> None:
-                self.name = name
-                self.defaultFocus = defaultFocus
-
-            def _replace(self, *, defaultFocus: bool = False) -> _FakeBtn:
-                return _FakeBtn(self.name, defaultFocus)
-
-        class _FakeDialogType(Enum):
-            STANDARD = 1
-            WARNING = 2
-            ERROR = 3
-
-        class _FakeReturnCode(IntEnum):
-            OK = 5100
-            CANCEL = 5101
-            YES = 5103
-            NO = 5104
-
-        defaultButtons = SimpleNamespace(
-            YES=_FakeBtn("YES", True),
-            NO=_FakeBtn("NO", False),
-            OK=_FakeBtn("OK", True),
-            CANCEL=_FakeBtn("CANCEL", False),
-        )
+        defaultButtons = _make_default_message_buttons(yesDefault=True, okDefault=True)
         capturedButtons: list[Any] = []
 
         class _FakeMessageDialog:
@@ -5369,6 +5370,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         # 1. Settings ring always has an eligible setting and valid ring-relative index under auto-language ON/OFF,
         #    and loadSettings() refreshes settingsRing when auto-language flips across a profile switch.
         ringUpdates: list[Any] = []
+        hadRing = hasattr(globalVars, "settingsRing")
         origRing = getattr(globalVars, "settingsRing", None)
         try:
             globalVars.settingsRing = SimpleNamespace(updateSupportedSettings=ringUpdates.append)
@@ -5406,7 +5408,10 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 self.assertNotIn("rate", sec._cache)
                 self.assertEqual([driver], ringUpdates)
         finally:
-            globalVars.settingsRing = origRing
+            if hadRing:
+                globalVars.settingsRing = origRing
+            elif hasattr(globalVars, "settingsRing"):
+                delattr(globalVars, "settingsRing")
 
         # 3. GoogleTtsProfileLangCommand subclasses SynthParamCommand with isDefault, is in supportedCommands,
         #    and is stripped by _filter_auto_language_speech_sequence when inactive, disabled, or single-profile.
@@ -5678,6 +5683,7 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
 
         # 2. loadSettings() hydrates hidden standard settings in auto-language mode and refreshes mismatched ring.
         ringUpdates: list[Any] = []
+        hadRing = hasattr(globalVars, "settingsRing")
         origRing = getattr(globalVars, "settingsRing", None)
         try:
             globalVars.settingsRing = SimpleNamespace(
@@ -5704,14 +5710,18 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
                 }
             ):
                 driver._lastAutoLanguageMode = True
-                driver.loadSettings(onlyChanged=False)
+                with mock.patch.object(driver, "_warm_current_voice_async"):
+                    driver.loadSettings(onlyChanged=False)
                 self.assertEqual(65, driver._rate)
                 self.assertTrue(driver._rateBoost)
                 self.assertEqual(55, driver._pitch)
                 self.assertEqual(80, driver._volume)
                 self.assertEqual([driver], ringUpdates)
         finally:
-            globalVars.settingsRing = origRing
+            if hadRing:
+                globalVars.settingsRing = origRing
+            elif hasattr(globalVars, "settingsRing"):
+                delattr(globalVars, "settingsRing")
 
         # 3. uiUtils.display_dialog_as_modal() delegates to gui.message.displayDialogAsModal with ShowModal fallback.
         modalCalls: list[Any] = []
@@ -5730,19 +5740,15 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
 
         # 4. notify_modal_dialog_blocked announces NVDA's MODAL_DIALOG_OPEN translatedMessage.
         uiMsgs: list[str] = []
-        origUiMsg = uiMod.message
         fakeBlockAction = SimpleNamespace(
             Context=SimpleNamespace(MODAL_DIALOG_OPEN=SimpleNamespace(translatedMessage="Modal open!"))
         )
-        origBlockAction = getattr(guiMod, "blockAction", None)
-        try:
-            uiMod.message = uiMsgs.append
-            guiMod.blockAction = fakeBlockAction
+        with (
+            mock.patch.object(uiMod, "message", side_effect=uiMsgs.append),
+            mock.patch.object(guiMod, "blockAction", fakeBlockAction, create=True),
+        ):
             uiUtils.notify_modal_dialog_blocked()
             self.assertEqual(["Modal open!"], uiMsgs)
-        finally:
-            uiMod.message = origUiMsg
-            guiMod.blockAction = origBlockAction
 
         # 5. _open_voice_manager blocks when modal dialog is open and notifies user.
         with (
@@ -5778,30 +5784,37 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         controllerMock.assert_not_called()
 
         with updateGui._updateCheckLock:
+            prevInProgress = updateGui._updateCheckInProgress
+            prevMode = updateGui._updateCheckMode
             updateGui._updateCheckInProgress = True
             updateGui._updateCheckMode = updateGui._CHECK_MODE_MANUAL
-        dummyInfo = updateGui.updater.UpdateInfo(
-            version="1.0",
-            url="https://example.invalid/addon.nvda-addon",
-            size=10,
-            sha256="0" * 64,
-            minimumNVDAVersion="2024.1",
-            lastTestedNVDAVersion="2026.1",
-            releaseNotes="",
-        )
-        upToDateResult = updateGui.updater.UpdateCheckResult(
-            currentVersion="1.0",
-            update=dummyInfo,
-            available=False,
-            manifestPath=Path("unused.json"),
-        )
-        with (
-            mock.patch.object(updateGui.updater, "remove_update_manifest"),
-            mock.patch.object(updateGui, "_message_box", side_effect=RuntimeError("dialog boom")),
-            self.assertRaises(RuntimeError),
-        ):
-            updateGui._UpdateCheckController(updateGui._CHECK_MODE_MANUAL)._finish_check(upToDateResult)
-        self.assertFalse(updateGui.update_check_in_progress())
+        try:
+            dummyInfo = updateGui.updater.UpdateInfo(
+                version="1.0",
+                url="https://example.invalid/addon.nvda-addon",
+                size=10,
+                sha256="0" * 64,
+                minimumNVDAVersion="2024.1",
+                lastTestedNVDAVersion="2026.1",
+                releaseNotes="",
+            )
+            upToDateResult = updateGui.updater.UpdateCheckResult(
+                currentVersion="1.0",
+                update=dummyInfo,
+                available=False,
+                manifestPath=Path("unused.json"),
+            )
+            with (
+                mock.patch.object(updateGui.updater, "remove_update_manifest"),
+                mock.patch.object(updateGui, "_message_box", side_effect=RuntimeError("dialog boom")),
+                self.assertRaises(RuntimeError),
+            ):
+                updateGui._UpdateCheckController(updateGui._CHECK_MODE_MANUAL)._finish_check(upToDateResult)
+            self.assertFalse(updateGui.update_check_in_progress())
+        finally:
+            with updateGui._updateCheckLock:
+                updateGui._updateCheckInProgress = prevInProgress
+                updateGui._updateCheckMode = prevMode
 
         # 7. _UpdateDownloadDialog._cancel_download shifts focus to statusText before disabling focused cancelButton.
         focusLog: list[str] = []
@@ -5893,10 +5906,12 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
         # 10. GlobalPlugin.__init__ syncs standby active state and refreshes when wx main loop is running (reload).
         origGetSynth3 = synthDriverHandler.getSynth
         origGetApp = self.stubs["wx"].GetApp
+        nvdaSettingsDialogCls = self.stubs["gui.settingsDialogs"].NVDASettingsDialog
+        origCategories = list(nvdaSettingsDialogCls.categoryClasses)
+        gp = plugin.GlobalPlugin.__new__(plugin.GlobalPlugin)
         try:
             synthDriverHandler.getSynth = lambda: SimpleNamespace(name=plugin.SYNTH_NAME)
             self.stubs["wx"].GetApp = lambda: SimpleNamespace(IsMainLoopRunning=lambda: True)
-            gp = plugin.GlobalPlugin.__new__(plugin.GlobalPlugin)
             with (
                 mock.patch.object(plugin, "is_secure_mode", return_value=False),
                 mock.patch.object(plugin, "ensure_config_spec"),
@@ -5915,8 +5930,1389 @@ class RealNvdaIntegrationShimTests(unittest.TestCase):
             noteActiveMock.assert_called_once()
             refreshStandbyMock.assert_called_once_with("global plugin reload")
         finally:
+            with contextlib.suppress(Exception):
+                gp.terminate()
+            nvdaSettingsDialogCls.categoryClasses[:] = origCategories
             synthDriverHandler.getSynth = origGetSynth3
             self.stubs["wx"].GetApp = origGetApp
+
+    def test_pause_dialog_updater_settings_voice_manager_and_hook_regressions(self) -> None:
+        import enum
+        from typing import NamedTuple
+
+        plugin = self.pluginMod
+        uiUtils = plugin.uiUtils
+        updater = plugin.updater
+        updateGui = plugin.updateGui
+        settingsMod = plugin.settings
+        vmMod = plugin.voiceManager
+
+        # 1. _button_with_default_focus uses button.value._replace for NamedTuple+Enum DefaultButton.
+        class _FakeButton(NamedTuple):
+            id: int
+            defaultFocus: bool = False
+
+        class _FakeDefaultButton(_FakeButton, enum.Enum):
+            OK = _FakeButton(1, defaultFocus=False)
+
+        focusedBtn = self.synthMod.language_utils._button_with_default_focus(_FakeDefaultButton.OK, True)
+        self.assertIsInstance(focusedBtn, _FakeButton)
+        self.assertNotIsInstance(focusedBtn, enum.Enum)
+        self.assertTrue(focusedBtn.defaultFocus)
+
+        # 2. SynthDriver._wait_if_paused blocks while paused and resumes when pause(False) is called.
+        pauseDriver = self._make_real_driver()
+        pauseDriver._isPaused = True
+        pauseDriver._pause_resume_event().clear()
+        resumed = threading.Event()
+
+        def wait_worker() -> None:
+            pauseDriver._wait_if_paused(threading.Event())
+            resumed.set()
+
+        wt = threading.Thread(target=wait_worker)
+        wt.start()
+        try:
+            self.assertFalse(resumed.wait(timeout=0.05))
+            pauseDriver._isPaused = False
+            pauseDriver._pause_resume_event().set()
+            self.assertTrue(resumed.wait(timeout=1.0))
+        finally:
+            pauseDriver._isPaused = False
+            pauseDriver._pause_resume_event().set()
+            wt.join(timeout=1.0)
+
+        # 3. _speak_worker notifies synthDoneSpeaking on unexpected CdpCancelled when caller did not cancel.
+        cancelDriver = self._make_real_driver()
+        doneNotified: list[bool] = []
+        cancelDriver._speak_text = lambda *a, **k: (_ for _ in ()).throw(self.synthMod.CdpCancelled())
+        with (
+            mock.patch.object(self.synthMod.ChromeTtsBridge, "browser_runtime_available", return_value=True),
+            mock.patch.object(
+                self.synthMod.synthDoneSpeaking,
+                "notify",
+                side_effect=lambda **_kw: doneNotified.append(True),
+            ),
+        ):
+            cancelDriver._speak_worker(["Hello"], "en1", 50, False, 50, 100, "0", threading.Event())
+        self.assertEqual([True], doneNotified)
+
+        # 4. display_dialog_as_modal propagates errors from displayDialogAsModal without calling ShowModal twice.
+        showModalCalls: list[bool] = []
+
+        def _fake_show_modal() -> int:
+            showModalCalls.append(True)
+            return 1
+
+        fakeDialog = SimpleNamespace(ShowModal=_fake_show_modal)
+        fakeMsgMod = SimpleNamespace(displayDialogAsModal=lambda _d: (_ for _ in ()).throw(RuntimeError("modal fail")))
+        with (
+            mock.patch.dict(sys.modules, {"gui.message": fakeMsgMod}),
+            self.assertRaisesRegex(RuntimeError, "modal fail"),
+        ):
+            uiUtils.display_dialog_as_modal(fakeDialog)
+        self.assertEqual([], showModalCalls)
+
+        # 5. updater.cleanup_update_files removes nested reparse point without traversing into its target.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dlDir = root / "updates"
+            nested = dlDir / "subdir"
+            fakeJunction = nested / "junction"
+            victimFile = fakeJunction / "victim.txt"
+            fakeJunction.mkdir(parents=True)
+            victimFile.write_text("keep", encoding="utf-8")
+            removedReparse: list[Path] = []
+            with (
+                mock.patch.object(updater, "_update_download_dir", return_value=dlDir),
+                mock.patch.object(updater, "_is_reparse_or_symlink", side_effect=lambda p: p == fakeJunction),
+                mock.patch.object(
+                    updater, "_remove_reparse_or_symlink", side_effect=lambda p: removedReparse.append(p)
+                ),
+            ):
+                updater.cleanup_update_files()
+            self.assertEqual([fakeJunction], removedReparse)
+            self.assertTrue(victimFile.is_file())
+
+        # 6. updateGui._UpdateCheckController aborts cleanly during NVDA shutdown without opening dialogs.
+        fakeCore = SimpleNamespace(_hasShutdownBeenTriggered=True)
+        with (
+            mock.patch.dict(sys.modules, {"core": fakeCore}),
+            mock.patch.object(updateGui.updater, "cleanup_update_files") as cleanupMock,
+            mock.patch.object(updateGui, "_message_box", side_effect=AssertionError("must not show during shutdown")),
+            mock.patch.object(updateGui, "_finish_update_check") as finishCheckMock,
+        ):
+            updateGui._UpdateCheckController(updateGui._CHECK_MODE_MANUAL)._finish_check(RuntimeError("net"))
+        cleanupMock.assert_called_once()
+        finishCheckMock.assert_called_once()
+
+        # 7. _UpdateDownloadDialog._cancel_download updates UI before closing response.
+        cancelOrder: list[str] = []
+        dlDlg = updateGui._UpdateDownloadDialog.__new__(updateGui._UpdateDownloadDialog)
+        dlDlg.cancelEvent = threading.Event()
+        dlDlg._finished = False
+        dlDlg._responseLock = threading.Lock()
+        dlDlg._activeResponse = SimpleNamespace(close=lambda: cancelOrder.append("close"))
+        dlDlg.cancelButton = SimpleNamespace(
+            HasFocus=lambda: True,
+            Enable=lambda _en: cancelOrder.append("disable"),
+        )
+        dlDlg.statusText = SimpleNamespace(SetFocus=lambda: cancelOrder.append("focus"))
+        dlDlg._set_status = lambda _msg: cancelOrder.append("status")
+        with mock.patch.object(updateGui.ui, "message", side_effect=lambda _msg: cancelOrder.append("announce")):
+            dlDlg._cancel_download()
+        self.assertEqual(["focus", "disable", "status", "announce", "close"], cancelOrder)
+
+        # 8. GoogleTtsSettingsPanel.onDiscard cancels pending runtime change; _restore_update_check_focus respects modal guard.
+        panel = settingsMod.GoogleTtsSettingsPanel.__new__(settingsMod.GoogleTtsSettingsPanel)
+        panel._runtimeRevertedForPendingChange = True
+        with mock.patch.object(settingsMod, "cancel_pending_runtime_change") as cancelPendingMock:
+            panel.onDiscard()
+        cancelPendingMock.assert_called_once()
+        self.assertFalse(panel._runtimeRevertedForPendingChange)
+
+        focusCalled: list[bool] = []
+        panel._restoreFocusAfterUpdateCheck = True
+        panel.checkUpdatesButton = SimpleNamespace(
+            IsEnabled=lambda: True,
+            IsShownOnScreen=lambda: True,
+            SetFocus=lambda: focusCalled.append(True),
+        )
+        with (
+            mock.patch.object(settingsMod, "window_is_alive", return_value=True),
+            mock.patch.object(settingsMod, "is_modal_dialog_open", return_value=True),
+        ):
+            panel._restore_update_check_focus()
+        self.assertEqual([], focusCalled)
+
+        # 9. VoiceManagerDialog._run_worker resets isBusy on Thread.start() error and runs onClosingResult when closing.
+        vm = self._make_stub_voice_manager()
+        with (
+            mock.patch.object(vmMod.threading.Thread, "start", side_effect=RuntimeError("thread fail")),
+            self.assertRaisesRegex(RuntimeError, "thread fail"),
+        ):
+            vm._run_worker(lambda: None, lambda _r: None, "Busy...")
+        self.assertFalse(vm.isBusy)
+
+        closingSync: list[Any] = []
+        scheduledCallbacks: list[Any] = []
+
+        with (
+            mock.patch.object(vmMod.threading, "Thread", SyncThread),
+            mock.patch.object(
+                vmMod.wx, "CallAfter", side_effect=lambda fn, *a: scheduledCallbacks.append((fn, a)), create=True
+            ),
+        ):
+            vm._run_worker(
+                lambda: {"removedIds": ["en-us"]},
+                lambda _r: (_ for _ in ()).throw(AssertionError("UI done must not run when closing")),
+                "Removing...",
+                onClosingResult=lambda r: closingSync.append(r),
+            )
+        vm._closing = True
+        fn, fnArgs = scheduledCallbacks[0]
+        fn(*fnArgs)
+        self.assertEqual([{"removedIds": ["en-us"]}], closingSync)
+        self.assertFalse(vm.isBusy)
+
+        # 10. Nested process_text_with_auto_voice_dictionary restores previous active variant under _voiceDictLock.
+        loadedVariants: list[str] = []
+        fakeAutoSynth = self._make_auto_synth(plugin)
+        fakeAutoSynth.voice = "en-US"
+        fakeAutoSynth.variant = "en1"
+        fakeAutoSynth.availableVoices = {"en1": object(), "vi1": object(), "fr1": object()}
+        fakeAutoSynth._speaker_voice_infos = lambda: fakeAutoSynth.availableVoices
+        fakeAutoSynth._auto_language_candidates = lambda: ["en-US", "vi-VN", "fr-FR"]
+        fakeAutoSynth._auto_language_candidate_for_language = lambda lang, _cands: lang or ""
+        fakeAutoSynth._auto_language_profile_for_language = lambda lang: {
+            "en-US": {"voice": "en1"},
+            "vi-VN": {"voice": "vi1"},
+            "fr-FR": {"voice": "fr1"},
+        }[lang]
+        fakeAutoSynth._voice_matches_language = lambda _v, _l: True
+
+        def fake_load_vd(_synth: Any, voice: str) -> bool:
+            loadedVariants.append(voice)
+            plugin._activeLoadedVoiceDictVariant = voice
+            return True
+
+        def nested_process_text(locale: str, text: str) -> str:
+            if text == "outer":
+                return self.stubs["speech.speech"].processText("fr-FR", "inner")
+            return f"{locale}:{text}"
+
+        with (
+            self._auto_profile_env(
+                synth=fakeAutoSynth,
+                speechConf=self._default_speech_conf(plugin),
+                pluginConf={plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True},
+                processTextFn=nested_process_text,
+            ),
+            mock.patch.object(plugin, "_activeLoadedVoiceDictVariant", None),
+            mock.patch.object(plugin, "_load_voice_dictionary_for_voice", side_effect=fake_load_vd),
+            mock.patch.object(
+                plugin,
+                "_auto_language_for_process_text",
+                side_effect=lambda _s, loc, _txt: loc,
+            ),
+            mock.patch.object(plugin, "_nvda_locale_for_language", side_effect=lambda loc: loc),
+        ):
+            res = self.stubs["speech.speech"].processText("vi-VN", "outer")
+        self.assertEqual("fr-FR:inner", res)
+        self.assertEqual(["vi1", "fr1", "vi1", "en1"], loadedVariants)
+
+    def test_nvda_2024_through_2027_compat_wave_player_legacy_popup_settings_and_closing_removal(self) -> None:
+        """Cover dynamic nvwave.WavePlayer swap, legacy gui.messageBox popup guard, settings arg forwarding, and closing-removal cache refresh."""
+        # 1. SynthDriver._wave_player_class follows live nvwave.WavePlayer swaps (NVDA 2024.1-2024.4 WinMM -> WASAPI)
+        #    while still honoring direct synthMod.WavePlayer monkeypatches.
+        driver = self.synthMod.SynthDriver.__new__(self.synthMod.SynthDriver)
+        nvwaveMod = self.stubs["nvwave"]
+        origNvwavePlayer = nvwaveMod.WavePlayer
+        origSynthWavePlayer = self.synthMod.WavePlayer
+        origImportedWavePlayer = self.synthMod._IMPORTED_WAVE_PLAYER
+        try:
+            swappedCalls: list[str] = []
+
+            class _WasapiSwappedPlayer:
+                DEFAULT_DEVICE_KEY = "wasapi-default"
+
+                def __init__(
+                    self,
+                    channels: int,
+                    samplesPerSec: int,
+                    bitsPerSample: int,
+                    outputDevice: str = "default",
+                    **_kw: Any,
+                ) -> None:
+                    swappedCalls.append(outputDevice)
+
+            self.synthMod._IMPORTED_WAVE_PLAYER = origSynthWavePlayer
+            nvwaveMod.WavePlayer = _WasapiSwappedPlayer  # type: ignore[attr-defined]
+            with mock.patch.object(
+                self.stubs["config"].conf,
+                "getConfigValidation",
+                side_effect=KeyError("missing"),
+                create=True,
+            ):
+                self.assertEqual("wasapi-default", driver._default_output_device())
+            driver._create_wave_player("usb-headset")
+            self.assertEqual(["usb-headset"], swappedCalls)
+
+            directCalls: list[str] = []
+
+            class _DirectOverridePlayer:
+                DEFAULT_DEVICE_KEY = "direct-default"
+
+                def __init__(
+                    self,
+                    channels: int,
+                    samplesPerSec: int,
+                    bitsPerSample: int,
+                    outputDevice: str = "default",
+                    **_kw: Any,
+                ) -> None:
+                    directCalls.append(outputDevice)
+
+            self.synthMod.WavePlayer = _DirectOverridePlayer
+            driver._create_wave_player("studio-dac")
+            self.assertEqual(["studio-dac"], directCalls)
+        finally:
+            nvwaveMod.WavePlayer = origNvwavePlayer  # type: ignore[attr-defined]
+            self.synthMod.WavePlayer = origSynthWavePlayer
+            self.synthMod._IMPORTED_WAVE_PLAYER = origImportedWavePlayer
+
+        # 2. Legacy NVDA 2024 gui.messageBox wraps mainFrame prePopup/postPopup when parent resolves to mainFrame,
+        #    and skips popup wrapping when parent is a child dialog.
+        from synthDrivers.googleTtsForNvda import language_utils as langUtils
+
+        guiMod = self.stubs["gui"]
+        wxMod = self.stubs["wx"]
+        origGuiMessage = getattr(guiMod, "message", None)
+        origGuiMsgBox = getattr(guiMod, "messageBox", None)
+        origMainFrame = getattr(guiMod, "mainFrame", None)
+        origIsMainThread = getattr(wxMod, "IsMainThread", None)
+        popupEvents: list[str] = []
+        childDialog = SimpleNamespace(IsBeingDeleted=lambda: False, GetId=lambda: 2)
+        mainFrame = SimpleNamespace(
+            IsBeingDeleted=lambda: False,
+            GetId=lambda: 1,
+            prePopup=lambda: popupEvents.append("pre"),
+            postPopup=lambda: popupEvents.append("post"),
+        )
+        fakeCore = ModuleType("core")
+        fakeCore._hasShutdownBeenTriggered = False  # type: ignore[attr-defined]
+
+        def _fake_legacy_msg_box(msg: str, cap: str, style: int, parent: Any) -> int:
+            popupEvents.append(f"box:{parent is mainFrame}")
+            return int(wxMod.OK)
+
+        try:
+            with mock.patch.dict(sys.modules, {"gui": guiMod, "core": fakeCore}):
+                if hasattr(guiMod, "message"):
+                    delattr(guiMod, "message")
+                guiMod.mainFrame = mainFrame  # type: ignore[attr-defined]
+                guiMod.messageBox = _fake_legacy_msg_box  # type: ignore[attr-defined]
+                wxMod.IsMainThread = lambda: True  # type: ignore[attr-defined]
+                self.assertEqual(wxMod.OK, langUtils.show_message_box("Hello", "Title", wxMod.OK, None))
+                self.assertEqual(["pre", "box:True", "post"], popupEvents)
+                popupEvents.clear()
+                self.assertEqual(wxMod.OK, langUtils.show_message_box("Child", "Title", wxMod.OK, childDialog))
+                self.assertEqual(["box:False"], popupEvents)
+        finally:
+            guiMod.mainFrame = origMainFrame  # type: ignore[attr-defined]
+            guiMod.messageBox = origGuiMsgBox  # type: ignore[attr-defined]
+            if origGuiMessage is not None:
+                guiMod.message = origGuiMessage  # type: ignore[attr-defined]
+            wxMod.IsMainThread = origIsMainThread  # type: ignore[attr-defined]
+
+        # 3. GoogleTtsSettingsPanel.onPanelActivated and onDiscard forward future NVDA parameters via _call_compat.
+        from globalPlugins.googleTtsForNvda import settings as settingsMod
+
+        basePanel = settingsMod.SettingsPanel
+        origActivated = getattr(basePanel, "onPanelActivated", None)
+        origDiscard = getattr(basePanel, "onDiscard", None)
+        forwarded: list[tuple[str, Any]] = []
+        try:
+            basePanel.onPanelActivated = lambda self, reason="default": forwarded.append(("activated", reason))  # type: ignore[assignment]
+            basePanel.onDiscard = lambda self, force=False: forwarded.append(("discard", force))  # type: ignore[assignment]
+            panel = settingsMod.GoogleTtsSettingsPanel.__new__(settingsMod.GoogleTtsSettingsPanel)
+            panel._runtimeRevertedForPendingChange = False
+            with mock.patch.object(settingsMod, "window_is_alive", return_value=False):
+                panel.onPanelActivated(reason="switch")
+            panel.onDiscard(force=True)
+            self.assertEqual([("activated", "switch"), ("discard", True)], forwarded)
+        finally:
+            if origActivated is None:
+                delattr(basePanel, "onPanelActivated")
+            else:
+                basePanel.onPanelActivated = origActivated
+            if origDiscard is None:
+                delattr(basePanel, "onDiscard")
+            else:
+                basePanel.onDiscard = origDiscard
+
+        # 4. VoiceManagerDialog._remove_packages refreshes installed package caches via real voice_store APIs
+        #    when the dialog closes mid-removal (onClosingResult).
+        from globalPlugins.googleTtsForNvda import voiceManager as vmMod
+
+        pkgRemoved = SimpleNamespace(
+            id="en-us-removed", language="en-US", dependentVoiceId="", speakers=[{"speaker": "a", "name": "A"}]
+        )
+        pkgRemaining = SimpleNamespace(
+            id="vi-vn-keep", language="vi-VN", dependentVoiceId="", speakers=[{"speaker": "b", "name": "B"}]
+        )
+        vm = vmMod.VoiceManagerDialog.__new__(vmMod.VoiceManagerDialog)
+        vm.catalog = SimpleNamespace(packages=[pkgRemoved, pkgRemaining])
+        vm._allInstalledPackages = [pkgRemoved, pkgRemaining]
+        vm._allInstalledPackageIds = {pkgRemoved.id, pkgRemaining.id}
+        vm._allUsableInstalledPackages = [pkgRemoved, pkgRemaining]
+        vm._allUsableInstalledPackageIds = {pkgRemoved.id, pkgRemaining.id}
+        vm.isBusy = False
+        vm._closing = False
+        vm._lastProgressAnnouncement = 0
+        vm.closeButton = SimpleNamespace(SetFocus=lambda: None)
+        vm._refresh_buttons = lambda: None
+        vm.set_status = lambda *a, **k: None
+        vm._reset_configured_voice_if_removed = lambda _ids: None
+        vm._reset_auto_language_profile_variants_if_removed = lambda _ids: False
+        vm._refresh_current_google_synth_catalog = lambda **_kw: False
+        vm._warm_current_google_synth_voice = lambda: None
+        vm._refresh_standby_google_synth_runtime = lambda: None
+
+        scheduled: list[tuple[Any, tuple[Any, ...]]] = []
+
+        with (
+            mock.patch.object(vmMod.threading, "Thread", SyncThread),
+            mock.patch.object(vmMod.wx, "CallAfter", side_effect=lambda fn, *a: scheduled.append((fn, a)), create=True),
+            mock.patch.object(vmMod.voice_store, "remove_package"),
+            mock.patch.object(vmMod.voice_store, "physically_installed_packages", return_value=[pkgRemaining]),
+            mock.patch.object(vmMod.voice_store, "usable_installed_packages", return_value=[pkgRemaining]),
+        ):
+            vm._remove_packages([pkgRemoved])
+            vm._closing = True
+            callback, cbArgs = scheduled[0]
+            callback(*cbArgs)
+
+        self.assertEqual([pkgRemaining], vm._allInstalledPackages)
+        self.assertEqual({pkgRemaining.id}, vm._allInstalledPackageIds)
+        self.assertEqual([pkgRemaining], vm._allUsableInstalledPackages)
+        self.assertEqual({pkgRemaining.id}, vm._allUsableInstalledPackageIds)
+
+    def test_runtime_lifecycle_and_cleanup_regressions(self) -> None:
+        plugin = self.pluginMod
+        bridgeMod = self.synthMod.bridge
+        voiceStore = self.synthMod.voice_store
+        langUtils = self.synthMod.language_utils
+        updateGui = plugin.updateGui
+
+        # 1. ChromeTtsBridge.ensure_connection raises CdpCancelled immediately after terminate().
+        br = bridgeMod.ChromeTtsBridge.__new__(bridgeMod.ChromeTtsBridge)
+        br._lock = threading.RLock()
+        br._connectionLock = threading.Lock()
+        br._terminated = True
+        br._lifecycleEpoch = 1
+        br._cdp_client = SimpleNamespace(is_connected=lambda: False)
+        with self.assertRaises(bridgeMod.CdpCancelled):
+            br.ensure_connection()
+
+        # 2. BrowserProcessManager.start_server closes socket and resets state when thread.start() fails.
+        pm = bridgeMod.BrowserProcessManager.__new__(bridgeMod.BrowserProcessManager)
+        pm._lock = threading.RLock()
+        pm._server = None
+        pm._serverPort = None
+        pm._serverThread = None
+        pm._write_runtime_voices_json = lambda: None
+        closedServers: list[bool] = []
+        fakeServer = SimpleNamespace(
+            server_address=("127.0.0.1", 55555),
+            serve_forever=lambda: None,
+            server_close=lambda: closedServers.append(True),
+        )
+
+        with (
+            mock.patch.object(bridgeMod, "_ThreadingTcpServer", return_value=fakeServer),
+            mock.patch.object(bridgeMod.threading, "Thread", FailingThread),
+            self.assertRaises(RuntimeError),
+        ):
+            pm.start_server()
+        self.assertEqual([True], closedServers)
+        self.assertIsNone(pm._server)
+        self.assertIsNone(pm._serverPort)
+        self.assertIsNone(pm._serverThread)
+
+        # 3. voice_store._HttpsOnlyRedirectHandler closes fp on blocked redirect; copy_existing_package checks size first.
+        vsHandler = voiceStore._HttpsOnlyRedirectHandler()
+        vsReq = voiceStore.urllib.request.Request("https://example.com/voice.zvoice")
+        vsClosed: list[bool] = []
+        vsFp = mock.MagicMock()
+        vsFp.close.side_effect = lambda: vsClosed.append(True)
+        with self.assertRaises(voiceStore.VoicePackageError):
+            vsHandler.redirect_request(vsReq, vsFp, 302, "Found", {}, "http://example.com/voice.zvoice")
+        self.assertEqual([True], vsClosed)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srcFile = Path(tmpdir) / "bad.zvoice"
+            srcFile.write_bytes(b"1234")
+            pkg = SimpleNamespace(
+                id="en-us-test",
+                fileName="en-us-test.zvoice",
+                compressedSize=9999,
+                sha256="0" * 64,
+            )
+            with (
+                mock.patch.object(voiceStore, "package_file", return_value=Path(tmpdir) / "dest" / "en-us-test.zvoice"),
+                mock.patch.object(voiceStore.shutil, "copyfile", side_effect=AssertionError("should fail before copy")),
+                self.assertRaises(voiceStore.VoicePackageError),
+            ):
+                voiceStore.copy_existing_package(srcFile, pkg)  # type: ignore[arg-type]
+
+        # 4. language_utils.show_message_box skips Destroy() when MessageDialog.IsBeingDeleted() is True.
+        guiMod = self.stubs["gui"]
+        wxMod = self.stubs["wx"]
+        origGuiMessage = getattr(guiMod, "message", None)
+        origIsMainThread = wxMod.IsMainThread
+        showModalCalls: list[bool] = []
+        destroyCalls: list[bool] = []
+
+        class _DeletingMessageDialog:
+            def __init__(self, *a: Any, **k: Any) -> None:
+                pass
+
+            def ShowModal(self) -> int:
+                showModalCalls.append(True)
+                return 5100
+
+            def IsBeingDeleted(self) -> bool:
+                return True
+
+            def Destroy(self) -> None:
+                destroyCalls.append(True)
+
+        fakeCore = ModuleType("core")
+        fakeCore._hasShutdownBeenTriggered = False  # type: ignore[attr-defined]
+        try:
+            with mock.patch.dict(sys.modules, {"gui": guiMod, "core": fakeCore}):
+                wxMod.IsMainThread = lambda: True  # type: ignore[attr-defined]
+                guiMod.message = SimpleNamespace(  # type: ignore[attr-defined]
+                    messageBox=getattr(guiMod, "messageBox", None),
+                    MessageDialog=_DeletingMessageDialog,
+                    DialogType=SimpleNamespace(STANDARD=0, WARNING=1, ERROR=2),
+                    DefaultButton=SimpleNamespace(OK=1, CANCEL=2, YES=3, NO=4),
+                    ReturnCode=SimpleNamespace(OK=5100, CANCEL=5101, YES=5103, NO=5104),
+                )
+                self.assertEqual(wxMod.OK, langUtils.show_message_box("Msg", "Title", wxMod.OK, None))
+                self.assertEqual([True], showModalCalls)
+                self.assertEqual([], destroyCalls)
+        finally:
+            if origGuiMessage is not None:
+                guiMod.message = origGuiMessage  # type: ignore[attr-defined]
+            elif hasattr(guiMod, "message"):
+                delattr(guiMod, "message")
+            wxMod.IsMainThread = origIsMainThread  # type: ignore[attr-defined]
+
+        # 5. _restore_patched_attr removes instance shadow on bound methods instead of creating a reference cycle.
+        class _Host:
+            def action(self) -> str:
+                return "orig"
+
+        host = _Host()
+        origBound = host.action
+
+        def patchedFn(*_a: Any, **_k: Any) -> str:
+            return "patched"
+
+        host.action = patchedFn  # type: ignore[method-assign]
+        plugin._restore_patched_attr(host, "action", patchedFn, origBound)
+        self.assertNotIn("action", host.__dict__)
+        self.assertEqual("orig", host.action())
+
+        # 6. _warm_current_voice_async cleans up _warmupThread/_warmupThreads when thread.start() fails.
+        driver = self._make_real_driver()
+        with (
+            mock.patch.object(self.synthMod.threading, "Thread", FailingThread),
+            self.assertRaises(RuntimeError),
+        ):
+            driver._warm_current_voice_async()
+        self.assertIsNone(driver._warmupThread)
+        self.assertEqual(set(), driver._warmupThreads)
+
+        # 7. _speak_worker respects pause cancellation when no audio player is active.
+        noPlayerDriver = self._make_real_driver(player=None)
+        noPlayerDriver._ensure_current_output_device = lambda: None
+        noPlayerDriver._current_player = lambda: None
+        noPlayerDriver._wait_if_paused = lambda _ev: False
+        notifiedDone: list[bool] = []
+        origDone = self.synthMod.synthDoneSpeaking.notify
+        try:
+            self.synthMod.synthDoneSpeaking.notify = lambda synth=None: notifiedDone.append(True)
+            noPlayerDriver._speak_worker(["Hello"], "en1", 50, False, 50, 100, "0", threading.Event())
+            self.assertEqual([], notifiedDone)
+        finally:
+            self.synthMod.synthDoneSpeaking.notify = origDone
+
+        # 8. updateGui._download_update_with_dialog finishes with exception if worker.start() raises.
+        controller = updateGui._UpdateCheckController(updateGui._CHECK_MODE_MANUAL)
+        dummyInfo = updateGui.updater.UpdateInfo(
+            version="2.0",
+            url="https://example.invalid/addon.nvda-addon",
+            size=10,
+            sha256="0" * 64,
+            minimumNVDAVersion="2024.1",
+            lastTestedNVDAVersion="2026.2",
+            releaseNotes="",
+        )
+        checkRes = updateGui.updater.UpdateCheckResult(
+            currentVersion="1.0",
+            update=dummyInfo,
+            available=True,
+            manifestPath=Path("unused.json"),
+        )
+
+        class _FakeDlDialog:
+            def __init__(self, *a: Any, **k: Any) -> None:
+                self.cancelEvent = threading.Event()
+                self._finished = False
+                self.result: object = None
+
+            def finish(self, res: object) -> None:
+                self.result = res
+                self._finished = True
+
+            def _cancel_download(self, quiet: bool = False) -> None:
+                self.cancelEvent.set()
+
+            def Destroy(self) -> None:
+                pass
+
+        with (
+            mock.patch.object(updateGui, "_UpdateDownloadDialog", _FakeDlDialog),
+            mock.patch.object(updateGui.threading, "Thread", FailingThread),
+            mock.patch.object(updateGui.wx, "CallAfter", side_effect=lambda fn, *a: fn(*a), create=True),
+            mock.patch.object(updateGui, "popup_parent_context", return_value=contextlib.nullcontext(None)),
+        ):
+            res = controller._download_update_with_dialog(checkRes, None)  # type: ignore[arg-type]
+        self.assertIsInstance(res, RuntimeError)
+
+        # 9. VoiceManagerDialog._run_worker clears isBusy and runs onClosingResult when wx.CallAfter fails at shutdown.
+        vmMod = plugin.voiceManager
+        vm = self._make_stub_voice_manager()
+        closingResults: list[object] = []
+
+        def _work_and_close() -> dict[str, int]:
+            vm._closing = True
+            return {"ok": 1}
+
+        with (
+            mock.patch.object(vmMod.threading, "Thread", SyncThread),
+            mock.patch.object(vmMod.wx, "CallAfter", side_effect=RuntimeError("app exited"), create=True),
+        ):
+            vm._run_worker(_work_and_close, lambda _r: None, "Busy", onClosingResult=closingResults.append)
+        self.assertFalse(vm.isBusy)
+        self.assertEqual([{"ok": 1}], closingResults)
+
+        # 10. GoogleTtsSettingsPanel._refresh_preferred_language_choices restores saved preferred language when unselected,
+        #     and _store_selected_auto_language_profile reads autoProfileCapPitchEdit.GetValue().
+        settingsMod = plugin.settings
+        panel = settingsMod.GoogleTtsSettingsPanel.__new__(settingsMod.GoogleTtsSettingsPanel)
+        panel._languageValues = ["en-US", "vi-VN"]
+        panel._languageCounts = {"en-US": 1, "vi-VN": 1}
+        panel._savedAutoLanguagePreferred = "vi-VN"
+        panel._preferredLanguageValues = []
+        panel._autoLanguageProfiles = {
+            "en-US": {"enabled": True},
+            "vi-VN": {"enabled": True},
+        }
+        prefChoices: list[str] = []
+        prefSelection = [-1]
+        panel.preferredLanguageChoice = SimpleNamespace(
+            GetSelection=lambda: prefSelection[0],
+            Clear=lambda: prefChoices.clear(),
+            Append=lambda label: prefChoices.append(label),
+            SetSelection=lambda idx: prefSelection.__setitem__(0, idx),
+        )
+        panel._refresh_preferred_language_choices()
+        self.assertEqual(1, prefSelection[0])
+
+        panel._speakersByLanguage = {"vi-VN": [SimpleNamespace(id="vi-pkg:s1")]}
+        panel._speechDefaults = {"voice": "vi-pkg:s1"}
+        panel.autoProfileLanguageChoice = SimpleNamespace(GetSelection=lambda: 1)
+        panel.autoProfileVoiceChoice = SimpleNamespace(GetSelection=lambda: 0)
+        panel.autoProfileEnabledCheck = SimpleNamespace(GetValue=lambda: True)
+        panel.autoProfileRateSlider = SimpleNamespace(GetValue=lambda: 60)
+        panel.autoProfileRateBoostCheck = SimpleNamespace(GetValue=lambda: False)
+        panel.autoProfilePitchSlider = SimpleNamespace(GetValue=lambda: 55)
+        panel.autoProfileVolumeSlider = SimpleNamespace(GetValue=lambda: 90)
+        panel.autoProfileCapPitchEdit = SimpleNamespace(GetValue=lambda: 25)
+        panel.autoProfileSayCapCheck = SimpleNamespace(GetValue=lambda: True)
+        panel.autoProfileBeepCapsCheck = SimpleNamespace(GetValue=lambda: False)
+        panel.autoProfileSpellingCheck = SimpleNamespace(GetValue=lambda: True)
+        panel._store_selected_auto_language_profile(1)
+        self.assertEqual(25, panel._autoLanguageProfiles["vi-VN"]["capPitchChange"])
+
+        # 11. _nvda_unicode_normalization_enabled handles FeatureFlag strings ("enabled"/"disabled"/"default") and bool objects,
+        #     and _close_voice_manager skips Destroy() on already-deleting dialogs.
+        class _FakeFlag:
+            def __init__(self, active: bool) -> None:
+                self._active = active
+
+            def __bool__(self) -> bool:
+                return self._active
+
+        for rawVal, expected in (
+            ("enabled", True),
+            ("disabled", False),
+            ("default", False),
+            (_FakeFlag(True), True),
+            (_FakeFlag(False), False),
+        ):
+            with self._patched_conf(speech={"unicodeNormalization": rawVal}):
+                self.assertIs(expected, plugin._nvda_unicode_normalization_enabled())
+
+        destroyedFlag: list[bool] = []
+        preparedFlag: list[bool] = []
+        origDlg = plugin._dialog
+        try:
+            plugin._dialog = SimpleNamespace(
+                prepare_for_shutdown=lambda: preparedFlag.append(True),
+                IsBeingDeleted=lambda: True,
+                Destroy=lambda: destroyedFlag.append(True),
+            )
+            plugin._close_voice_manager()
+        finally:
+            plugin._dialog = origDlg
+        self.assertEqual([True], preparedFlag)
+        self.assertEqual([], destroyedFlag)
+
+    def test_queued_speech_prefetch_cross_version_and_safety(self) -> None:
+        """Verify queued-speech background prefetch across NVDA 2024.1-2027 hooks, concurrency, and error guards."""
+        cmds = self.stubs["speech.commands"]
+        mode0 = self.synthMod._PAUSE_MODE_DO_NOT_SHORTEN
+        mode2 = self.synthMod._PAUSE_MODE_SHORTEN_ALL
+        audible = b"\x00\x04" * 1600  # ~66ms audible 16-bit PCM @ 24kHz
+        trailingSilence = b"\x00\x00" * 4800  # 200ms silence
+
+        def _wait_prefetch_idle(drv: Any, timeout: float = 2.0) -> bool:
+            deadline = time.monotonic() + timeout
+            with drv._prefetchCondition:
+                while (drv._prefetchQueue or drv._activePrefetchDone is not None) and time.monotonic() < deadline:
+                    drv._prefetchCondition.wait(timeout=0.05)
+                return not drv._prefetchQueue and drv._activePrefetchDone is None
+
+        _EndUtteranceCommand = cmds.EndUtteranceCommand
+        _ConfigProfileTriggerCommand = _StubConfigProfileTriggerCommand
+        _BaseCallbackCommand = _StubBaseCallbackCommand
+
+        class _CancellableSpeechCommand:
+            def __init__(self, cancelled: bool = False) -> None:
+                self.isCancelled = cancelled
+
+        with (
+            mock.patch.object(cmds, "ConfigProfileTriggerCommand", _ConfigProfileTriggerCommand, create=True),
+            mock.patch.object(cmds, "BaseCallbackCommand", _BaseCallbackCommand, create=True),
+            mock.patch.object(cmds, "_CancellableSpeechCommand", _CancellableSpeechCommand, create=True),
+        ):
+            # 1. End-to-end prefetch while live utterance plays: U2 becomes a cache hit with identical shortened PCM.
+            bridgeCalls: list[str] = []
+            prefetchStored = threading.Event()
+            fedPcm: list[bytes] = []
+
+            def _speak_with_silence(
+                text: str,
+                options: dict[str, Any],
+                onAudio: Any,
+                cancelEvent: Any = None,
+                onMark: Any = None,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                bridgeCalls.append(text)
+                if onMark is not None and "," in text:
+                    commaIdx = text.index(",")
+                    onMark(0, 0)
+                    onMark(commaIdx, len(audible) // 2)
+                    onMark(commaIdx + 2, (len(audible) + len(trailingSilence)) // 2)
+                onAudio(audible)
+                onAudio(trailingSilence)
+                if "," in text:
+                    onAudio(audible)
+                    onAudio(trailingSilence)
+                if "Prefetched" in text:
+                    prefetchStored.set()
+                return {"success": True, "done": True, "segmentEnds": 0}
+
+            driver = self._make_real_driver(
+                bridgeSpeak=_speak_with_silence,
+                player=self._make_fake_player(feed=fedPcm.append),
+                pauseMode=mode2,
+            )
+            driver._bridge.is_connected = lambda: True
+            try:
+                # Mark U1 active so _on_speech_queued enqueues U2.
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(
+                    speechSequence=["Prefetched, ", "next item  ", _CancellableSpeechCommand(False)],
+                    priority=0,
+                )
+                self.assertTrue(prefetchStored.wait(timeout=2.0))
+                opts = driver._speech_options(50, 50, 100, "en1", False)
+                u2Key = driver._short_cache_key("Prefetched, next item", opts, None, mode2)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not driver._has_cached_audio(u2Key):
+                    time.sleep(0.01)
+                self.assertTrue(driver._has_cached_audio(u2Key))
+                self.assertEqual(["Prefetched, next item"], bridgeCalls)
+                cachedPcm = driver._shortAudioCache[u2Key]
+                # Speaking U2 now hits cache with 0 extra bridge calls.
+                driver._activeCancelEvent = None
+                driver._speak_text("Prefetched, next item", opts, threading.Event(), pauseShorteningMode=mode2)
+                self.assertEqual(["Prefetched, next item"], bridgeCalls)
+                self.assertEqual([cachedPcm], fedPcm)
+
+                # Verify prefetched PCM is byte-for-byte identical to live uncached synthesis.
+                driver._clear_short_audio_cache()
+                fedPcm.clear()
+                driver._speak_text("Prefetched, next item", opts, threading.Event(), pauseShorteningMode=mode2)
+                self.assertEqual(2, len(bridgeCalls))
+                self.assertEqual(cachedPcm, b"".join(fedPcm))
+
+                # 2. In-flight prefetch join: live _speak_text for SAME key waits instead of duplicating synthesis.
+                driver._clear_short_audio_cache()
+                fedPcm.clear()
+                inFlightStarted = threading.Event()
+                inFlightRelease = threading.Event()
+                joinCalls: list[str] = []
+
+                def _gated_prefetch_speak(
+                    text: str,
+                    options: dict[str, Any],
+                    onAudio: Any,
+                    cancelEvent: Any = None,
+                    **_kwargs: Any,
+                ) -> dict[str, Any]:
+                    joinCalls.append(text)
+                    inFlightStarted.set()
+                    inFlightRelease.wait(timeout=2.0)
+                    onAudio(audible)
+                    return {"success": True, "done": True, "segmentEnds": 0}
+
+                driver._bridge.speak = _gated_prefetch_speak
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Joined item  "], priority=0)
+                self.assertTrue(inFlightStarted.wait(timeout=2.0))
+                liveDone = threading.Event()
+
+                def _run_live_join() -> None:
+                    driver._speak_text("Joined item", opts, threading.Event(), pauseShorteningMode=mode2)
+                    liveDone.set()
+
+                liveThread = threading.Thread(target=_run_live_join, daemon=True)
+                liveThread.start()
+                try:
+                    self.assertFalse(liveDone.wait(timeout=0.05))
+                finally:
+                    inFlightRelease.set()
+                self.assertTrue(liveDone.wait(timeout=2.0))
+                liveThread.join(timeout=1.0)
+                self.assertEqual(["Joined item"], joinCalls)
+                self.assertEqual([audible], fedPcm)
+
+                # 3. Mismatched live speech cancels in-flight prefetch cleanly with no concurrent bridge calls.
+                driver._clear_short_audio_cache()
+                fedPcm.clear()
+                mismatchStarted = threading.Event()
+                mismatchCancelled = threading.Event()
+                concLock = threading.Lock()
+                activeBridge = 0
+                maxBridge = 0
+
+                def _mismatch_bridge_speak(
+                    text: str,
+                    options: dict[str, Any],
+                    onAudio: Any,
+                    cancelEvent: Any = None,
+                    **_kwargs: Any,
+                ) -> dict[str, Any]:
+                    nonlocal activeBridge, maxBridge
+                    with concLock:
+                        activeBridge += 1
+                        maxBridge = max(maxBridge, activeBridge)
+                    try:
+                        if text == "Speculative item":
+                            mismatchStarted.set()
+                            if cancelEvent is not None and cancelEvent.wait(timeout=2.0):
+                                mismatchCancelled.set()
+                                raise self.synthMod.CdpCancelled()
+                        onAudio(audible)
+                        return {"success": True, "done": True, "segmentEnds": 0}
+                    finally:
+                        with concLock:
+                            activeBridge -= 1
+
+                driver._bridge.speak = _mismatch_bridge_speak
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Speculative item  "], priority=0)
+                self.assertTrue(mismatchStarted.wait(timeout=2.0))
+                driver._speak_text("Urgent live item", opts, threading.Event(), pauseShorteningMode=mode2)
+                self.assertTrue(mismatchCancelled.is_set())
+                self.assertEqual(1, maxBridge)
+                specKey = driver._short_cache_key("Speculative item", opts, None, mode2)
+                self.assertFalse(driver._has_cached_audio(specKey))
+
+                # 4. Epoch fencing: clearing cache during in-flight prefetch drops stale audio.
+                driver._clear_short_audio_cache()
+                epochStarted = threading.Event()
+                epochRelease = threading.Event()
+
+                def _epoch_bridge_speak(
+                    text: str,
+                    options: dict[str, Any],
+                    onAudio: Any,
+                    cancelEvent: Any = None,
+                    **_kwargs: Any,
+                ) -> dict[str, Any]:
+                    epochStarted.set()
+                    epochRelease.wait(timeout=2.0)
+                    onAudio(audible)
+                    return {"success": True, "done": True, "segmentEnds": 0}
+
+                driver._bridge.speak = _epoch_bridge_speak
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Stale item  "], priority=0)
+                self.assertTrue(epochStarted.wait(timeout=2.0))
+                try:
+                    driver._clear_short_audio_cache()
+                finally:
+                    epochRelease.set()
+                self.assertTrue(_wait_prefetch_idle(driver))
+                staleKey = driver._short_cache_key("Stale item", opts, None, mode2)
+                self.assertFalse(driver._has_cached_audio(staleKey))
+
+                # 5. Guards: idle without EndUtterance, Spri.NOW, profile trigger, cancelled, long text, disconnected, errors.
+                driver._clear_short_audio_cache()
+                guardCalls: list[str] = []
+
+                def _record_guard_speak(text: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+                    guardCalls.append(text)
+                    return {"success": True, "done": True, "segmentEnds": 0}
+
+                driver._bridge.speak = _record_guard_speak
+                driver._activeCancelEvent = None
+                driver._on_speech_queued(speechSequence=["Idle single  "], priority=0)
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Interrupt now  "], priority=2)
+                driver._on_speech_queued(
+                    speechSequence=[_ConfigProfileTriggerCommand(), "Profile switch  "], priority=0
+                )
+                driver._on_speech_queued(speechSequence=["Cancelled  ", _CancellableSpeechCommand(True)], priority=0)
+                driver._on_speech_queued(speechSequence=["x" * 450], priority=0)
+                self.assertTrue(_wait_prefetch_idle(driver))
+                self.assertEqual([], guardCalls)
+
+                # Disconnected bridge must not cold-start browser for prefetch.
+                driver._bridge.is_connected = lambda: False
+                driver._on_speech_queued(speechSequence=["When disconnected  "], priority=0)
+                self.assertTrue(_wait_prefetch_idle(driver))
+                self.assertEqual([], guardCalls)
+
+                # Runtime error during prefetch must never trigger fallback or increment _consecutiveRuntimeErrors.
+                driver._bridge.is_connected = lambda: True
+                errTriggered = threading.Event()
+
+                def _failing_prefetch(*_a: Any, **_k: Any) -> dict[str, Any]:
+                    errTriggered.set()
+                    raise RuntimeError("transient prefetch boom")
+
+                driver._bridge.speak = _failing_prefetch
+                fallbackCalls: list[str] = []
+                driver._trigger_fatal_fallback_async = fallbackCalls.append
+                driver._on_speech_queued(speechSequence=["Will fail  "], priority=0)
+                self.assertTrue(errTriggered.wait(timeout=2.0))
+                self.assertTrue(_wait_prefetch_idle(driver))
+                self.assertEqual(0, driver._consecutiveRuntimeErrors)
+                self.assertEqual([], fallbackCalls)
+
+                # Single-call EndUtteranceCommand follow-up when idle + Spri.NEXT priority ordering.
+                orderedCalls: list[str] = []
+                orderDone = threading.Event()
+
+                def _ordered_speak(text: str, _opts: Any, onAudio: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+                    orderedCalls.append(text)
+                    onAudio(audible)
+                    if len(orderedCalls) >= 2:
+                        orderDone.set()
+                    return {"success": True, "done": True, "segmentEnds": 0}
+
+                driver._bridge.speak = _ordered_speak
+                driver._pauseMode = mode0
+                driver._activeCancelEvent = None
+                with driver._prefetchCondition:
+                    driver._liveBridgeSpeaking = True
+                driver._on_speech_queued(
+                    speechSequence=["First  ", _EndUtteranceCommand(), "Second  "],
+                    priority=0,
+                )
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Priority next  "], priority=1)
+                driver._release_bridge_from_live_speech()
+                self.assertTrue(orderDone.wait(timeout=2.0))
+                self.assertEqual(["Priority next", "Second"], orderedCalls[:2])
+            finally:
+                driver._activeCancelEvent = None
+                driver.terminate()
+                prefetchThread = getattr(driver, "_prefetchThread", None)
+                self.assertTrue(prefetchThread is None or not prefetchThread.is_alive())
+
+        # 6. Cross-version NVDA hook registration & clean teardown:
+        #    (a) NVDA 2025.1-2027 speech.extensions.pre_speechQueued
+        registeredHandlers: list[Any] = []
+        fakePreSpeechQueued = SimpleNamespace(
+            register=registeredHandlers.append,
+            unregister=lambda fn: registeredHandlers.remove(fn) if fn in registeredHandlers else None,
+        )
+        fakeExtMod = SimpleNamespace(pre_speechQueued=fakePreSpeechQueued)
+        d25 = self._make_real_driver()
+        try:
+            with mock.patch.dict(sys.modules, {"speech.extensions": fakeExtMod}):
+                d25._register_speech_queued_hook()
+            self.assertEqual(1, len(registeredHandlers))
+            self.assertIs(d25._speechQueuedExtension, fakePreSpeechQueued)
+            d25._unregister_speech_queued_hook()
+            self.assertEqual([], registeredHandlers)
+        finally:
+            d25.terminate()
+
+        #    (b) NVDA 2024.1-2024.4 fallback wrapping speech.speech._manager.speak without ref cycle
+        class _FakeSpeechManager:
+            def __init__(self) -> None:
+                self.calls: list[tuple[Any, Any]] = []
+
+            def speak(self, speechSequence: Any, priority: Any = 0) -> str:
+                self.calls.append((speechSequence, priority))
+                return "ok"
+
+        fakeManager = _FakeSpeechManager()
+        fakeSpeechMod = SimpleNamespace(_manager=fakeManager)
+        fakeEmptyExtMod = SimpleNamespace()
+        d24 = self._make_real_driver()
+        seenQueued: list[tuple[Any, Any]] = []
+        d24._on_speech_queued = lambda speechSequence=None, priority=0, **_k: seenQueued.append(
+            (speechSequence, priority)
+        )
+        try:
+            with mock.patch.dict(
+                sys.modules,
+                {"speech.extensions": fakeEmptyExtMod, "speech.speech": fakeSpeechMod},
+            ):
+                d24._register_speech_queued_hook()
+            self.assertIn("speak", fakeManager.__dict__)
+            self.assertEqual("ok", fakeManager.speak(["Next  "], 0))
+            self.assertEqual([(["Next  "], 0)], seenQueued)
+            self.assertEqual([(["Next  "], 0)], fakeManager.calls)
+            d24._unregister_speech_queued_hook()
+            # Bound method restored via delattr (no instance attr pinned).
+            self.assertNotIn("speak", fakeManager.__dict__)
+            # Even if another add-on wrapped on top, pass-through flag stops invoking _on_speech_queued.
+            with mock.patch.dict(
+                sys.modules,
+                {"speech.extensions": fakeEmptyExtMod, "speech.speech": fakeSpeechMod},
+            ):
+                d24._register_speech_queued_hook()
+            wrapped = fakeManager.speak
+            fakeManager.speak = lambda seq, prio=0: wrapped(seq, prio)
+            d24._unregister_speech_queued_hook()
+            seenQueued.clear()
+            self.assertEqual("ok", fakeManager.speak(["After terminate  "], 0))
+            self.assertEqual([], seenQueued)
+        finally:
+            d24.terminate()
+
+    def test_prefetch_com_safety_param_replay_dedup_and_global_plugin_hardening(self) -> None:
+        """Cover COM-safe _isCancelled reads, live-cache dedup, EndUtterance param replay, and globalPlugins hardening."""
+        cmds = self.stubs["speech.commands"]
+        plugin = self.pluginMod
+        synthDriverHandler = self.stubs["synthDriverHandler"]
+        mode0 = self.synthMod._PAUSE_MODE_DO_NOT_SHORTEN
+        audible = b"\x00\x04" * 1600
+
+        _EndUtteranceCommand = cmds.EndUtteranceCommand
+        _ConfigProfileTriggerCommand = _StubConfigProfileTriggerCommand
+
+        class _ComPropertyCancellable:
+            def __init__(self, cancelled: bool = False) -> None:
+                self._isCancelled = cancelled
+                self.getterCalls = 0
+
+            @property
+            def isCancelled(self) -> bool:
+                self.getterCalls += 1
+                raise AssertionError("COM property getter must not run during prefetch inspection")
+
+        # 1. COM-safe _isCancelled property inspection + EndUtteranceCommand param replay & leading/consecutive splits
+        #    + allowReconnect=False forwarding + _liveSpeakingCacheKey dedup.
+        with (
+            mock.patch.object(cmds, "ConfigProfileTriggerCommand", _ConfigProfileTriggerCommand, create=True),
+            mock.patch.object(cmds, "_CancellableSpeechCommand", _ComPropertyCancellable, create=True),
+        ):
+            capturedCalls: list[tuple[str, dict[str, Any], bool | None]] = []
+            callDone = threading.Event()
+
+            def _recording_speak(
+                text: str,
+                options: dict[str, Any],
+                onAudio: Any,
+                cancelEvent: Any = None,
+                *,
+                allowReconnect: bool = True,
+                **_kw: Any,
+            ) -> dict[str, Any]:
+                capturedCalls.append((text, dict(options), allowReconnect))
+                onAudio(audible)
+                callDone.set()
+                return {"success": True, "done": True, "segmentEnds": 0}
+
+            driver = self._make_real_driver(bridgeSpeak=_recording_speak, pauseMode=mode0)
+            driver._bridge.is_connected = lambda: True
+            try:
+                # COM property getter must NOT be invoked; _isCancelled=True must still cancel prefetch.
+                cancelledCmd = _ComPropertyCancellable(cancelled=True)
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Skip cancelled  ", cancelledCmd], priority=0)
+                self.assertEqual(0, cancelledCmd.getterCalls)
+                self.assertEqual([], capturedCalls)
+
+                # Leading + consecutive EndUtteranceCommand with RateCommand replay into utterance 1 when idle.
+                activeCmd = _ComPropertyCancellable(cancelled=False)
+                driver._activeCancelEvent = None
+                driver._on_speech_queued(
+                    speechSequence=[
+                        _EndUtteranceCommand(),
+                        cmds.RateCommand(offset=20),
+                        "Utterance zero  ",
+                        _EndUtteranceCommand(),
+                        _EndUtteranceCommand(),
+                        "Utterance one  ",
+                        activeCmd,
+                    ],
+                    priority=0,
+                )
+                self.assertTrue(callDone.wait(timeout=2.0))
+                self.assertEqual(0, activeCmd.getterCalls)
+                self.assertEqual(1, len(capturedCalls))
+                self.assertEqual("Utterance one", capturedCalls[0][0])
+                self.assertEqual(self.synthMod.audio_math.rate_to_chrome(70, False), capturedCalls[0][1]["rate"])
+                self.assertIs(False, capturedCalls[0][2])
+
+                # ConfigProfileTriggerCommand in utterance 0 bails out of utterance 1 prefetch.
+                capturedCalls.clear()
+                callDone.clear()
+                driver._on_speech_queued(
+                    speechSequence=[
+                        _ConfigProfileTriggerCommand(),
+                        "Utterance zero  ",
+                        _EndUtteranceCommand(),
+                        "After trigger  ",
+                    ],
+                    priority=0,
+                )
+                with driver._prefetchCondition:
+                    self.assertEqual(0, len(driver._prefetchQueue))
+                self.assertEqual([], capturedCalls)
+
+                # Live speech holding _liveSpeakingCacheKey blocks prefetch from duplicating synthesis.
+                opts = driver._speech_options(50, 50, 100, "en1", False)
+                dupKey = driver._short_cache_key("Live duplicate", opts, None, mode0)
+                with driver._prefetchCondition:
+                    driver._liveSpeakingCacheKey = dupKey
+                driver._activeCancelEvent = threading.Event()
+                driver._on_speech_queued(speechSequence=["Live duplicate  "], priority=0)
+                deadline = time.monotonic() + 2.0
+                with driver._prefetchCondition:
+                    while (
+                        driver._prefetchQueue or driver._activePrefetchDone is not None
+                    ) and time.monotonic() < deadline:
+                        driver._prefetchCondition.wait(timeout=0.05)
+                self.assertEqual([], capturedCalls)
+                driver._clear_live_speaking_cache_key(dupKey)
+
+                # NVDA 2024 fallback wrapper preserves functools.wraps metadata and clears driverRef on unregister.
+                class _Mgr:
+                    def speak(self, speechSequence: Any, priority: Any = 0) -> str:
+                        """Original speak docstring."""
+                        return "ok"
+
+                mgr = _Mgr()
+                with mock.patch.dict(
+                    sys.modules,
+                    {"speech.extensions": SimpleNamespace(), "speech.speech": SimpleNamespace(_manager=mgr)},
+                ):
+                    driver._register_speech_queued_hook()
+                wrappedSpeak = mgr.speak
+                self.assertEqual("speak", wrappedSpeak.__name__)
+                self.assertEqual("Original speak docstring.", wrappedSpeak.__doc__)
+                patchTuple = driver._speechManagerFallbackPatch
+                assert patchTuple is not None
+                driverRef = patchTuple[5]
+                self.assertIs(driver, driverRef[0])
+                driver._unregister_speech_queued_hook()
+                self.assertIsNone(driverRef[0])
+            finally:
+                driver._activeCancelEvent = None
+                driver.terminate()
+
+        # 2. Foreign setSynth / _setSynth wrappers without functools.wraps must not recurse on plugin reload.
+        origSetSynth = synthDriverHandler.setSynth
+        origInternal = getattr(synthDriverHandler, "_setSynth", None)
+        origCalls: list[str] = []
+        origInternalCalls: list[str] = []
+
+        def base_set_synth(name: str, isFallback: bool = False) -> bool:
+            origCalls.append(name)
+            return True
+
+        def base_internal_set_synth(name: str) -> bool:
+            origInternalCalls.append(name)
+            return True
+
+        try:
+            plugin._unpatch_synth_selection()
+            plugin._retainedSetSynth = None
+            plugin._retainedInternalSetSynth = None
+            synthDriverHandler.setSynth = base_set_synth
+            synthDriverHandler._setSynth = base_internal_set_synth
+            plugin._patch_synth_selection()
+
+            # (a) Plain closure wrapper without functools.wraps
+            prevOuter = synthDriverHandler.setSynth
+            prevInner = synthDriverHandler._setSynth
+
+            def foreign_set_synth(name: str, isFallback: bool = False) -> bool:
+                return prevOuter(name, isFallback)
+
+            def foreign_internal(name: str) -> bool:
+                return prevInner(name)
+
+            synthDriverHandler.setSynth = foreign_set_synth
+            synthDriverHandler._setSynth = foreign_internal
+            plugin._unpatch_synth_selection()
+            plugin._patch_synth_selection()
+            self.assertTrue(synthDriverHandler.setSynth("espeak"))
+            self.assertTrue(synthDriverHandler._setSynth("espeak"))
+            self.assertEqual(["espeak"], origCalls)
+            self.assertEqual(["espeak"], origInternalCalls)
+
+            # (b) Opaque wrapper whose captured reference cannot be discovered by _callable_contains_target
+            plugin._unpatch_synth_selection()
+            with mock.patch.object(plugin, "_callable_contains_target", return_value=False):
+                plugin._patch_synth_selection()
+            self.assertTrue(synthDriverHandler.setSynth("oneCore"))
+            self.assertTrue(synthDriverHandler._setSynth("oneCore"))
+            self.assertEqual(["espeak", "oneCore"], origCalls)
+            self.assertEqual(["espeak", "oneCore"], origInternalCalls)
+            plugin._unpatch_synth_selection()
+        finally:
+            plugin._unpatch_synth_selection()
+            plugin._retainedSetSynth = None
+            plugin._retainedInternalSetSynth = None
+            plugin._restore_wrapper_metadata(
+                plugin._set_synth_with_google_tts_voice_prompt, plugin._SET_SYNTH_WRAPPER_METADATA
+            )
+            plugin._SET_SYNTH_WRAPPER_METADATA = None
+            plugin._restore_wrapper_metadata(
+                plugin._internal_set_synth_with_google_tts_voice_prompt, plugin._INTERNAL_SET_SYNTH_WRAPPER_METADATA
+            )
+            plugin._INTERNAL_SET_SYNTH_WRAPPER_METADATA = None
+            synthDriverHandler.setSynth = origSetSynth
+            if origInternal is not None:
+                synthDriverHandler._setSynth = origInternal
+            elif hasattr(synthDriverHandler, "_setSynth"):
+                delattr(synthDriverHandler, "_setSynth")
+
+        # 3. GlobalPlugin.terminate() still unpatches hooks when voiceManagerMenuItem.GetId() raises RuntimeError.
+        gp = plugin.GlobalPlugin.__new__(plugin.GlobalPlugin)
+        gp._startupUpdateCheckRegistered = False
+        gp.voiceManagerMenuItem = SimpleNamespace(GetId=mock.Mock(side_effect=RuntimeError("dead menu item")))
+        unpatchCalls: list[str] = []
+        with (
+            mock.patch.object(plugin, "_unpatch_synth_selection", side_effect=lambda: unpatchCalls.append("synth")),
+            mock.patch.object(plugin, "_unpatch_read_only_text_setting", side_effect=lambda: unpatchCalls.append("ro")),
+            mock.patch.object(
+                plugin, "_unpatch_voice_dictionary_dialog", side_effect=lambda: unpatchCalls.append("vdd")
+            ),
+            mock.patch.object(
+                plugin, "_unpatch_google_tts_voice_dictionary_loading", side_effect=lambda: unpatchCalls.append("vdl")
+            ),
+            mock.patch.object(
+                plugin, "_unregister_auto_language_speech_filter", side_effect=lambda: unpatchCalls.append("filter")
+            ),
+            mock.patch.object(
+                plugin, "_unpatch_auto_language_voice_dictionary", side_effect=lambda: unpatchCalls.append("auto")
+            ),
+            mock.patch.object(plugin.standby, "terminate"),
+            mock.patch.object(plugin, "_close_voice_manager"),
+        ):
+            gp.terminate()
+        self.assertIsNone(gp.voiceManagerMenuItem)
+        self.assertEqual(["synth", "ro", "vdd", "vdl", "filter", "auto"], unpatchCalls)
+
+        # 4. Dead modal dialog Destroy() is skipped in updateGui/uiUtils, and closed _start_worker does not start thread.
+        updateGui = plugin.updateGui
+        controller = updateGui._UpdateCheckController(mode="manual")
+        destroyedCalls: list[bool] = []
+        startedThreads: list[bool] = []
+
+        class _ClosedDlDialog:
+            def __init__(self, _parent: Any, _res: Any) -> None:
+                self.cancelEvent = threading.Event()
+                self._finished = True
+                self.result: object = "already-done"
+
+            def _cancel_download(self, *, quiet: bool = False) -> None:
+                pass
+
+            def IsBeingDeleted(self) -> bool:
+                return True
+
+            def Destroy(self) -> None:
+                destroyedCalls.append(True)
+
+        class _TrackingThread:
+            def __init__(self, *, target: Any, **_kw: Any) -> None:
+                self._target = target
+
+            def start(self) -> None:
+                startedThreads.append(True)
+
+        with (
+            mock.patch.object(updateGui, "_UpdateDownloadDialog", _ClosedDlDialog),
+            mock.patch.object(updateGui.threading, "Thread", _TrackingThread),
+            mock.patch.object(updateGui.wx, "CallAfter", side_effect=lambda fn, *a: fn(*a), create=True),
+            mock.patch.object(updateGui, "popup_parent_context", return_value=contextlib.nullcontext(None)),
+        ):
+            res = controller._download_update_with_dialog(None, SimpleNamespace(update=SimpleNamespace(version="1.2")))  # type: ignore[arg-type]
+        self.assertEqual("already-done", res)
+        self.assertEqual([], startedThreads)
+        self.assertEqual([], destroyedCalls)
+
+        # 5. VoiceManagerDialog: mid-callback RuntimeError still syncs via onClosingResult, off-main-thread CallAfter
+        #    failure skips onClosingResult during shutdown, and profile-authoritative candidate retention prevents
+        #    falsely disabling auto-language detection when autoLanguageCandidates is stale.
+        vmMod = plugin.voiceManager
+        vm = self._make_stub_voice_manager()
+        midCrashSyncs: list[object] = []
+
+        def _done_raises(_res: Any) -> None:
+            raise RuntimeError("dialog destroyed mid-refresh")
+
+        with (
+            mock.patch.object(vmMod.threading, "Thread", SyncThread),
+            mock.patch.object(vmMod.wx, "CallAfter", side_effect=lambda fn, *a: fn(*a), create=True),
+            mock.patch.object(vmMod, "window_is_alive", return_value=True),
+        ):
+            vm._run_worker(lambda: {"succeededIds": ["en"]}, _done_raises, "Busy", onClosingResult=midCrashSyncs.append)
+        self.assertFalse(vm.isBusy)
+        self.assertEqual([{"succeededIds": ["en"]}], midCrashSyncs)
+
+        # Off-main-thread wx.CallAfter failure during shutdown must NOT call onClosingResult on the worker thread.
+        bgSyncs: list[object] = []
+        bgDone = threading.Event()
+        fakeShutdownCore = ModuleType("core")
+        fakeShutdownCore._hasShutdownBeenTriggered = True  # type: ignore[attr-defined]
+        vm.isBusy = False
+        vm._closing = False
+
+        def _work_and_close_bg() -> dict[str, int]:
+            vm._closing = True
+            return {"ok": 1}
+
+        class _TrackedBgThread(threading.Thread):
+            def run(self) -> None:
+                try:
+                    super().run()
+                finally:
+                    bgDone.set()
+
+        with (
+            mock.patch.dict(sys.modules, {"core": fakeShutdownCore}),
+            mock.patch.object(vmMod.threading, "Thread", _TrackedBgThread),
+            mock.patch.object(vmMod.wx, "CallAfter", side_effect=RuntimeError("app exited"), create=True),
+        ):
+            vm._run_worker(_work_and_close_bg, lambda _r: None, "Busy", onClosingResult=bgSyncs.append)
+            self.assertTrue(bgDone.wait(timeout=2.0))
+        self.assertEqual([], bgSyncs)
+
+        # Profile-authoritative candidate retention when removing an unrelated language with stale candidates string.
+        enPkg = self._make_voice_package("en-us-x-multi", speakers=({"speaker": "s1", "name": "s1"},))
+        vm._allUsableInstalledPackages = [enPkg]
+        with self._patched_conf() as conf:
+            conf[plugin.CONFIG_SECTION] = {
+                plugin.CONFIG_AUTO_LANGUAGE_DETECTION: True,
+                plugin.CONFIG_AUTO_LANGUAGE_CANDIDATES: "vi-VN",
+                plugin.CONFIG_AUTO_LANGUAGE_PREFERRED: "vi-VN",
+                plugin.CONFIG_AUTO_LANGUAGE_PROFILES: '{"en-US": {"enabled": true, "voice": "en-us-x-multi:s1"}, "vi-VN": {"enabled": true, "voice": "vi-vn-x-multi:s1"}}',
+            }
+            changed = vm._reset_auto_language_profile_variants_if_removed({"vi-vn-x-multi"})
+            self.assertTrue(changed)
+            self.assertTrue(conf[plugin.CONFIG_SECTION][plugin.CONFIG_AUTO_LANGUAGE_DETECTION])
+            self.assertEqual("en-US", conf[plugin.CONFIG_SECTION][plugin.CONFIG_AUTO_LANGUAGE_CANDIDATES])
+            self.assertEqual("en-US", conf[plugin.CONFIG_SECTION][plugin.CONFIG_AUTO_LANGUAGE_PREFERRED])
+
+        # 6. _nvda_unicode_normalization_enabled resolves string "default" via config.conf.getConfigValidation.
+        configStub = self.stubs["config"]
+        with self._patched_conf(speech={"unicodeNormalization": "default"}):
+            self.assertFalse(plugin._nvda_unicode_normalization_enabled())
+            with mock.patch.object(
+                configStub.conf,
+                "getConfigValidation",
+                return_value=SimpleNamespace(kwargs={"behaviorOfDefault": "enabled"}, default=True),
+                create=True,
+            ):
+                self.assertTrue(plugin._nvda_unicode_normalization_enabled())
+            with mock.patch.object(
+                configStub.conf,
+                "getConfigValidation",
+                return_value=SimpleNamespace(kwargs={"behaviorOfDefault": "disabled"}, default=False),
+                create=True,
+            ):
+                self.assertFalse(plugin._nvda_unicode_normalization_enabled())
 
 
 if __name__ == "__main__":
