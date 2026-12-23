@@ -794,9 +794,34 @@ class CheckHtmlTagInterpolationsTests(unittest.TestCase):
 
     def test_unbalanced_comments_detected(self) -> None:
         msgid = "Plain text"
-        msgstr = "Текст <!-- незакрытый комментарий"
-        errors = build_i18n._check_html_tag_interpolations(msgid, msgstr)
-        self.assertTrue(any("unbalanced HTML comment" in e for e in errors))
+        for malformed in (
+            "Текст <!-- незакрытый комментарий",
+            "Текст <!-->",
+            "Текст <!--->",
+            "Текст <!-- bad --!>",
+            "Текст --> лишнее закрытие",
+        ):
+            with self.subTest(malformed=malformed):
+                errors = build_i18n._check_html_tag_interpolations(msgid, malformed)
+                self.assertTrue(any("unbalanced HTML comment" in e for e in errors), errors)
+
+        # Escaped comment delimiters must not trigger false positives.
+        self.assertEqual([], build_i18n._check_html_tag_interpolations(msgid, "&lt;!-- escaped --&gt;"))
+
+        # Simulate Python 3.11/3.12 HTMLParser.goahead(end=1) splitting unclosed '<!--' across handle_data calls.
+        split_scanner = build_i18n._HtmlTagScanner("Текст <!-- незакрытый комментарий")
+        split_scanner.handle_data("Текст ")
+        split_scanner.handle_data("<")
+        split_scanner.handle_data("!-- незакрытый комментарий")
+        split_scanner.close()
+        self.assertEqual(1, split_scanner.malformed_comments)
+        self.assertEqual(0, split_scanner.valid_comments)
+
+        escaped_scanner = build_i18n._HtmlTagScanner("&lt;!-- not a comment")
+        escaped_scanner.handle_entityref("lt")
+        escaped_scanner.handle_data("!-- not a comment")
+        escaped_scanner.close()
+        self.assertEqual(0, escaped_scanner.malformed_comments)
 
     def test_entity_encoded_event_handler_detected(self) -> None:
         msgid = "<b>Bold</b>"

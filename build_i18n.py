@@ -366,6 +366,15 @@ class _HtmlTagScanner(HTMLParser):
         self.malformed_comments = 0
         self.valid_comments = 0
         self.stray_close_comments = 0
+        self._data_chunks: list[str] = []
+
+    def _flush_data_buffer(self) -> None:
+        if not self._data_chunks:
+            return
+        data = "".join(self._data_chunks)
+        self._data_chunks.clear()
+        self.malformed_comments += data.count("<!--")
+        self.stray_close_comments += data.count("-->") + data.count("--!>")
 
     def _source_offset(self) -> int:
         lineno, col = self.getpos()
@@ -422,15 +431,18 @@ class _HtmlTagScanner(HTMLParser):
         return tag_lower
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._flush_data_buffer()
         self._inspect_starttag(tag, attrs)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._flush_data_buffer()
         tag_lower = self._inspect_starttag(tag, attrs)
         if tag_lower not in ALL_VOID_HTML_TAGS:
             self.close_tags.append(tag_lower)
             self.tokens.append((True, tag_lower))
 
     def handle_endtag(self, tag: str) -> None:
+        self._flush_data_buffer()
         tag_lower = tag.lower()
         if tag_lower == "head":
             self._in_head = False
@@ -438,6 +450,7 @@ class _HtmlTagScanner(HTMLParser):
         self.tokens.append((True, tag_lower))
 
     def handle_comment(self, data: str) -> None:
+        self._flush_data_buffer()
         start = self._source_offset()
         expected = f"<!--{data}-->"
         if self._source[start : start + len(expected)] == expected:
@@ -445,8 +458,27 @@ class _HtmlTagScanner(HTMLParser):
         else:
             self.malformed_comments += 1
 
+    def handle_entityref(self, name: str) -> None:
+        self._flush_data_buffer()
+
+    def handle_charref(self, name: str) -> None:
+        self._flush_data_buffer()
+
+    def handle_decl(self, decl: str) -> None:
+        self._flush_data_buffer()
+
+    def handle_pi(self, data: str) -> None:
+        self._flush_data_buffer()
+
+    def unknown_decl(self, data: str) -> None:
+        self._flush_data_buffer()
+
     def handle_data(self, data: str) -> None:
-        self.stray_close_comments += data.count("-->") + data.count("--!>")
+        self._data_chunks.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush_data_buffer()
 
 
 def _scan_html_markup(text: str) -> _HtmlTagScanner:
